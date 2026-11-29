@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.112"
+  version "0.1.113"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.112/dynapp-shell-agent-0.1.112-darwin-arm64"
-      sha256 "bc68e55106dfb679cf262e1cd6a352489643575a6a71a37b8f384cf1f277aff7"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.113/dynapp-shell-agent-0.1.113-darwin-arm64"
+      sha256 "c0357cd86c4a137ff681311190417a0b969a2e79b707e0ea6301116d6f44d229"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.112/dynapp-shell-agent-0.1.112-darwin-amd64"
-      sha256 "0fb34617d078ecd92fed5e863eefbb4cf68cc893b54067c238f25dc565576a3b"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.113/dynapp-shell-agent-0.1.113-darwin-amd64"
+      sha256 "54e560d2d8d3d890a81bd9a28e7002f2d9f7f266b0366bced26f258e39db38a3"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.112/dynapp-shell-agent-0.1.112-linux-arm64"
-      sha256 "3266b715f9a0ccefb0e1023204c85947e358e074ba3ac9f134b23a842efd10e2"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.113/dynapp-shell-agent-0.1.113-linux-arm64"
+      sha256 "0a465a3f2b95f5875f09338484fb375b9344c78ace15b47c3ad25c7a2da8f682"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.112/dynapp-shell-agent-0.1.112-linux-amd64"
-      sha256 "45d688cceaa1e1768640f8c4c3ce7a300ddd8a863514d5a51c69b16da0d3a34f"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.113/dynapp-shell-agent-0.1.113-linux-amd64"
+      sha256 "e4c9870e1135faad43cef46f3b79bc70547f7c7f11a47feacfecb7b41994c3f5"
     end
   end
 
