@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: AmitBet.DynAppShellAgent
+PackageVersion: 0.1.115
+InstallerType: portable
+Commands:
+  - dynapp-shell-agent
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    Scope: user
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-windows-amd64.exe
+    InstallerSha256: 030C09F7E52FD4684DA4BC26118FEB98E824ADA82BACA92C052B538F06C9E26C
+  - Architecture: x64
+    Scope: machine
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-windows-amd64.exe
+    InstallerSha256: 030C09F7E52FD4684DA4BC26118FEB98E824ADA82BACA92C052B538F06C9E26C
+  - Architecture: arm64
+    Scope: user
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-windows-arm64.exe
+    InstallerSha256: 155756A5A290237647B40A994CBCBFA9498997C87105A3096D45B940ABFA8843
+  - Architecture: arm64
+    Scope: machine
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-windows-arm64.exe
+    InstallerSha256: 155756A5A290237647B40A994CBCBFA9498997C87105A3096D45B940ABFA8843
+ManifestType: installer
+ManifestVersion: 1.6.0
