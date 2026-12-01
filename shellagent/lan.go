@@ -31,6 +31,10 @@ import (
 
 const lanCertificateLifetime = 13 * 24 * time.Hour
 
+// WebKit on macOS 26 requires the earlier HTTP/3 WebTransport setting to
+// start a session. Advertise it alongside the current setting from quic-go.
+const legacyWebTransportMaxSessions = 0xc671706a
+
 type lanCertificate struct {
 	TLS      tls.Certificate
 	Hash     string
@@ -131,6 +135,7 @@ func (s *Server) startLAN(config Config) (func() error, error) {
 		return s.originAllowed(request.Header.Get("Origin"))
 	}}
 	webtransport.ConfigureHTTP3Server(server.H3)
+	server.H3.AdditionalSettings[legacyWebTransportMaxSessions] = 1
 	mux.HandleFunc(RemotePath, func(w http.ResponseWriter, r *http.Request) {
 		session, err := server.Upgrade(w, r)
 		if err != nil {

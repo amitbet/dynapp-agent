@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	webtransport "github.com/quic-go/webtransport-go"
 	"nhooyr.io/websocket"
 )
@@ -129,5 +131,43 @@ func TestLANFilesystemStreamsAreReleasedAfterEachChunk(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, _ = io.Copy(io.Discard, stream)
+	}
+}
+
+func TestLANAdvertisesWebTransportSettingsForWebKitAndCurrentClients(t *testing.T) {
+	probe, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := probe.LocalAddr().String()
+	_ = probe.Close()
+	config := Config{LANEnabled: true, LANAddress: endpoint}
+	server := &Server{StateDir: t.TempDir(), Config: config}
+	closeLAN, err := server.startLAN(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLAN()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, endpoint, &tls.Config{
+		InsecureSkipVerify: true, // The test uses an ephemeral self-signed listener.
+		NextProtos:         []string{http3.NextProtoH3},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "")
+	client := (&http3.Transport{}).NewClientConn(conn)
+	select {
+	case <-client.ReceivedSettings():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	settings := client.Settings().Other
+	for _, setting := range []uint64{0xc671706a, 0x2b603742} {
+		if settings[setting] != 1 {
+			t.Errorf("HTTP/3 setting %#x = %d, want 1", setting, settings[setting])
+		}
 	}
 }
