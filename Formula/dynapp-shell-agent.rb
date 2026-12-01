@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.113"
+  version "0.1.114"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.113/dynapp-shell-agent-0.1.113-darwin-arm64"
-      sha256 "c0357cd86c4a137ff681311190417a0b969a2e79b707e0ea6301116d6f44d229"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.114/dynapp-shell-agent-0.1.114-darwin-arm64"
+      sha256 "b623dac6af78460636be7d533e6421589f85519a15414ac4cb8e15d8ab55987f"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.113/dynapp-shell-agent-0.1.113-darwin-amd64"
-      sha256 "54e560d2d8d3d890a81bd9a28e7002f2d9f7f266b0366bced26f258e39db38a3"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.114/dynapp-shell-agent-0.1.114-darwin-amd64"
+      sha256 "c2686d38e41490bf5425cbd319882137bac666b59138b9a5ee51a5fe2e63d66c"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.113/dynapp-shell-agent-0.1.113-linux-arm64"
-      sha256 "0a465a3f2b95f5875f09338484fb375b9344c78ace15b47c3ad25c7a2da8f682"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.114/dynapp-shell-agent-0.1.114-linux-arm64"
+      sha256 "ac5feecb6c88c9501443c1fd61ddfc09659666cfab211660a39fe77cff746a33"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.113/dynapp-shell-agent-0.1.113-linux-amd64"
-      sha256 "e4c9870e1135faad43cef46f3b79bc70547f7c7f11a47feacfecb7b41994c3f5"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.114/dynapp-shell-agent-0.1.114-linux-amd64"
+      sha256 "5d0477f8619955285111aa956e1c7e506510b284c0c6ab8aa8db1fd4416b2ea3"
     end
   end
 
