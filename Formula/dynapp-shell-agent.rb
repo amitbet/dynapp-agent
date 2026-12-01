@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.114"
+  version "0.1.115"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.114/dynapp-shell-agent-0.1.114-darwin-arm64"
-      sha256 "b623dac6af78460636be7d533e6421589f85519a15414ac4cb8e15d8ab55987f"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-darwin-arm64"
+      sha256 "767da640f4acde2816f4950168c0db5936f4f839be3efb743a0feb1f975046e9"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.114/dynapp-shell-agent-0.1.114-darwin-amd64"
-      sha256 "c2686d38e41490bf5425cbd319882137bac666b59138b9a5ee51a5fe2e63d66c"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-darwin-amd64"
+      sha256 "4fdfc00ec2a7bace54ed9ed7c480776b6fb79c61604848100b4a5f4a7db2134b"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.114/dynapp-shell-agent-0.1.114-linux-arm64"
-      sha256 "ac5feecb6c88c9501443c1fd61ddfc09659666cfab211660a39fe77cff746a33"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-linux-arm64"
+      sha256 "0ebe69c9e56532e604d6b4b2de2cdb7c201315999edb41265ff5471903aea602"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.114/dynapp-shell-agent-0.1.114-linux-amd64"
-      sha256 "5d0477f8619955285111aa956e1c7e506510b284c0c6ab8aa8db1fd4416b2ea3"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-linux-amd64"
+      sha256 "7d4a17b1b30452cd9a4ae885ecf4d0eaf408dbe70f5c9b62935d4f5ff63312ad"
     end
   end
 
