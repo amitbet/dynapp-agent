@@ -78,14 +78,16 @@ func TestImportedFilesAreChunkedIntoAppScopedState(t *testing.T) {
 
 func TestFilesystemDesktopCapabilityMapping(t *testing.T) {
 	for method, expected := range map[string]string{
-		"readChunkBinary":  "fs.readChunk",
-		"writeChunkBinary": "fs.writeChunk",
-		"packZip":          "fs.pack",
-		"openWithOptions":  "fs.openWith",
-		"watchSnapshot":    "fs.watch",
-		"openWith":         "fs.openWith",
-		"readText":         "fs.readText",
-		"execFile":         "fs.execFile",
+		"readChunkBinary":   "fs.readChunk",
+		"writeChunkBinary":  "fs.writeChunk",
+		"packZip":           "fs.pack",
+		"prepareTreeBundle": "fs.pack",
+		"expandTreeBundle":  "fs.copy",
+		"openWithOptions":   "fs.openWith",
+		"watchSnapshot":     "fs.watch",
+		"openWith":          "fs.openWith",
+		"readText":          "fs.readText",
+		"execFile":          "fs.execFile",
 	} {
 		if actual := filesystemCapability(method); actual != expected {
 			t.Fatalf("%s capability = %s, want %s", method, actual, expected)

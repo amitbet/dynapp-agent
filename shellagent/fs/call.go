@@ -198,6 +198,25 @@ func Call(method string, args []any, body []byte) (any, error) {
 		return nil, openDesktopPathWith(value, agentutil.StringArg(args, 1))
 	case "execTerminal":
 		return nil, openTerminal(agentutil.StringArg(args, 0), agentutil.StringArg(args, 1))
+	case "prepareTreeBundle":
+		if len(args) == 0 || args[0] == nil {
+			return prepareTreeBundle("")
+		}
+		source, err := pathArg(0, "Source directory")
+		if err != nil {
+			return nil, err
+		}
+		return prepareTreeBundle(source)
+	case "expandTreeBundle":
+		bundle, err := pathArg(0, "Bundle path")
+		if err != nil {
+			return nil, err
+		}
+		target, err := pathArg(1, "Target directory")
+		if err != nil {
+			return nil, err
+		}
+		return nil, expandTreeBundle(bundle, target)
 	case "packZip":
 		if len(args) < 2 {
 			return nil, errors.New("archive request is invalid")

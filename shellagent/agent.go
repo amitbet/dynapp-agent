@@ -1011,8 +1011,10 @@ func filesystemCapability(method string) string {
 		return "fs.readChunk"
 	case "writeChunkBinary":
 		return "fs.writeChunk"
-	case "packZip":
+	case "packZip", "prepareTreeBundle":
 		return "fs.pack"
+	case "expandTreeBundle":
+		return "fs.copy"
 	case "openWithOptions":
 		return "fs.openWith"
 	case "watchSnapshot":
