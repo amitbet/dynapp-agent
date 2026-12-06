@@ -104,3 +104,19 @@ func TestNativeHostDoesNotRetryWhenTurnedOff(t *testing.T) {
 		t.Fatalf("desktop checks = %d, want 1", got)
 	}
 }
+
+func TestNativeHostReopensAfterAStopAndStart(t *testing.T) {
+	agent, _ := stubNativeHostStart(t, 0, true)
+	agent.startNativeHost()
+	if !nativeHostOpen(agent) {
+		t.Fatal("the endpoint did not open")
+	}
+	agent.stopNativeHost()
+	if nativeHostOpen(agent) {
+		t.Fatal("stop left the endpoint open")
+	}
+	agent.startNativeHost()
+	if !nativeHostOpen(agent) {
+		t.Fatal("a restart did not reopen the endpoint")
+	}
+}

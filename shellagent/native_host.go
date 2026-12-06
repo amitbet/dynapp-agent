@@ -174,6 +174,9 @@ var nativeHostRetries = runtime.GOOS == "linux"
 // it keeps trying in the background until the endpoint opens or the agent
 // stops.
 func (s *Server) startNativeHost() {
+	s.mu.Lock()
+	s.nativeHostStopped = false
+	s.mu.Unlock()
 	opened, reason := s.openNativeHost()
 	if opened || !nativeHostRetries || s.nativeHostDisabled() {
 		return
