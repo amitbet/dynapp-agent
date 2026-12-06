@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.115"
+  version "0.1.116"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-darwin-arm64"
-      sha256 "767da640f4acde2816f4950168c0db5936f4f839be3efb743a0feb1f975046e9"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.116/dynapp-shell-agent-0.1.116-darwin-arm64"
+      sha256 "7ceb73988a0bd72efe4f31d48f4e152691b31790fd44ec7b126c8ed07ed9432b"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-darwin-amd64"
-      sha256 "4fdfc00ec2a7bace54ed9ed7c480776b6fb79c61604848100b4a5f4a7db2134b"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.116/dynapp-shell-agent-0.1.116-darwin-amd64"
+      sha256 "64461cc8e3b25da7c475739d27d7f00fc51ce79488e972df406dbcee637c7c5f"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-linux-arm64"
-      sha256 "0ebe69c9e56532e604d6b4b2de2cdb7c201315999edb41265ff5471903aea602"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.116/dynapp-shell-agent-0.1.116-linux-arm64"
+      sha256 "f50f6936cee53beb221efe9d1510a3bdaa877aec560e88618991f926bc4ae64d"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.115/dynapp-shell-agent-0.1.115-linux-amd64"
-      sha256 "7d4a17b1b30452cd9a4ae885ecf4d0eaf408dbe70f5c9b62935d4f5ff63312ad"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.116/dynapp-shell-agent-0.1.116-linux-amd64"
+      sha256 "29b5bf2f292df187efa5eca01f8217d6c3108144eaf10e9f40f05f65aa64e3a7"
     end
   end
 
