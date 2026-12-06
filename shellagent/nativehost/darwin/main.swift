@@ -516,11 +516,16 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
     switch op {
     case "titlebar":
       let enabled = body["enabled"] as? Bool ?? false
+      guard webView.overlayTitlebar != enabled else { return }
+      let frame = window.frame
       webView.overlayTitlebar = enabled
       if enabled { window.styleMask.insert(.fullSizeContentView) }
       else { window.styleMask.remove(.fullSizeContentView) }
       window.titlebarAppearsTransparent = enabled
       window.titleVisibility = enabled ? .hidden : .visible
+      // AppKit preserves the content size when the style changes, moving the
+      // top of the window. Keep the visible frame fixed as the title bar loads.
+      if window.frame != frame { window.setFrame(frame, display: true) }
     case "titlebarDrag":
       if webView.overlayTitlebar, let event = NSApp.currentEvent, event.type == .leftMouseDown {
         window.performDrag(with: event)
