@@ -311,7 +311,10 @@ in its config turns them off.
   the running window. The host connects to `<stateDir>/native-host.sock`; the
   agent checks `SO_PEERCRED` (same user) and `/proc/<pid>/exe` (the host
   binary). It needs a graphical session: a systemd user agent reads `DISPLAY`/`WAYLAND_DISPLAY` from
-  `systemctl --user show-environment`. Without a host, the agent downloads
+  `systemctl --user show-environment`. An agent started at login before the
+  desktop is ready keeps retrying (2 s backoff, up to once a minute) and opens
+  `native-host.sock` once the session appears; Dyner's native-app calls also
+  open it on demand. Without a host, the agent downloads
   the signed release asset when it sees a desktop session; a host next to the
   agent or in `~/.local/share/dynapp/bin` is replaced with the matching
   release at agent start. apt updates the packaged one. `DYNAPP_APP_HOST=<path>`

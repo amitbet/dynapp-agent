@@ -130,7 +130,13 @@ var nativeSupportCache struct {
 func nativeSupported() (bool, string) {
 	nativeSupportCache.Lock()
 	defer nativeSupportCache.Unlock()
-	if time.Since(nativeSupportCache.at) < 30*time.Second {
+	// A failure is usually a desktop session that is still starting, so it
+	// is cached briefly; success holds longer because the check runs a process.
+	ttl := 30 * time.Second
+	if !nativeSupportCache.supported {
+		ttl = 3 * time.Second
+	}
+	if time.Since(nativeSupportCache.at) < ttl {
 		return nativeSupportCache.supported, nativeSupportCache.reason
 	}
 	supported, reason := checkNativeSupport()

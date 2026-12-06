@@ -132,6 +132,9 @@ type Server struct {
 	chromiumRepairCancel  context.CancelFunc
 	nativeListener        net.Listener
 	nativeConns           map[net.Conn]struct{}
+	nativeStartMu         sync.Mutex
+	nativeRetryCancel     context.CancelFunc
+	nativeHostStopped     bool
 	nativeInstallMu       sync.Mutex
 	nativeAskMu           sync.Mutex
 	nativeAsks            map[string]*nativeAsk

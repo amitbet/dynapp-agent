@@ -110,10 +110,7 @@ func nativeKeyID(storeID string) string { return nativeKeyPrefix + storeID }
 // apps. They are on wherever the platform supports them; DYNAPP_NATIVE_APPS=0
 // or nativeAppsDisabled in the agent config turns them off.
 func (s *Server) nativeAvailable() (bool, string) {
-	s.mu.Lock()
-	disabled := s.Config.NativeAppsDisabled
-	s.mu.Unlock()
-	if disabled || EnvDisabled("DYNAPP_NATIVE_APPS") {
+	if s.nativeHostDisabled() {
 		return false, "native apps are turned off on this agent (DYNAPP_NATIVE_APPS=0 or nativeAppsDisabled in the agent config)"
 	}
 	supported, reason := nativeSupported()
@@ -407,6 +404,10 @@ func (s *Server) handleNativeAppsRPC(ctx context.Context, request message) (any,
 	switch request.Method {
 	case "nativeSupport":
 		supported, reason := s.nativeAvailable()
+		if supported {
+			// Opens the endpoint if the desktop was not ready at agent start.
+			s.ensureNativeHostListening()
+		}
 		result := map[string]any{"supported": supported, "platform": nativePlatformName()}
 		if reason != "" {
 			result["reason"] = reason
@@ -434,6 +435,7 @@ func (s *Server) handleNativeAppsRPC(ctx context.Context, request message) (any,
 		if !ok {
 			return nil, errors.New("this app is not installed as a native app")
 		}
+		s.ensureNativeHostListening()
 		if err := nativeLaunch(app, s.nativeEndpoint()); err != nil {
 			return nil, err
 		}
@@ -447,6 +449,7 @@ func (s *Server) installNativeApp(ctx context.Context, args map[string]any) (any
 	if supported, reason := s.nativeAvailable(); !supported {
 		return nil, fmt.Errorf("native apps are not available here: %s", reason)
 	}
+	s.ensureNativeHostListening()
 	storeID := strings.TrimSpace(stringValue(args["storeId"]))
 	if !validStoreID(storeID) {
 		return nil, errors.New("a valid app store id is required")

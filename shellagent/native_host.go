@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -149,22 +150,118 @@ func (s *Server) nativeEndpoint() string {
 	return nativeEndpoint(s.StateDir)
 }
 
+// nativeHostCheck and nativeHostListen are replaceable so tests can start the
+// endpoint without a desktop session.
+var (
+	nativeHostCheck  = (*Server).nativeAvailable
+	nativeHostListen = nativeListen
+)
+
+// nativeHostRetryDelays spaces the background attempts to open the endpoint;
+// the last delay repeats. A Linux agent started by systemd at login often runs
+// before the desktop exports DISPLAY, so the first check can fail briefly.
+var nativeHostRetryDelays = []time.Duration{
+	2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute,
+}
+
+// nativeHostRetries reports whether a failed check is worth repeating. Only on
+// Linux does it depend on a desktop session that may appear later; elsewhere
+// the on-demand start in the apps RPC covers a runtime installed later.
+var nativeHostRetries = runtime.GOOS == "linux"
+
 // startNativeHost opens the private endpoint installed apps connect to. It
-// never prevents the agent from starting.
+// never prevents the agent from starting. If the platform is not ready yet,
+// it keeps trying in the background until the endpoint opens or the agent
+// stops.
 func (s *Server) startNativeHost() {
-	if supported, _ := s.nativeAvailable(); !supported {
+	opened, reason := s.openNativeHost()
+	if opened || !nativeHostRetries || s.nativeHostDisabled() {
 		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	if s.nativeHostStopped || s.nativeRetryCancel != nil {
+		s.mu.Unlock()
+		cancel()
+		return
+	}
+	s.nativeRetryCancel = cancel
+	s.mu.Unlock()
+	log.Printf("DynApp Shell agent: native app endpoint waiting: %s", reason)
+	go s.retryNativeHost(ctx)
+}
+
+func (s *Server) retryNativeHost(ctx context.Context) {
+	defer func() {
+		s.mu.Lock()
+		s.nativeRetryCancel = nil
+		s.mu.Unlock()
+	}()
+	for attempt := 0; ; attempt++ {
+		delay := nativeHostRetryDelays[min(attempt, len(nativeHostRetryDelays)-1)]
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if s.nativeHostDisabled() {
+			return
+		}
+		if opened, _ := s.openNativeHost(); opened {
+			log.Printf("DynApp Shell agent: native app endpoint opened after %d retries", attempt+1)
+			return
+		}
+	}
+}
+
+// ensureNativeHostListening opens the endpoint on demand, for a request that needs it.
+// It reports whether the endpoint is open.
+func (s *Server) ensureNativeHostListening() bool {
+	opened, _ := s.openNativeHost()
+	return opened
+}
+
+func (s *Server) nativeHostDisabled() bool {
+	s.mu.Lock()
+	disabled := s.Config.NativeAppsDisabled
+	s.mu.Unlock()
+	return disabled || EnvDisabled("DYNAPP_NATIVE_APPS")
+}
+
+// openNativeHost opens the endpoint once. It reports whether the endpoint is
+// open and, when it is not, why.
+func (s *Server) openNativeHost() (bool, string) {
+	s.nativeStartMu.Lock()
+	defer s.nativeStartMu.Unlock()
+	s.mu.Lock()
+	open, stopped := s.nativeListener != nil, s.nativeHostStopped
+	s.mu.Unlock()
+	if open {
+		return true, ""
+	}
+	if stopped {
+		return false, "the agent is stopping"
+	}
+	if supported, reason := nativeHostCheck(s); !supported {
+		return false, reason
 	}
 	endpoint := s.nativeEndpoint()
 	if endpoint == "" {
-		return
+		return false, "no native app endpoint on this platform"
 	}
-	listener, err := nativeListen(endpoint)
+	listener, err := nativeHostListen(endpoint)
 	if err != nil {
 		log.Printf("DynApp Shell agent: native app endpoint unavailable: %v", err)
-		return
+		return false, err.Error()
 	}
 	s.mu.Lock()
+	if s.nativeHostStopped {
+		s.mu.Unlock()
+		_ = listener.Close()
+		return false, "the agent is stopping"
+	}
 	s.nativeListener = listener
 	s.mu.Unlock()
 	s.startAutomation()
@@ -182,10 +279,15 @@ func (s *Server) startNativeHost() {
 			go s.serveNativeConnection(conn)
 		}
 	}()
+	return true, ""
 }
 
 func (s *Server) stopNativeHost() {
 	s.mu.Lock()
+	s.nativeHostStopped = true
+	if s.nativeRetryCancel != nil {
+		s.nativeRetryCancel()
+	}
 	listener := s.nativeListener
 	s.nativeListener = nil
 	conns := s.nativeConns
