@@ -16,7 +16,18 @@ const (
 	MaxChunkBytes = 320 * 1024
 )
 
+type MoveProgress struct {
+	Phase      string `json:"phase"`
+	Name       string `json:"name,omitempty"`
+	Bytes      int64  `json:"bytes"`
+	TotalBytes int64  `json:"totalBytes"`
+}
+
 func Call(method string, args []any, body []byte) (any, error) {
+	return CallWithMoveProgress(method, args, body, nil)
+}
+
+func CallWithMoveProgress(method string, args []any, body []byte, report func(MoveProgress)) (any, error) {
 	pathArg := func(index int, label string) (string, error) {
 		if len(args) <= index {
 			return "", fmt.Errorf("%s is invalid", label)
@@ -109,7 +120,7 @@ func Call(method string, args []any, body []byte) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return nil, movePath(source, target)
+		return nil, movePath(source, target, report)
 	case "remove":
 		value, err := pathArg(0, "Target path")
 		if err != nil {

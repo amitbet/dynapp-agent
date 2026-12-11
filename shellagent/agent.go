@@ -1314,7 +1314,13 @@ func (s *Server) handleFilesystem(c protocolSocket, ctx context.Context, request
 		sendError(c, ctx, "", "Remote filesystem request is invalid")
 		return
 	}
-	result, err := filesystem(request.Method, request.Args, body)
+	var reportMove func(fs.MoveProgress)
+	if request.Method == "move" && boolArg(request.Args, 2) {
+		reportMove = func(event fs.MoveProgress) {
+			send(c, ctx, map[string]any{"type": "fs-progress", "id": request.ID, "event": event})
+		}
+	}
+	result, err := fs.CallWithMoveProgress(request.Method, request.Args, body, reportMove)
 	if err != nil {
 		sendError(c, ctx, request.ID, err.Error())
 		return
@@ -1375,10 +1381,6 @@ func (s *Server) handleFilesystemChannel(ctx context.Context, channel protocolSo
 	}
 	request.auth = &authentication
 	s.handleFilesystem(channel, ctx, request, body)
-}
-
-func filesystem(method string, args []any, body []byte) (any, error) {
-	return fs.Call(method, args, body)
 }
 
 func (s *Server) handleExec(c protocolSocket, ctx context.Context, processes *proc.Set, request message) {

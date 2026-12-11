@@ -5,18 +5,42 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
+func TestWindowsCopyProvidesNativeByteProgress(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("native byte progress needs a 64-bit build")
+	}
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	const size = 4 * 1024 * 1024
+	if err := os.WriteFile(source, make([]byte, size), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	var highest int64
+	if err := copyWindowsFile(source, filepath.Join(root, "target"), func(bytes int64) {
+		highest = max(highest, bytes)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if highest != size {
+		t.Fatalf("reported %d bytes, want %d", highest, size)
+	}
+}
+
 func TestWindowsCrossVolumeMove(t *testing.T) {
 	sourceRoot, targetRoot := t.TempDir(), t.TempDir()
-	move := moveAcrossVolumes
+	var events []MoveProgress
+	report := func(event MoveProgress) { events = append(events, event) }
+	move := func(source, target string) error { return moveAcrossVolumes(source, target, report) }
 	if sourceDrive, targetDrive := os.Getenv("DYNAPP_TEST_MOVE_SOURCE"), os.Getenv("DYNAPP_TEST_MOVE_TARGET"); sourceDrive != "" && targetDrive != "" {
 		sourceRoot = moveTempDir(t, sourceDrive)
 		targetRoot = moveTempDir(t, targetDrive)
 		move = func(source, target string) error {
-			_, err := Call("move", []any{source, target}, nil)
+			_, err := CallWithMoveProgress("move", []any{source, target}, nil, report)
 			return err
 		}
 		probe := filepath.Join(sourceRoot, "probe")
@@ -37,6 +61,12 @@ func TestWindowsCrossVolumeMove(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertMoveTestFile(t, filepath.Join(target, "nested", "episode.mkv"))
+		if len(events) < 2 || events[0].Phase != "copy" || events[0].Name != "episode.mkv" || events[0].TotalBytes != 13 {
+			t.Fatalf("unexpected copy progress: %+v", events)
+		}
+		if last := events[len(events)-1]; last.Phase != "remove" || last.Bytes != 13 || last.TotalBytes != 13 {
+			t.Fatalf("unexpected removal progress: %+v", last)
+		}
 		if info, err := os.Stat(filepath.Join(target, "nested", "empty")); err != nil || !info.IsDir() {
 			t.Fatalf("empty subfolder was not copied: %v", err)
 		}
@@ -65,7 +95,7 @@ func TestWindowsCrossVolumeMove(t *testing.T) {
 		if err := os.WriteFile(target, []byte("existing content"), 0o666); err != nil {
 			t.Fatal(err)
 		}
-		if err := moveAcrossVolumes(source, target); !errors.Is(err, os.ErrExist) {
+		if err := moveAcrossVolumes(source, target, nil); !errors.Is(err, os.ErrExist) {
 			t.Fatalf("expected destination conflict, got %v", err)
 		}
 		assertMoveTestFile(t, source)

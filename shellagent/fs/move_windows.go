@@ -7,30 +7,43 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-var copyFileW = windows.NewLazySystemDLL("kernel32.dll").NewProc("CopyFileW")
+var (
+	copyFileExW          = windows.NewLazySystemDLL("kernel32.dll").NewProc("CopyFileExW")
+	copyProgressCallback = windows.NewCallback(func(_, transferred, _, _, _, _, _, _, id uintptr) uintptr {
+		if handler, ok := copyProgressHandlers.Load(id); ok {
+			handler.(func(int64))(int64(transferred))
+		}
+		return 0 // PROGRESS_CONTINUE
+	})
+	copyProgressHandlers sync.Map
+	copyProgressID       atomic.Uintptr
+)
 
 type moveEntry struct {
 	path string
 	info windows.ByHandleFileInformation
 }
 
-func movePath(source, target string) error {
+func movePath(source, target string, report func(MoveProgress)) error {
 	err := os.Rename(source, target)
 	if !errors.Is(err, windows.ERROR_NOT_SAME_DEVICE) {
 		return err
 	}
-	if err := moveAcrossVolumes(source, target); err != nil {
+	if err := moveAcrossVolumes(source, target, report); err != nil {
 		return fmt.Errorf("move across drives: %w", err)
 	}
 	return nil
 }
 
-func moveAcrossVolumes(source, target string) error {
+func moveAcrossVolumes(source, target string, report func(MoveProgress)) error {
 	source, err := filepath.Abs(source)
 	if err != nil {
 		return err
@@ -56,6 +69,7 @@ func moveAcrossVolumes(source, target string) error {
 	stagedItem := filepath.Join(stage, "item")
 
 	var entries []moveEntry
+	var totalBytes int64
 	err = filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -70,24 +84,45 @@ func moveAcrossVolumes(source, target string) error {
 		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || (!entry.IsDir() && !entry.Type().IsRegular()) {
 			return fmt.Errorf("cannot move this type of file across drives: %s", path)
 		}
-		relative, err := filepath.Rel(source, path)
-		if err != nil {
-			return err
-		}
-		stagedPath := filepath.Join(stagedItem, relative)
-		if entry.IsDir() {
-			err = os.Mkdir(stagedPath, 0o777)
-		} else {
-			err = copyWindowsFile(path, stagedPath)
-		}
-		if err != nil {
-			return err
+		if !entry.IsDir() {
+			totalBytes += moveFileSize(info)
 		}
 		entries = append(entries, moveEntry{path, info})
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+
+	var copied int64
+	var lastReport time.Time
+	for _, entry := range entries {
+		relative, err := filepath.Rel(source, entry.path)
+		if err != nil {
+			return err
+		}
+		stagedPath := filepath.Join(stagedItem, relative)
+		if entry.info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+			if err := os.Mkdir(stagedPath, 0o777); err != nil {
+				return err
+			}
+			continue
+		}
+		size := moveFileSize(entry.info)
+		var reportFile func(int64)
+		if report != nil {
+			reportFile = func(transferred int64) {
+				if time.Since(lastReport) >= 150*time.Millisecond {
+					lastReport = time.Now()
+					report(MoveProgress{Phase: "copy", Name: filepath.Base(entry.path), Bytes: copied + min(transferred, size), TotalBytes: totalBytes})
+				}
+			}
+			reportFile(0)
+		}
+		if err := copyWindowsFile(entry.path, stagedPath, reportFile); err != nil {
+			return err
+		}
+		copied += size
 	}
 
 	for _, entry := range entries {
@@ -107,6 +142,9 @@ func moveAcrossVolumes(source, target string) error {
 	if err := windows.MoveFile(from, to); err != nil {
 		return &os.PathError{Op: "move", Path: target, Err: err}
 	}
+	if report != nil {
+		report(MoveProgress{Phase: "remove", Bytes: copied, TotalBytes: totalBytes})
+	}
 
 	// Delete only copied entries, so files added during the move are preserved.
 	for i := len(entries) - 1; i >= 0; i-- {
@@ -120,6 +158,10 @@ func moveAcrossVolumes(source, target string) error {
 		}
 	}
 	return nil
+}
+
+func moveFileSize(info windows.ByHandleFileInformation) int64 {
+	return int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)
 }
 
 func (entry moveEntry) checkSource(checkContents bool) error {
@@ -157,7 +199,7 @@ func windowsMoveInfo(path string) (windows.ByHandleFileInformation, error) {
 	return info, nil
 }
 
-func copyWindowsFile(source, target string) error {
+func copyWindowsFile(source, target string, report func(int64)) error {
 	from, err := windowsMovePath(source)
 	if err != nil {
 		return err
@@ -166,9 +208,17 @@ func copyWindowsFile(source, target string) error {
 	if err != nil {
 		return err
 	}
-	// CopyFileW streams the data and preserves Windows file attributes and streams.
+	var callback, id uintptr
+	// On 32-bit Windows the native callback passes 64-bit counts in pairs of
+	// words. Those builds can still report at file boundaries.
+	if report != nil && unsafe.Sizeof(id) == 8 {
+		id = copyProgressID.Add(1)
+		copyProgressHandlers.Store(id, report)
+		defer copyProgressHandlers.Delete(id)
+		callback = copyProgressCallback
+	}
 	const failIfExists = 1
-	if result, _, err := copyFileW.Call(uintptr(unsafe.Pointer(from)), uintptr(unsafe.Pointer(to)), failIfExists); result == 0 {
+	if result, _, err := copyFileExW.Call(uintptr(unsafe.Pointer(from)), uintptr(unsafe.Pointer(to)), callback, id, 0, failIfExists); result == 0 {
 		return &os.LinkError{Op: "copy", Old: source, New: target, Err: err}
 	}
 	return nil
