@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.117"
+  version "0.1.118"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.117/dynapp-shell-agent-0.1.117-darwin-arm64"
-      sha256 "d4cda8cedd758cd5340c584c8eb6d0751fdaf6f8259ca0f5902cf51f10c995b5"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.118/dynapp-shell-agent-0.1.118-darwin-arm64"
+      sha256 "9b9f0b5b4377bbf1ac8ebe9070c6c40ddb9672044823ab78c423d106e64ddc88"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.117/dynapp-shell-agent-0.1.117-darwin-amd64"
-      sha256 "3b420cf2dc8daae48298eb4f802af734a1cf288190ed919b3c67107c27b431db"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.118/dynapp-shell-agent-0.1.118-darwin-amd64"
+      sha256 "56faa550d40da24ffdc6b725fa7df8d5dee90cb1a7baf5e713ea124cabe55185"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.117/dynapp-shell-agent-0.1.117-linux-arm64"
-      sha256 "a4a2d23424deefa4b84f7aecd1e6011ffd79159efccd7c02cbeeb9afaaa088c4"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.118/dynapp-shell-agent-0.1.118-linux-arm64"
+      sha256 "c56daf17be014081d6afd64bd6f8e63e3cab55ca4408d058190b2cf0a5b96139"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.117/dynapp-shell-agent-0.1.117-linux-amd64"
-      sha256 "f1841e48182cf6cc54197566f54ef9900fb32ed79541066215976a8d7a54c9d2"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.118/dynapp-shell-agent-0.1.118-linux-amd64"
+      sha256 "9f997b548a152dabc4697bcba05c78f2ff378874094b7fd4ceadf4ad6af4ac02"
     end
   end
 
