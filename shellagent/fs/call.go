@@ -109,7 +109,7 @@ func Call(method string, args []any, body []byte) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return nil, os.Rename(source, target)
+		return nil, movePath(source, target)
 	case "remove":
 		value, err := pathArg(0, "Target path")
 		if err != nil {

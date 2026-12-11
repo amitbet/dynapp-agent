@@ -884,7 +884,12 @@ func (s *Server) serveAuthenticatedSocket(ctx context.Context, carrierSocket pro
 				sendRefusal(connection, ctx, "fs-error", request, s.refusal(&authentication, required, ""))
 				continue
 			}
-			s.handleFilesystem(connection, ctx, request, body)
+			if request.Method == "move" {
+				// A cross-drive move can take minutes. Keep reading the control channel.
+				go s.handleFilesystem(connection, ctx, request, body)
+			} else {
+				s.handleFilesystem(connection, ctx, request, body)
+			}
 		case "exec":
 			required := "fs.execFile"
 			if request.Command != "" {

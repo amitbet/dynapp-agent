@@ -65,6 +65,8 @@ jobs:
         run: go test . -run 'WindowsSelfUpdate' -count=1 -timeout 3m
       - name: Windows file associations
         run: go test ./shellagent/assoc -count=1
+      - name: Windows filesystem moves
+        run: go test ./shellagent/fs -count=1
 
   macos-update:
     runs-on: macos-latest
