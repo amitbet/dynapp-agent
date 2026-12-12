@@ -594,8 +594,17 @@ with the agent and stop with it. Management is RPC service `hostedServers`
 very-high permission `servers.manage` and never available to shared (scoped)
 sockets.
 
+Every server gets `host.crypto` without a permission: SHA-256, HMAC-SHA256,
+PBKDF2-SHA256 (100 000–2 000 000 iterations), AES-256-GCM, P-256 ECIES
+`seal`/`open` with `sealKeyPair`, and `timingSafeEqual`, all on base64
+values of at most 1 MiB. Crypto time does not count against the 10 s
+JavaScript budget. Request handlers see `ctx.user.authTime` and
+`ctx.user.amr` when the caller's identity token carries Dyner's step-up
+`auth_time`/`amr` claims (`serverkit.Identity.AuthTime`/`AMR` for Go
+servers).
+
 See [docs/hosted-servers.md](docs/hosted-servers.md) for the sandbox API,
-limits, the HTTP surface and the extension points for secret scanning and the
+the sealed-value format, limits, the HTTP surface and the extension points for secret scanning and the
 agent-based assistant.
 
 ## Verified contract

@@ -84,8 +84,8 @@ dynamic `import("qjs:std")` sees no files. The entry is evaluated as a
 classic script in strict mode.
 
 Each call may use **10 s of JavaScript execution**. Time spent blocked in a
-host API (`host.net.request`, a model-backed `host.secrets.scan`) does not
-count; a call's wall clock is capped at 3 minutes. A call that runs out is
+host API (`host.net.request`, a model-backed `host.secrets.scan`,
+`host.crypto.*` such as a 600 000-iteration PBKDF2) does not count; a call's wall clock is capped at 3 minutes. A call that runs out is
 cancelled by tearing the runtime down; the agent rebuilds it (status
 `restarting`, `onStart` runs again, in-memory JS state is lost). Five
 timeouts or crashes (out of memory, Wasm trap) within 60 s stop the server
@@ -104,6 +104,47 @@ throws `PermissionDenied`):
 | `host.log(level, …args)`, `console.*` | – | to `logs/server.log` and the log ring |
 | `host.now()`, `host.uuid()`, `host.randomBase64(n ≤ 1024)` | – | |
 | `host.net.request({url, method, headers, body, bodyBase64, timeoutMs})` | `server.net` | URL and every redirect must match `connect`; 16 MiB response; ≤ 60 s |
+| `host.crypto.*` (below) | – | Go standard library; binary values are standard base64 |
+
+### `host.crypto`
+
+Always available. Every binary argument and result is standard base64
+(padding optional on input) and at most 1 MiB decoded. Bad input throws
+`InvalidArgument`; a failed authentication check throws `DecryptFailed`.
+
+| Function | Result | Notes |
+| --- | --- | --- |
+| `sha256(dataB64)` | digest b64 (32 bytes) | |
+| `hmacSha256(keyB64, dataB64)` | MAC b64 (32 bytes) | key must not be empty |
+| `pbkdf2(password, saltB64, iterations, lengthBytes)` | key b64 | PBKDF2-HMAC-SHA256; `password` is a string (UTF-8, ≤ 4096 bytes); salt 8–1024 bytes; iterations integer 100 000–2 000 000; length 16–64 |
+| `aesGcmEncrypt(keyB64, plaintextB64, aadB64?)` | `{iv, ciphertext}` | AES-256-GCM: key 32 bytes; `iv` is a random 12-byte nonce; `ciphertext` is the encrypted bytes followed by the 16-byte tag |
+| `aesGcmDecrypt(keyB64, ivB64, ciphertextB64, aadB64?)` | plaintext b64 | same AAD as encryption (absent = empty); `DecryptFailed` on a wrong key, AAD or changed data |
+| `sealKeyPair()` | `{publicKey, privateKey}` | P-256: `publicKey` is the 65-byte uncompressed point (`0x04‖X‖Y`); `privateKey` is the raw 32-byte big-endian scalar (not PKCS#8) |
+| `seal(publicKeyB64, plaintextB64)` | sealed b64 | ECIES, format below |
+| `open(privateKeyB64, sealedB64)` | plaintext b64 | `DecryptFailed` for a wrong key or changed/garbled data; `InvalidArgument` for a malformed private key |
+| `timingSafeEqual(aB64, bB64)` | boolean | constant time for equal lengths; different lengths are `false` |
+| `utf8ToBase64(text)`, `base64ToUtf8(b64)` | string | the latter throws `InvalidArgument` for non-UTF-8 bytes |
+
+Sealed format, version 1 (`seal`):
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | version `0x01` |
+| 1 | 65 | ephemeral P-256 public key, uncompressed |
+| 66 | 12 | AES-GCM nonce |
+| 78 | n + 16 | AES-256-GCM ciphertext of the n-byte plaintext, then the tag |
+
+The AES key is `HKDF-SHA256(ikm = ECDH(ephemeral, recipient), salt =
+ephemeral public key ‖ recipient public key, info = "dynapp-seal-v1")`,
+32 bytes; the GCM additional data is bytes 0–65 (version and ephemeral key).
+A sealed value is 94 bytes longer than its plaintext.
+
+Crypto time is excluded from the 10 s JavaScript budget like other host
+calls; the 3-minute wall clock still bounds a call. Typical use: derive a
+key-encryption key with `pbkdf2` (600 000 iterations, 16-byte random salt),
+wrap a `sealKeyPair` private key with `aesGcmEncrypt`, `seal` new values to
+the public key without the password, and `open` them only after unlocking.
+Keep unwrapped keys in JS memory only; they are lost on a restart.
 
 ## HTTP surface
 
@@ -122,8 +163,13 @@ On `127.0.0.1:<port>`:
 `req = {method, path, query, headers, body, bodyBase64}` (headers lower-case
 without `authorization`/`cookie`; `audio/*`, `image/*`, `video/*`,
 `application/octet-stream` and other binary or non-UTF-8 bodies arrive as
-`bodyBase64`; 16 MiB limit). `ctx = {user:{sub,email,name,role}, api,
-requestId}`. The response is `{status?, headers?, json? | body? |
+`bodyBase64`; 16 MiB limit). `ctx = {user:{sub,email,name,role,authTime,amr}, api,
+requestId}`. `user.authTime` (milliseconds since the epoch) and `user.amr`
+(for example `["google"]`) come from the identity token's optional
+`auth_time`/`amr` claims, which Dyner adds after a step-up sign-in ("sign in
+with Google again"); without them `authTime` is `null` and `amr` is `[]`.
+Check both (for example `authTime` within the last 5 minutes and `amr`
+including `"google"`) before acting on fresh proof. The response is `{status?, headers?, json? | body? |
 bodyBase64?}`. A JS exception answers 500 (details in the server log), a
 timeout 504.
 
@@ -163,6 +209,8 @@ Without a scanner `host.secrets.scan` finds nothing (`redact` with explicit
 spans still works; `hosted.RedactSpans` is the shared implementation).
 Without an assistant factory `/v1/assistant/*` answers 501. The factory
 receives `hosted.AssistantOptions` with a `Runner` that lists
-`server.assistant.tools` and runs them in the sandbox with `ctx.user`; when
+`server.assistant.tools` and runs them in the sandbox with `ctx.user`
+(`authTime` is always `null` and `amr` `[]` there: tool calls never carry
+step-up proof); when
 the server declares `server.secrets`, every string in a tool result is
 passed through the scanner's redaction before it is returned.
