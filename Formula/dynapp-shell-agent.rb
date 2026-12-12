@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.122"
+  version "0.1.123"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.122/dynapp-shell-agent-0.1.122-darwin-arm64"
-      sha256 "7874135eceff4d09414eddf8d2d883701ef0f6f478a88835562a18419da42523"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.123/dynapp-shell-agent-0.1.123-darwin-arm64"
+      sha256 "e8db1d7b0ff8894e6bc0e2957b4d0073b82ac0fa783551f43ca75e1575579efd"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.122/dynapp-shell-agent-0.1.122-darwin-amd64"
-      sha256 "8f4b156dc45eaa7b5d52c5687113bc4aa179d25d28811bcf9eddd1fb6d5a4c1c"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.123/dynapp-shell-agent-0.1.123-darwin-amd64"
+      sha256 "80b034c7056f28a0effc9026bbf27a19174d1bba4cd9370d229948fc6a811531"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.122/dynapp-shell-agent-0.1.122-linux-arm64"
-      sha256 "b67aa236a474b45288511d022745428e16b26802923868fcd9050823278bda27"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.123/dynapp-shell-agent-0.1.123-linux-arm64"
+      sha256 "84c69d34d6dd3e00dcfddd3e411035b8529acc0f93c5fd9fc5e7fe8d80504bcf"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.122/dynapp-shell-agent-0.1.122-linux-amd64"
-      sha256 "664a93795a098438e99aa8653522b270092815f4218de5856bea437403f26d5d"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.123/dynapp-shell-agent-0.1.123-linux-amd64"
+      sha256 "fab7140692c5fd24707b3541a0d68d323ee87d9657f7801b5495e6bf8541e3e3"
     end
   end
 
