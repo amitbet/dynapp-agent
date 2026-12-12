@@ -26,6 +26,13 @@ type Identity struct {
 	Environment string `json:"environment,omitempty"`
 	Service     string `json:"service,omitempty"`
 	API         string `json:"api"`
+	// AuthTime is when the user last actually signed in (the token's
+	// optional auth_time claim). Dyner sets it only on tokens issued after a
+	// step-up sign-in; it is the zero time otherwise.
+	AuthTime time.Time `json:"authTime,omitzero"`
+	// AMR lists how that sign-in happened (the optional amr claim), for
+	// example ["google"]. It is nil when the token has no amr claim.
+	AMR []string `json:"amr,omitempty"`
 }
 
 var (
@@ -130,6 +137,8 @@ func (k *Kit) VerifyToken(token string) (Identity, error) {
 		Role        string          `json:"role"`
 		Environment string          `json:"environment"`
 		Service     string          `json:"service"`
+		AuthTime    *float64        `json:"auth_time"`
+		AMR         []string        `json:"amr"`
 	}
 	if json.Unmarshal(pb, &c) != nil {
 		return Identity{}, ErrInvalidToken
@@ -151,9 +160,16 @@ func (k *Kit) VerifyToken(token string) (Identity, error) {
 		return Identity{}, fmt.Errorf("%w: subject", ErrInvalidToken)
 	case c.Role != "owner" && c.Role != "member" && c.Role != "guest":
 		return Identity{}, fmt.Errorf("%w: role", ErrInvalidToken)
+	case c.AuthTime != nil && (*c.AuthTime <= 0 || *c.AuthTime-s > now):
+		return Identity{}, fmt.Errorf("%w: auth_time", ErrInvalidToken)
 	}
-	return Identity{Sub: c.Sub, Email: c.Email, Name: c.Name, App: c.App, Role: c.Role,
-		Environment: c.Environment, Service: c.Service, API: c.API}, nil
+	id := Identity{Sub: c.Sub, Email: c.Email, Name: c.Name, App: c.App, Role: c.Role,
+		Environment: c.Environment, Service: c.Service, API: c.API, AMR: c.AMR}
+	if c.AuthTime != nil {
+		seconds := *c.AuthTime
+		id.AuthTime = time.Unix(int64(seconds), int64((seconds-float64(int64(seconds)))*1e9)).UTC()
+	}
+	return id, nil
 }
 
 type identityKey struct{}
