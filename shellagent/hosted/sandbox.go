@@ -72,6 +72,7 @@ const prelude = `(function () {
     if (value instanceof Error) return value.stack ? value.message + "\n" + value.stack : String(value);
     try { const text = JSON.stringify(value); return text === undefined ? String(value) : text; } catch (_) { return String(value); }
   }
+  function opt(value) { return value === undefined || value === null ? null : String(value); }
   function format(args) { return Array.prototype.map.call(args, show).join(" "); }
   function freeze(object) {
     Object.freeze(object);
@@ -99,6 +100,19 @@ const prelude = `(function () {
     uuid: () => call("uuid", {}),
     randomBase64: (n) => call("randomBase64", { n: n }),
     net: { request: (options) => call("net.request", options || {}) },
+    crypto: {
+      sha256: (data) => call("crypto.sha256", { data: String(data) }),
+      hmacSha256: (key, data) => call("crypto.hmacSha256", { key: String(key), data: String(data) }),
+      pbkdf2: (password, salt, iterations, length) => call("crypto.pbkdf2", { password: String(password), salt: String(salt), iterations: iterations, length: length }),
+      aesGcmEncrypt: (key, plaintext, aad) => call("crypto.aesGcmEncrypt", { key: String(key), plaintext: String(plaintext), aad: opt(aad) }),
+      aesGcmDecrypt: (key, iv, ciphertext, aad) => call("crypto.aesGcmDecrypt", { key: String(key), iv: String(iv), ciphertext: String(ciphertext), aad: opt(aad) }),
+      sealKeyPair: () => call("crypto.sealKeyPair", {}),
+      seal: (publicKey, plaintext) => call("crypto.seal", { publicKey: String(publicKey), plaintext: String(plaintext) }),
+      open: (privateKey, sealed) => call("crypto.open", { privateKey: String(privateKey), sealed: String(sealed) }),
+      timingSafeEqual: (a, b) => call("crypto.timingSafeEqual", { a: String(a), b: String(b) }),
+      utf8ToBase64: (text) => call("crypto.utf8ToBase64", { text: String(text) }),
+      base64ToUtf8: (data) => call("crypto.base64ToUtf8", { data: String(data) }),
+    },
   });
   Object.defineProperty(g, "host", { value: host, writable: false, configurable: false, enumerable: false });
   const logAt = (level) => function () { call("log", { level: level, message: format(arguments) }); };
@@ -355,8 +369,9 @@ func (sb *sandbox) invokeLocked(kind, payload string) (reply string, err error) 
 		return "", fmt.Errorf("%w: %v", ErrSandboxCrashed, err)
 	}
 	if value.IsPromise() {
+		// Await hands the promise to js_std_await, which frees it; freeing
+		// it again here would corrupt the QuickJS heap.
 		awaited, awaitErr := value.Await()
-		value.Free()
 		if awaitErr != nil {
 			// finish/fail never reject, so this is a runtime failure.
 			return "", fmt.Errorf("%w: %v", ErrSandboxCrashed, awaitErr)

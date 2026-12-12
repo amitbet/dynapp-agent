@@ -18,7 +18,13 @@ It provides:
 - `Verify` / `Middleware`: checks a server-scoped DynApp identity token
   (ES256 via `<issuer>/.well-known/jwks.json`, `iss`, `aud` =
   `dynapp:server/<instanceId>`, `exp`/`nbf` with 30 s skew, `api` provided)
-  and puts the `Identity` in the request context.
+  and puts the `Identity` in the request context. `Identity.AuthTime` and
+  `Identity.AMR` carry the optional `auth_time` (seconds) and `amr` claims
+  Dyner adds after a step-up sign-in ("sign in with Google again"); they are
+  the zero time and nil otherwise. Check both (for example `AuthTime` within
+  the last 5 minutes and `AMR` containing `"google"`) before revealing
+  something that needs fresh proof. A future or non-numeric `auth_time` makes
+  the token invalid.
 
 mDNS (`_dynapp._tcp`) is not implemented yet. Loopback announcement and the
 agent's port probe still find the server.

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -270,7 +271,7 @@ func TestVerifyHappyPathAndMiddleware(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &id)
 	want := Identity{Sub: "amit-bet", Email: "a@example.com", Name: "Amit", App: "amit-bet/formfuel", Role: "owner",
 		Environment: "env_1", Service: "svc_1", API: "amit-bet/formfuel-journal"}
-	if rec.Code != 200 || id != want {
+	if rec.Code != 200 || !reflect.DeepEqual(id, want) || !id.AuthTime.IsZero() || id.AMR != nil {
 		t.Fatal(rec.Code, rec.Body)
 	}
 	if !ServerScoped(token) {
@@ -430,5 +431,45 @@ func TestAnnounce(t *testing.T) {
 	noPort, _ := New(Config{DataDir: t.TempDir(), Name: "n", Provides: []API{{"a/b", 1}}})
 	if err := noPort.Announce(context.Background()); err == nil {
 		t.Fatal("announce without a port")
+	}
+}
+
+func TestVerifyStepUpClaims(t *testing.T) {
+	is := newIssuer(t)
+	k := testKit(t, is, t.TempDir())
+	authTime := time.Now().Add(-90 * time.Second).Unix()
+	c := claims(is, k)
+	c["auth_time"] = authTime
+	c["amr"] = []string{"google"}
+	id, err := k.VerifyToken(is.sign(t, is.key, is.kid, c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !id.AuthTime.Equal(time.Unix(authTime, 0)) || !reflect.DeepEqual(id.AMR, []string{"google"}) {
+		t.Fatalf("%+v", id)
+	}
+	// JSON round trip keeps both fields.
+	data, _ := json.Marshal(id)
+	var back Identity
+	if err := json.Unmarshal(data, &back); err != nil || !back.AuthTime.Equal(id.AuthTime) || !reflect.DeepEqual(back.AMR, id.AMR) {
+		t.Fatalf("%s %+v %v", data, back, err)
+	}
+
+	bad := map[string]any{
+		"future auth_time": time.Now().Add(5 * time.Minute).Unix(),
+		"zero auth_time":   0,
+		"string auth_time": "yesterday",
+	}
+	for name, value := range bad {
+		c := claims(is, k)
+		c["auth_time"] = value
+		if _, err := k.VerifyToken(is.sign(t, is.key, is.kid, c)); !errors.Is(err, ErrInvalidToken) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	c = claims(is, k)
+	c["amr"] = "google"
+	if _, err := k.VerifyToken(is.sign(t, is.key, is.kid, c)); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("amr string: %v", err)
 	}
 }

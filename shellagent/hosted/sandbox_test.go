@@ -240,6 +240,12 @@ globalThis.server = {
 	if _, err := sb.Call("handle", map[string]any{"req": map[string]any{"mode": "reject"}}); !errors.As(err, &jsErr) || jsErr.Message != "rejected" {
 		t.Fatalf("reject err = %v", err)
 	}
+	// Awaited promises are freed once (by js_std_await); a double free
+	// corrupts the heap and crashes a later call.
+	for i := 0; i < 50; i++ {
+		callJSON(t, sb, "handle", map[string]any{"req": map[string]any{"mode": "async"}})
+		_, _ = sb.Call("handle", map[string]any{"req": map[string]any{"mode": "reject"}})
+	}
 	meta := callJSON(t, sb, "assistant", map[string]any{})
 	if meta["name"] != "notes" || len(meta["tools"].([]any)) != 1 {
 		t.Fatalf("assistant meta %v", meta)

@@ -120,6 +120,9 @@ func decodeArgs(payload json.RawMessage, target any) error {
 }
 
 func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (any, error) {
+	if strings.HasPrefix(op, "crypto.") {
+		return h.cryptoOp(ctx, op, payload)
+	}
 	switch op {
 	case "db.exec", "db.query":
 		if !h.spec.Has(PermStore) {
