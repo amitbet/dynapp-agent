@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.123"
+  version "0.1.124"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.123/dynapp-shell-agent-0.1.123-darwin-arm64"
-      sha256 "e8db1d7b0ff8894e6bc0e2957b4d0073b82ac0fa783551f43ca75e1575579efd"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.124/dynapp-shell-agent-0.1.124-darwin-arm64"
+      sha256 "857b6d720d7b91c4efee31a4dd6d8eddad2f428ed31590705e99dab278a40ad6"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.123/dynapp-shell-agent-0.1.123-darwin-amd64"
-      sha256 "80b034c7056f28a0effc9026bbf27a19174d1bba4cd9370d229948fc6a811531"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.124/dynapp-shell-agent-0.1.124-darwin-amd64"
+      sha256 "b234cd3f0fa05d86ce72719aebdf2bf871c9b4c0d74245d7fce1e92e89a2d7ff"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.123/dynapp-shell-agent-0.1.123-linux-arm64"
-      sha256 "84c69d34d6dd3e00dcfddd3e411035b8529acc0f93c5fd9fc5e7fe8d80504bcf"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.124/dynapp-shell-agent-0.1.124-linux-arm64"
+      sha256 "5be04296de7571c77f8b64598e071c9f1bbae1bfbb4fec9d75d5607f5f1294db"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.123/dynapp-shell-agent-0.1.123-linux-amd64"
-      sha256 "fab7140692c5fd24707b3541a0d68d323ee87d9657f7801b5495e6bf8541e3e3"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.124/dynapp-shell-agent-0.1.124-linux-amd64"
+      sha256 "a8c3c4b59c5b894f384d6dd4884476847ea26e99662435ce65f880a9b1988d45"
     end
   end
 
