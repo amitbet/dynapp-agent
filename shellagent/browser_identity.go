@@ -127,6 +127,15 @@ func (s *Server) authenticateDirectLocal(ctx context.Context, socket protocolSoc
 // catalog launch. Direct reconnects keep the saved grant; permissions an
 // update added become one pending Dyner request.
 func (s *Server) continuePairedIdentity(ctx context.Context, socket protocolSocket, config Config, identity BrowserIdentity, init directLocalInit, requestOrigin string) (socketAuthentication, directLocalOutcome) {
+	if !identity.Authority && !identity.Shared && config.isAuthorityOrigin(requestOrigin) {
+		// A key first seen as a Dyner-synced remote-access identity (or an
+		// app grant) is still the Dyner client when it connects from the
+		// authority origin: record it as the authority, exactly as an unknown
+		// key from that origin would be. The other record stays untouched.
+		authority := BrowserIdentity{KeyID: identity.KeyID, PublicKeyJWK: identity.PublicKeyJWK, Origin: identity.Origin}
+		applyBrowserClient(&authority, init.Client)
+		return s.recordAuthorityIdentity(ctx, config, authority, init), directLocalOK
+	}
 	changed := applyBrowserClient(&identity, init.Client)
 	persist := func() {
 		if !changed {
@@ -406,15 +415,22 @@ func originEquivalent(identityOrigin, candidate string) bool {
 }
 
 func matchDirectLocalIdentity(identities []BrowserIdentity, init directLocalInit, proof directLocalProof, nonce, requestOrigin string) (BrowserIdentity, bool) {
-	for _, identity := range identities {
-		if identity.KeyID != proof.KeyID || !originEquivalent(identity.Origin, proof.Origin) || !originEquivalent(identity.Origin, requestOrigin) {
-			continue
-		}
-		if identity.StoreID != "" && !identity.Authority && init.App != nil && identity.StoreID != init.App.StoreID {
-			continue
-		}
-		if verifyBrowserProof(identity, nonce, proof.Origin, proof.Signature) {
-			return identity, true
+	// The same key can have several records (a Dyner-synced remote-access
+	// identity and the local authority record). The authority record wins.
+	for _, authorityPass := range []bool{true, false} {
+		for _, identity := range identities {
+			if identity.Authority != authorityPass {
+				continue
+			}
+			if identity.KeyID != proof.KeyID || !originEquivalent(identity.Origin, proof.Origin) || !originEquivalent(identity.Origin, requestOrigin) {
+				continue
+			}
+			if identity.StoreID != "" && !identity.Authority && init.App != nil && identity.StoreID != init.App.StoreID {
+				continue
+			}
+			if verifyBrowserProof(identity, nonce, proof.Origin, proof.Signature) {
+				return identity, true
+			}
 		}
 	}
 	return BrowserIdentity{}, false

@@ -1022,3 +1022,71 @@ func mustURL(t *testing.T, raw string) *url.URL {
 	}
 	return parsed
 }
+
+// A Dyner client whose key was first synced from Dyner as a remote-access
+// identity (no authority, no grants) must still be the permission authority
+// when it connects locally from the Dyner origin.
+func TestSyncedIdentityFromAuthorityOriginBecomesAuthority(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	dyner := permissionTestDyner(t)
+	defer dyner.Close()
+	browser := newTestBrowser(t)
+	synced := BrowserIdentity{KeyID: browser.keyID, PublicKeyJWK: browser.key, Origin: "https://dynapp.io", UserID: "user-1"}
+	agent := &Server{StateDir: t.TempDir(), Config: Config{DynerBaseURL: "https://dynapp.io", AppDomain: "dynapp.io", BrowserIdentities: []BrowserIdentity{synced}}, DynerHTTPClient: dyner.Client()}
+	server := httptest.NewServer(agent.Handler())
+	defer server.Close()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		connection, hello := dialTestAgent(t, ctx, server, testDialOptions{
+			Origin:        "https://dynapp.io",
+			StoreID:       "amit-bet/dyner",
+			Declared:      []string{"apps.manage"},
+			Browser:       browser,
+			ReturnPending: true,
+		})
+		if hello["type"] != "hello" || !stringSliceHas(anyStrings(hello["capabilities"]), permissionsManage) {
+			t.Fatalf("attempt %d: authority handshake = %#v", attempt, hello)
+		}
+		connection.Close(websocket.StatusNormalClosure, "")
+	}
+	stored, err := LoadConfig(agent.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorities, syncedKept := 0, false
+	for _, identity := range stored.BrowserIdentities {
+		if identity.KeyID != browser.keyID {
+			continue
+		}
+		if identity.Authority {
+			authorities++
+		} else if identity.UserID == "user-1" {
+			syncedKept = true
+		}
+	}
+	if authorities != 1 || !syncedKept {
+		t.Fatalf("identities after promotion = %#v", stored.BrowserIdentities)
+	}
+}
+
+// The promotion is limited to the authority origin: a synced identity from
+// an ordinary app origin never gains permissions.manage.
+func TestSyncedIdentityFromAppOriginIsNotPromoted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	dyner := permissionTestDyner(t)
+	defer dyner.Close()
+	browser := newTestBrowser(t)
+	synced := BrowserIdentity{KeyID: browser.keyID, PublicKeyJWK: browser.key, Origin: "https://amitbet-notes.dynapp.io", UserID: "user-1"}
+	agent := &Server{StateDir: t.TempDir(), Config: Config{DynerBaseURL: "https://dynapp.io", AppDomain: "dynapp.io", BrowserIdentities: []BrowserIdentity{synced}}, DynerHTTPClient: dyner.Client()}
+	server := httptest.NewServer(agent.Handler())
+	defer server.Close()
+	connection, hello := dialTestAgent(t, ctx, server, testDialOptions{
+		Origin: "https://amitbet-notes.dynapp.io", StoreID: "amit-bet/notes", Browser: browser, ReturnPending: true,
+	})
+	defer connection.Close(websocket.StatusNormalClosure, "")
+	if stringSliceHas(anyStrings(hello["capabilities"]), permissionsManage) {
+		t.Fatalf("app origin gained permissions.manage: %#v", hello)
+	}
+}
