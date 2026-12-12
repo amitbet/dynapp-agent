@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.120"
+  version "0.1.121"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.120/dynapp-shell-agent-0.1.120-darwin-arm64"
-      sha256 "f2ededb0a0bd92501d65d899bc136731630242f353e3d3968f20fd839163354e"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.121/dynapp-shell-agent-0.1.121-darwin-arm64"
+      sha256 "10ed8579afb75147c5fe2037e312e05cf2773a830005ee97fee0212cd797edc3"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.120/dynapp-shell-agent-0.1.120-darwin-amd64"
-      sha256 "763aff7a8bdc4c4b2480f412431001c4d4af1d8a614ce7f10920014ed0217019"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.121/dynapp-shell-agent-0.1.121-darwin-amd64"
+      sha256 "b7c8fbbd158c6065bed043353303563d01bbd0823f6402b05a70f49126bbd5e5"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.120/dynapp-shell-agent-0.1.120-linux-arm64"
-      sha256 "cd25a26c2dcb965382454d8c5ee9e19a02d79dc23f23a991c24b2b2373889d2c"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.121/dynapp-shell-agent-0.1.121-linux-arm64"
+      sha256 "d650107195b6a79f76dee4726b85e9671012117cbbb82aaffbceacb30c796834"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.120/dynapp-shell-agent-0.1.120-linux-amd64"
-      sha256 "b64e7c85060500d0f2ac5ac24837a8e1cca819745cc28155aee55a2ca0ed0be8"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.121/dynapp-shell-agent-0.1.121-linux-amd64"
+      sha256 "a72bec8ceba62be4ae6fd54d2fe010558c2146c0e40ffb2bf83c8d9e22048b88"
     end
   end
 
