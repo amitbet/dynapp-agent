@@ -518,6 +518,22 @@ func binaryMedia(contentType string) bool {
 	return false
 }
 
+// jsUser is ctx.user for an HTTP request. authTime (milliseconds since the
+// epoch) and amr come from a step-up identity token's auth_time and amr
+// claims; authTime is null and amr empty without them.
+func jsUser(identity serverkit.Identity) map[string]any {
+	var authTime any
+	if !identity.AuthTime.IsZero() {
+		authTime = identity.AuthTime.UnixMilli()
+	}
+	amr := identity.AMR
+	if amr == nil {
+		amr = []string{}
+	}
+	return map[string]any{"sub": identity.Sub, "email": identity.Email, "name": identity.Name, "role": identity.Role,
+		"authTime": authTime, "amr": amr}
+}
+
 func (s *server) serveJS(w http.ResponseWriter, r *http.Request, identity serverkit.Identity) {
 	s.requests.Add(1)
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
@@ -537,7 +553,7 @@ func (s *server) serveJS(w http.ResponseWriter, r *http.Request, identity server
 	}
 	requestID := randomID()
 	ctx := map[string]any{
-		"user":      map[string]any{"sub": identity.Sub, "email": identity.Email, "name": identity.Name, "role": identity.Role},
+		"user":      jsUser(identity),
 		"api":       identity.API,
 		"requestId": requestID,
 	}
@@ -720,7 +736,10 @@ func (t *toolRunner) Call(ctx context.Context, user AssistantIdentity, name stri
 		return nil, err
 	}
 	raw, err := t.s.call("tool", map[string]any{"name": name, "args": decoded,
-		"ctx": map[string]any{"user": map[string]any{"sub": user.Sub, "email": user.Email, "name": user.Name, "role": user.Role}}})
+		// Assistant tool calls run later than the request that started them,
+		// so they never carry step-up proof: authTime is null, amr empty.
+		"ctx": map[string]any{"user": map[string]any{"sub": user.Sub, "email": user.Email, "name": user.Name, "role": user.Role,
+			"authTime": nil, "amr": []string{}}}})
 	if err != nil {
 		return nil, err
 	}

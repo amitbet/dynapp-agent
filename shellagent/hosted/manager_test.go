@@ -110,10 +110,20 @@ func (d *fakeDyner) serve(w http.ResponseWriter, r *http.Request) {
 
 func (d *fakeDyner) token(t *testing.T, instanceID, api, sub string) string {
 	t.Helper()
+	return d.tokenWith(t, instanceID, api, sub, nil)
+}
+
+// tokenWith mints an identity token with extra claims (auth_time, amr).
+func (d *fakeDyner) tokenWith(t *testing.T, instanceID, api, sub string, extra map[string]any) string {
+	t.Helper()
 	now := time.Now().Unix()
 	header, _ := json.Marshal(map[string]any{"alg": "ES256", "typ": "JWT", "kid": "k1"})
-	claims, _ := json.Marshal(map[string]any{"iss": d.srv.URL, "sub": sub, "email": sub + "@example.com", "name": "User " + sub,
-		"app": "acme/notes", "aud": "dynapp:server/" + instanceID, "api": api, "role": "owner", "iat": now, "nbf": now, "exp": now + 300})
+	fields := map[string]any{"iss": d.srv.URL, "sub": sub, "email": sub + "@example.com", "name": "User " + sub,
+		"app": "acme/notes", "aud": "dynapp:server/" + instanceID, "api": api, "role": "owner", "iat": now, "nbf": now, "exp": now + 300}
+	for key, value := range extra {
+		fields[key] = value
+	}
+	claims, _ := json.Marshal(fields)
 	input := b64url.EncodeToString(header) + "." + b64url.EncodeToString(claims)
 	digest := sha256.Sum256([]byte(input))
 	r, s, err := ecdsa.Sign(rand.Reader, d.key, digest[:])
@@ -166,6 +176,7 @@ globalThis.server = {
     if (req.path === "/v1/echo") {
       return { status: 200, headers: { "content-type": "audio/ogg", "x-len": String((req.bodyBase64 || "").length) }, bodyBase64: req.bodyBase64 };
     }
+    if (req.path === "/v1/whoami") { return { json: ctx.user }; }
     if (req.path === "/v1/spin") { while (true) {} }
     if (req.path === "/v1/throw") { throw new Error("boom"); }
     return { status: 404, json: { error: "not found" } };
@@ -292,6 +303,17 @@ func TestManagerInstallServeUpdateUninstall(t *testing.T) {
 	}
 	if cfg := list["cfg"].(map[string]any); cfg["greeting"] != "hello" || cfg["mode"] != "fast" || cfg["apiKey"] != "" {
 		t.Fatalf("cfg %v", cfg)
+	}
+	// ctx.user carries step-up proof only when the token has it.
+	_, _, body = doRequest(t, "GET", base+"/v1/whoami", token, "", nil)
+	if !strings.Contains(string(body), `"authTime":null`) || !strings.Contains(string(body), `"amr":[]`) || !strings.Contains(string(body), `"role":"owner"`) {
+		t.Fatalf("whoami %s", body)
+	}
+	authTime := time.Now().Add(-time.Minute).Unix()
+	stepUp := dyner.tokenWith(t, entry.InstanceID, "acme/notes", "u1", map[string]any{"auth_time": authTime, "amr": []string{"google"}})
+	_, _, body = doRequest(t, "GET", base+"/v1/whoami", stepUp, "", nil)
+	if !strings.Contains(string(body), fmt.Sprintf(`"authTime":%d`, authTime*1000)) || !strings.Contains(string(body), `"amr":["google"]`) {
+		t.Fatalf("whoami step-up %s", body)
 	}
 	// Other users see their own data only.
 	_, _, body = doRequest(t, "GET", base+"/v1/notes", dyner.token(t, entry.InstanceID, "acme/notes", "u2"), "", nil)
@@ -531,7 +553,7 @@ func TestManagerAssistantWiring(t *testing.T) {
 	source := `globalThis.server = {
   handle(req) { return { json: { scanned: host.secrets.scan("pw hunter2"), redacted: host.secrets.redact("pw hunter2") } }; },
   assistant: { name: "notes", instructions: "Answer briefly.", tools: {
-    read_note: { description: "Read", inputSchema: { type: "object" }, run(args, ctx) { return { text: "my password is hunter2", user: ctx.user.sub, id: args.id }; } },
+    read_note: { description: "Read", inputSchema: { type: "object" }, run(args, ctx) { return { text: "my password is hunter2", user: ctx.user.sub, id: args.id, authTime: ctx.user.authTime, amr: ctx.user.amr }; } },
   } },
 };`
 	dyner := newFakeDyner(t, manifest, source)
@@ -575,7 +597,8 @@ func TestManagerAssistantWiring(t *testing.T) {
 	base := fmt.Sprintf("http://127.0.0.1:%d", entry.Port)
 	token := dyner.token(t, entry.InstanceID, "acme/notes", "u7")
 	status, _, body := doRequest(t, "GET", base+"/v1/assistant/sessions", token, "", nil)
-	if status != 200 || !strings.Contains(string(body), "[secret:password]") || strings.Contains(string(body), "hunter2") || !strings.Contains(string(body), `"user":"u7"`) {
+	if status != 200 || !strings.Contains(string(body), "[secret:password]") || strings.Contains(string(body), "hunter2") || !strings.Contains(string(body), `"user":"u7"`) ||
+		!strings.Contains(string(body), `"authTime":null`) || !strings.Contains(string(body), `"amr":[]`) {
 		t.Fatalf("assistant %d %s", status, body)
 	}
 	if status, _, _ = doRequest(t, "GET", base+"/v1/assistant/sessions", "", "", nil); status != 401 {
