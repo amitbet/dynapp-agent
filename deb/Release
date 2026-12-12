@@ -1,0 +1,11 @@
+Origin: DynApp Agent
+Label: dynapp-agent
+Architectures: amd64 arm64
+Description: DynApp agent packages
+Date: Sat, 12 Dec 2026 15:59:22 +0000
+MD5Sum:
+ 3dc64b35c17101304cb24a5f80a4891e 2748 Packages
+ df4885112a0ab8f8bc8f7401e0d95caa 974 Packages.gz
+SHA256:
+ faaed43e631887709bd6ff02d27325e14f768b814e1b0a5f11e7e6b2d094eebe 2748 Packages
+ d6917f561e20a89b07465976a4153244f21e8dec607b8f14ad7c41ae4a7e4def 974 Packages.gz
