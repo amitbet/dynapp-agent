@@ -355,8 +355,9 @@ func (sb *sandbox) invokeLocked(kind, payload string) (reply string, err error) 
 		return "", fmt.Errorf("%w: %v", ErrSandboxCrashed, err)
 	}
 	if value.IsPromise() {
+		// Await hands the promise to js_std_await, which frees it; freeing
+		// it again here would corrupt the QuickJS heap.
 		awaited, awaitErr := value.Await()
-		value.Free()
 		if awaitErr != nil {
 			// finish/fail never reject, so this is a runtime failure.
 			return "", fmt.Errorf("%w: %v", ErrSandboxCrashed, awaitErr)
