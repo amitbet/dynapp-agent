@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.118"
+  version "0.1.120"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.118/dynapp-shell-agent-0.1.118-darwin-arm64"
-      sha256 "9b9f0b5b4377bbf1ac8ebe9070c6c40ddb9672044823ab78c423d106e64ddc88"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.120/dynapp-shell-agent-0.1.120-darwin-arm64"
+      sha256 "f2ededb0a0bd92501d65d899bc136731630242f353e3d3968f20fd839163354e"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.118/dynapp-shell-agent-0.1.118-darwin-amd64"
-      sha256 "56faa550d40da24ffdc6b725fa7df8d5dee90cb1a7baf5e713ea124cabe55185"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.120/dynapp-shell-agent-0.1.120-darwin-amd64"
+      sha256 "763aff7a8bdc4c4b2480f412431001c4d4af1d8a614ce7f10920014ed0217019"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.118/dynapp-shell-agent-0.1.118-linux-arm64"
-      sha256 "c56daf17be014081d6afd64bd6f8e63e3cab55ca4408d058190b2cf0a5b96139"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.120/dynapp-shell-agent-0.1.120-linux-arm64"
+      sha256 "cd25a26c2dcb965382454d8c5ee9e19a02d79dc23f23a991c24b2b2373889d2c"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.118/dynapp-shell-agent-0.1.118-linux-amd64"
-      sha256 "9f997b548a152dabc4697bcba05c78f2ff378874094b7fd4ceadf4ad6af4ac02"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.120/dynapp-shell-agent-0.1.120-linux-amd64"
+      sha256 "b64e7c85060500d0f2ac5ac24837a8e1cca819745cc28155aee55a2ca0ed0be8"
     end
   end
 
