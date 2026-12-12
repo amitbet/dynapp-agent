@@ -10,7 +10,7 @@ import (
 
 func TestTrashPathsRecyclesFilesOnWindows(t *testing.T) {
 	dir := t.TempDir()
-	names := []string{"one.txt", "with space.txt", "it's.txt", "ש.txt"}
+	names := []string{"The Institute - S01E02 - Shots for Dots [1080p].mkv", "with space.txt", "it's.txt", "ש.txt"}
 	paths := make([]string, len(names))
 	for i, name := range names {
 		paths[i] = filepath.Join(dir, name)
@@ -32,5 +32,14 @@ func TestTrashPathsRecyclesFilesOnWindows(t *testing.T) {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Errorf("%s still exists after trash (err=%v)", path, err)
 		}
+	}
+}
+
+func TestRecycleVetoesPermanentDelete(t *testing.T) {
+	if int32(preDeleteItem(0, 0x2, 0)) >= 0 {
+		t.Fatal("allowed a permanent delete")
+	}
+	if preDeleteItem(0, 0x82, 0) != 0 {
+		t.Fatal("blocked recycling")
 	}
 }
