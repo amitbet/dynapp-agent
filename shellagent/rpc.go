@@ -19,6 +19,19 @@ func rpcError(socket protocolSocket, ctx context.Context, request message, err e
 	send(socket, ctx, frame)
 }
 func (s *Server) handleRPC(socket protocolSocket, ctx context.Context, agents *agentService, request message, body []byte) {
+	if request.Service == "hostedServers" {
+		// Installs download and start a server; keep the socket's read
+		// loop free. Writes are serialized per connection.
+		go func() {
+			result, err := s.handleHostedServersRPC(ctx, request)
+			if err != nil {
+				rpcError(socket, ctx, request, err)
+				return
+			}
+			rpcResult(socket, ctx, request, result)
+		}()
+		return
+	}
 	var result any
 	var err error
 	switch request.Service {

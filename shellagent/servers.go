@@ -161,13 +161,30 @@ func (r *serverRegistry) recordEntry(address, scheme, source string, descriptor 
 	}
 	now := r.clock()
 	r.pruneLocked(now)
-	if existing, ok := r.entries[descriptor.InstanceID]; ok && existing.Address != address && existing.Source == "announce" && source != "announce" &&
+	if existing, ok := r.entries[descriptor.InstanceID]; ok && existing.Address != address && localServerSource(existing.Source) && !localServerSource(source) &&
 		now.Sub(time.UnixMilli(existing.VerifiedAt)) < serverLoopbackPreference {
 		return
 	}
 	r.entries[descriptor.InstanceID] = serverEntry{
 		InstanceID: descriptor.InstanceID, Address: address, Scheme: scheme,
 		Descriptor: descriptor, Source: source, VerifiedAt: now.UnixMilli(),
+	}
+}
+
+// localServerSource: a server on this machine, recorded at its loopback
+// address (announced, or hosted by this agent).
+func localServerSource(source string) bool { return source == "announce" || source == "hosted" }
+
+// removeEntriesAt drops entries recorded at address from source (a hosted
+// server that stopped) and their verify cache.
+func (r *serverRegistry) removeEntriesAt(address, source string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, entry := range r.entries {
+		if entry.Address == address && entry.Source == source {
+			delete(r.entries, id)
+			delete(r.verified, verificationKey(address, id))
+		}
 	}
 }
 

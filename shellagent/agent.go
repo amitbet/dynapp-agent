@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/amitbet/dynapp-agent/shellagent/fs"
+	"github.com/amitbet/dynapp-agent/shellagent/hosted"
 	"github.com/amitbet/dynapp-agent/shellagent/portmap"
 	"github.com/amitbet/dynapp-agent/shellagent/proc"
 	"nhooyr.io/websocket"
@@ -113,6 +114,17 @@ type Server struct {
 
 	// servers is the Phase 3a discovery state and verify cache.
 	servers serverRegistry
+
+	// HostedSecretScanner and HostedAssistantFactory plug secret scanning and
+	// the agent-based assistant into hosted servers. Nil uses the
+	// process-wide hosted.RegisterSecretScanner/RegisterAssistantFactory.
+	HostedSecretScanner    hosted.SecretScanner
+	HostedAssistantFactory hosted.AssistantFactory
+	hostedMu               sync.Mutex
+	hosted                 *hosted.Manager
+	hostedCancel           context.CancelFunc
+	// hostedHTTPClient overrides the client for package downloads (tests).
+	hostedHTTPClient *http.Client
 
 	// autoApprovePairings lets in-process tests skip the authority decision;
 	// production never sets it.
@@ -368,6 +380,7 @@ func (s *Server) ListenAndServe() error {
 		}
 	}
 	s.startIdentitySync()
+	s.startHostedServers()
 	// No idle relay socket: a browser that cannot reach this machine directly
 	// asks Dyner for one, and the sync loop below opens it on demand.
 	s.startSelfUpdater()
@@ -601,6 +614,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if lanClose != nil {
 		_ = lanClose()
 	}
+	s.stopHostedServers()
 	s.stopMesh()
 	s.stopNativeHost()
 	s.closeLivePreviews()
@@ -1104,6 +1118,8 @@ func rpcCapability(request message) string {
 		return ""
 	case "servers":
 		return serversRPCCapability(request)
+	case "hostedServers":
+		return hostedServersPermission
 	default:
 		return request.Service
 	}
@@ -1112,7 +1128,7 @@ func rpcCapability(request message) string {
 func capabilities() []string {
 	result := []string{
 		"fs.remote", "fs.exec", "fs.execFile", "fs.home", "fs.roots", "fs.list", "fs.stat", "fs.readText", "fs.writeText", "fs.readBase64", "fs.writeBase64", "fs.mkdir", "fs.copy", "fs.move", "fs.remove", "fs.dirSize", "fs.diskUsage", "fs.readChunk", "fs.writeChunk", "fs.trash", "fs.openPath", "fs.openWith", "fs.execTerminal", "fs.pack", "fs.watch",
-		"net.tcp.connect", "net.udp.connect", "net.protocol.http", "net.protocol.https", "net.protocol.ftp", "net.protocol.sftp", "net.protocol.rdp", "agent.session", "calendar.read", "search.files", "secrets.manage", "sessions.manage", "system.ports.read", "system.processes.terminate", "fileAssociations.manage", "externalOpen.files", "file.import", "clipboard.read", "clipboard.write", "apps.manage", "apps.publish", "servers.connect",
+		"net.tcp.connect", "net.udp.connect", "net.protocol.http", "net.protocol.https", "net.protocol.ftp", "net.protocol.sftp", "net.protocol.rdp", "agent.session", "calendar.read", "search.files", "secrets.manage", "sessions.manage", "system.ports.read", "system.processes.terminate", "fileAssociations.manage", "externalOpen.files", "file.import", "clipboard.read", "clipboard.write", "apps.manage", "apps.publish", "servers.connect", "servers.manage",
 	}
 	if runtime.GOOS == "darwin" {
 		result = append(result, "drag.files")
@@ -1275,6 +1291,7 @@ func protocolFeatures(version int, carriers ...carrierCapabilities) map[string]b
 		"httpBinaryBody":      true,
 		"httpBinaryReply":     true,
 		"servers":             true,
+		"hostedServers":       true,
 		"multiplexedChannels": true,
 		"reliableStreams":     carrier.reliableStreams,
 		"datagrams":           carrier.datagrams,

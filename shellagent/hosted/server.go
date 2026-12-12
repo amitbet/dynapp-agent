@@ -1,0 +1,755 @@
+package hosted
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/amitbet/dynapp-agent/serverkit"
+)
+
+const maxRequestBody = 16 << 20
+
+// server is one installed hosted server.
+type server struct {
+	m       *Manager
+	storeID string
+	dir     string
+	log     *serverLog
+
+	// opMu serializes start and stop.
+	opMu sync.Mutex
+
+	mu        sync.Mutex
+	record    installRecord
+	pkg       *Package
+	status    string
+	startedAt int64
+	lastError string
+	failures  []time.Time
+
+	// running pieces, guarded by mu; replaced only under opMu.
+	kit             *serverkit.Kit
+	host            *hostAPI
+	sandbox         *sandbox
+	listener        net.Listener
+	httpServer      *http.Server
+	assistant       http.Handler
+	assistantCloser io.Closer
+	tools           []AssistantTool
+
+	requests atomic.Int64
+	errors   atomic.Int64
+}
+
+func (m *Manager) newServer(storeID string, record installRecord) *server {
+	dir := m.installDir(storeID)
+	s := &server{m: m, storeID: storeID, dir: dir, record: record, status: StatusStopped,
+		log: newServerLog(filepath.Join(dir, "logs", "server.log"))}
+	if record.Manifest != nil {
+		if pkg, err := ParsePackage(record.Manifest); err == nil {
+			s.pkg = pkg
+		} else {
+			s.lastError = err.Error()
+		}
+	}
+	return s
+}
+
+func (s *server) packageSpec() *Package {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pkg
+}
+
+func (s *server) isActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listener != nil
+}
+
+func (s *server) entry() Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entryLocked()
+}
+
+func (s *server) entryLocked() Entry {
+	entry := Entry{StoreID: s.storeID, Version: s.record.Version, RevisionID: s.record.RevisionID, InstanceID: s.record.InstanceID,
+		Port: s.record.Port, Status: s.status, Enabled: s.record.Enabled, StartedAt: s.startedAt, LastError: s.lastError, Provides: []API{}}
+	if s.pkg != nil {
+		entry.Name = s.pkg.Name
+		entry.Provides = append(entry.Provides, s.pkg.Server.Provides...)
+		if s.pkg.Icon != "" && s.record.RevisionID != "" {
+			if _, err := validEntryPath(s.pkg.Icon); err == nil {
+				entry.Icon = contentURL(s.m.dynerBase(), s.storeID, s.record.RevisionID, s.pkg.Icon)
+			}
+		}
+	}
+	if entry.Name == "" {
+		entry.Name = s.storeID
+	}
+	return entry
+}
+
+func (s *server) statusInfo() StatusInfo {
+	s.mu.Lock()
+	info := StatusInfo{Entry: s.entryLocked(), Requests: s.requests.Load(), Errors: s.errors.Load()}
+	info.Assistant.Active = s.assistant != nil
+	sb := s.sandbox
+	s.mu.Unlock()
+	if sb != nil {
+		info.MemoryBytes = sb.MemoryBytes()
+	}
+	return info
+}
+
+func (s *server) setStatus(status, lastError string) {
+	s.mu.Lock()
+	s.status = status
+	if lastError != "" || status == StatusRunning {
+		s.lastError = lastError
+	}
+	s.mu.Unlock()
+}
+
+// config returns the effective config values (defaults applied, secrets
+// included).
+func (s *server) config() map[string]any {
+	s.mu.Lock()
+	pkg := s.pkg
+	s.mu.Unlock()
+	if pkg == nil {
+		return map[string]any{}
+	}
+	stored, err := readConfigFile(filepath.Join(s.dir, "config.json"))
+	if err != nil {
+		s.log.Add("warn", err.Error())
+		stored = map[string]any{}
+	}
+	return effectiveConfig(pkg.Server.Config, stored)
+}
+
+// start brings the server up: sandbox, hooks, serverkit and the loopback
+// listener. It is a no-op when the server is already listening.
+func (s *server) start() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.Lock()
+	if s.listener != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	pkg, record := s.pkg, s.record
+	s.status = StatusStarting
+	s.failures = nil
+	s.mu.Unlock()
+	err := s.startLocked(pkg, record)
+	if err != nil {
+		s.teardown()
+		s.setStatus(StatusCrashed, err.Error())
+		s.log.Add("error", "start failed: "+err.Error())
+		return err
+	}
+	return nil
+}
+
+func (s *server) startLocked(pkg *Package, record installRecord) error {
+	if pkg == nil {
+		return errors.New("the install has no valid server manifest")
+	}
+	source, err := os.ReadFile(filepath.Join(s.dir, "code", filepath.FromSlash(pkg.Server.Entry)))
+	if err != nil {
+		return fmt.Errorf("could not read the server code: %w", err)
+	}
+	if !utf8.Valid(source) {
+		return errors.New("the server code is not UTF-8")
+	}
+	dataDir := filepath.Join(s.dir, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	kit, err := serverkit.New(serverkit.Config{DataDir: dataDir, Name: pkg.Name, Version: record.Version, Provides: kitAPIs(pkg.Server.Provides),
+		Apps: pkg.Server.Apps, Issuer: s.m.dynerBase(), Port: record.Port, HTTPClient: s.m.opts.JWKSClient})
+	if err != nil {
+		return err
+	}
+	host := &hostAPI{spec: pkg.Server, dataDir: dataDir, log: s.log, config: s.config, scanner: s.m.scanner(), client: s.m.opts.NetClient}
+	sb := newSandbox(pkg.Server.Entry, string(source), host)
+	if s.m.opts.CallBudget > 0 {
+		sb.budget = s.m.opts.CallBudget
+	}
+	s.mu.Lock()
+	s.kit, s.host, s.sandbox = kit, host, sb
+	if record.InstanceID != kit.InstanceID() {
+		s.record.InstanceID = kit.InstanceID()
+		record = s.record
+		s.mu.Unlock()
+		_ = writeInstallRecord(filepath.Join(s.dir, "install.json"), record)
+	} else {
+		s.mu.Unlock()
+	}
+	if err := s.bootSandbox(pkg, record.InstallHookPending); err != nil {
+		return err
+	}
+	if record.InstallHookPending {
+		s.mu.Lock()
+		s.record.InstallHookPending = false
+		record = s.record
+		s.mu.Unlock()
+		_ = writeInstallRecord(filepath.Join(s.dir, "install.json"), record)
+	}
+	if pkg.Server.Has(PermAgent) {
+		if err := s.startAssistant(pkg, record.Port); err != nil {
+			s.log.Add("warn", "assistant unavailable: "+err.Error())
+		}
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(record.Port)))
+	if err != nil {
+		return fmt.Errorf("port %d is not available: %w", record.Port, err)
+	}
+	httpServer := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	s.mu.Lock()
+	s.listener, s.httpServer = listener, httpServer
+	s.status, s.lastError, s.startedAt = StatusRunning, "", time.Now().UnixMilli()
+	s.mu.Unlock()
+	go func() {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.log.Add("error", "listener stopped: "+err.Error())
+		}
+	}()
+	s.log.Addf("info", "running on 127.0.0.1:%d (instance %s)", record.Port, kit.InstanceID())
+	s.m.logf("hosted server %s running on 127.0.0.1:%d", s.storeID, record.Port)
+	if s.m.opts.OnRunning != nil {
+		go s.m.opts.OnRunning(s.storeID, record.Port)
+	}
+	return nil
+}
+
+// bootSandbox evaluates the code, checks its shape and runs the hooks.
+func (s *server) bootSandbox(pkg *Package, runInstallHook bool) error {
+	s.mu.Lock()
+	sb := s.sandbox
+	s.mu.Unlock()
+	if err := sb.Start(); err != nil {
+		return err
+	}
+	raw, err := sb.Call("check", map[string]any{})
+	if err != nil {
+		return err
+	}
+	var shape struct {
+		Handle    bool `json:"handle"`
+		Assistant bool `json:"assistant"`
+	}
+	_ = json.Unmarshal(raw, &shape)
+	if !shape.Handle {
+		return errors.New("the server code must define globalThis.server.handle")
+	}
+	if pkg.Server.Has(PermAgent) && !shape.Assistant {
+		return errors.New("server.agent is declared but the code defines no server.assistant")
+	}
+	hookCtx := map[string]any{"storeId": s.storeID}
+	if runInstallHook {
+		if _, err := sb.Call("hook", map[string]any{"name": "onInstall", "ctx": hookCtx}); err != nil {
+			return fmt.Errorf("onInstall: %w", err)
+		}
+	}
+	if _, err := sb.Call("hook", map[string]any{"name": "onStart", "ctx": hookCtx}); err != nil {
+		return fmt.Errorf("onStart: %w", err)
+	}
+	if pkg.Server.Has(PermAgent) {
+		raw, err := sb.Call("assistant", map[string]any{})
+		if err != nil {
+			return fmt.Errorf("server.assistant: %w", err)
+		}
+		var meta struct {
+			Tools []AssistantTool `json:"tools"`
+		}
+		_ = json.Unmarshal(raw, &meta)
+		s.mu.Lock()
+		s.tools = meta.Tools
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+func (s *server) startAssistant(pkg *Package, port int) error {
+	factory := s.m.assistantFactory()
+	if factory == nil {
+		return errors.New("this agent has no assistant runtime")
+	}
+	s.mu.Lock()
+	sb := s.sandbox
+	s.mu.Unlock()
+	raw, err := sb.Call("assistant", map[string]any{})
+	if err != nil {
+		return err
+	}
+	var meta struct {
+		Name         string `json:"name"`
+		Instructions string `json:"instructions"`
+	}
+	_ = json.Unmarshal(raw, &meta)
+	if meta.Name == "" {
+		return errors.New("server.assistant.name is required")
+	}
+	dataDir := filepath.Join(s.dir, "data", "assistant")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	options := AssistantOptions{
+		DataDir: dataDir, Name: meta.Name, Instructions: meta.Instructions, Providers: pkg.Server.AgentProviders(),
+		Provider: func() string { value, _ := s.config()["agentProvider"].(string); return value },
+		Runner:   &toolRunner{s: s},
+		Redact:   func(text string) string { return s.currentHost().redact(text) },
+		BaseURL:  func() string { return "http://127.0.0.1:" + strconv.Itoa(port) },
+		Logf:     func(level, message string) { s.log.Add(level, message) },
+	}
+	handler, closer, err := factory(options)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.assistant, s.assistantCloser = handler, closer
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *server) currentHost() *hostAPI {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.host == nil {
+		return &hostAPI{spec: &Spec{}}
+	}
+	return s.host
+}
+
+// stop shuts the server down and sets status (stopped or crashed).
+func (s *server) stop(status, lastError string) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.Lock()
+	port, wasListening := s.record.Port, s.listener != nil
+	s.mu.Unlock()
+	s.teardown()
+	s.setStatus(status, lastError)
+	if wasListening {
+		s.log.Add("info", "stopped")
+		if s.m.opts.OnStopped != nil {
+			go s.m.opts.OnStopped(s.storeID, port)
+		}
+	}
+}
+
+func (s *server) teardown() {
+	s.mu.Lock()
+	httpServer, sb, host, closer := s.httpServer, s.sandbox, s.host, s.assistantCloser
+	s.listener, s.httpServer, s.sandbox, s.host, s.kit = nil, nil, nil, nil, nil
+	s.assistant, s.assistantCloser, s.tools = nil, nil, nil
+	s.mu.Unlock()
+	if closer != nil {
+		_ = closer.Close()
+	}
+	if httpServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = httpServer.Shutdown(ctx)
+		cancel()
+		_ = httpServer.Close()
+	}
+	if sb != nil {
+		sb.Close()
+	}
+	if host != nil {
+		host.close()
+	}
+}
+
+// call runs one sandbox call and handles timeouts and crashes: the runtime
+// is rebuilt (status restarting), or after crashLimit failures in
+// crashWindow the server is stopped as crashed.
+func (s *server) call(kind string, input any) (json.RawMessage, error) {
+	s.mu.Lock()
+	sb := s.sandbox
+	pkg := s.pkg
+	s.mu.Unlock()
+	if sb == nil {
+		return nil, errSandboxStopped
+	}
+	raw, err := sb.Call(kind, input)
+	if !errors.Is(err, ErrCallTimeout) && !errors.Is(err, ErrSandboxCrashed) {
+		return raw, err
+	}
+	s.log.Add("error", err.Error())
+	s.mu.Lock()
+	now := time.Now()
+	recent := s.failures[:0]
+	for _, at := range s.failures {
+		if now.Sub(at) < crashWindow {
+			recent = append(recent, at)
+		}
+	}
+	s.failures = append(recent, now)
+	looping := len(s.failures) >= crashLimit
+	current := s.sandbox == sb
+	if current && !looping {
+		s.status = StatusRestarting
+	}
+	s.mu.Unlock()
+	if !current {
+		return nil, err
+	}
+	if looping {
+		s.log.Addf("error", "%d failures within %v; stopped until restarted", crashLimit, crashWindow)
+		go s.stop(StatusCrashed, "crash loop: "+err.Error())
+		return nil, err
+	}
+	if restartErr := s.bootSandbox(pkg, false); restartErr != nil {
+		s.log.Add("error", "restart failed: "+restartErr.Error())
+		go s.stop(StatusCrashed, restartErr.Error())
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.sandbox == sb && s.status == StatusRestarting {
+		s.status = StatusRunning
+	}
+	s.mu.Unlock()
+	s.log.Add("info", "runtime restarted")
+	return nil, err
+}
+
+// ---- HTTP ----
+
+func (s *server) handler() http.Handler {
+	s.mu.Lock()
+	kit := s.kit
+	s.mu.Unlock()
+	mux := http.NewServeMux()
+	wellKnown := kit.Handler()
+	mux.Handle(serverkit.DescriptorPath, wellKnown)
+	mux.Handle(serverkit.DescriptorPath+"/", wellKnown)
+	mux.HandleFunc("/health", s.serveHealth)
+	mux.HandleFunc("/_mcp/", s.serveMCP)
+	authenticated := kit.Middleware(http.HandlerFunc(s.serveAuthenticated))
+	mux.Handle("/", authenticated)
+	return mux
+}
+
+func (s *server) serveHealth(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	pkg, kit, assistant := s.pkg, s.kit, s.assistant != nil
+	version := s.record.Version
+	scanner := s.host != nil && s.host.scanner != nil
+	s.mu.Unlock()
+	if pkg == nil || kit == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "name": pkg.Name, "version": version, "instanceId": kit.InstanceID(),
+		"features": map[string]bool{"dynappServer": true, "hosted": true, "assistant": assistant, "secretScan": scanner && pkg.Server.Has(PermSecrets)},
+	})
+}
+
+// serveMCP is the unauthenticated loopback MCP endpoint; the assistant
+// handler checks its per-run token.
+func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	assistant := s.assistant
+	s.mu.Unlock()
+	if assistant == nil || !loopbackPeer(r) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	assistant.ServeHTTP(w, r)
+}
+
+func loopbackPeer(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *server) serveAuthenticated(w http.ResponseWriter, r *http.Request) {
+	identity, _ := serverkit.IdentityFrom(r.Context())
+	s.mu.Lock()
+	pkg, assistant := s.pkg, s.assistant
+	s.mu.Unlock()
+	if pkg != nil && pkg.Server.Has(PermAgent) && (r.URL.Path == "/v1/assistant" || strings.HasPrefix(r.URL.Path, "/v1/assistant/")) {
+		if assistant == nil {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "the assistant is not available on this machine"})
+			return
+		}
+		user := AssistantIdentity{Sub: identity.Sub, Email: identity.Email, Name: identity.Name, Role: identity.Role}
+		assistant.ServeHTTP(w, r.WithContext(WithAssistantIdentity(r.Context(), user)))
+		return
+	}
+	s.serveJS(w, r, identity)
+}
+
+// binaryMedia reports whether a request body crosses into JS as base64.
+func binaryMedia(contentType string) bool {
+	media := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	switch {
+	case strings.HasPrefix(media, "audio/"), strings.HasPrefix(media, "image/"), strings.HasPrefix(media, "video/"),
+		strings.HasPrefix(media, "font/"), media == "application/octet-stream", media == "application/pdf",
+		media == "application/zip", media == "application/gzip", strings.HasPrefix(media, "multipart/"):
+		return true
+	}
+	return false
+}
+
+func (s *server) serveJS(w http.ResponseWriter, r *http.Request, identity serverkit.Identity) {
+	s.requests.Add(1)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	if err != nil {
+		s.errors.Add(1)
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body is larger than 16 MiB"})
+		return
+	}
+	request := map[string]any{"method": r.Method, "path": r.URL.Path, "query": queryMap(r.URL.Query()), "headers": headerMap(r.Header),
+		"body": nil, "bodyBase64": nil}
+	if len(body) > 0 {
+		if binaryMedia(r.Header.Get("Content-Type")) || !utf8.Valid(body) {
+			request["bodyBase64"] = base64.StdEncoding.EncodeToString(body)
+		} else {
+			request["body"] = string(body)
+		}
+	}
+	requestID := randomID()
+	ctx := map[string]any{
+		"user":      map[string]any{"sub": identity.Sub, "email": identity.Email, "name": identity.Name, "role": identity.Role},
+		"api":       identity.API,
+		"requestId": requestID,
+	}
+	raw, err := s.call("handle", map[string]any{"req": request, "ctx": ctx})
+	if err != nil {
+		s.errors.Add(1)
+		var jsErr *JSError
+		switch {
+		case errors.As(err, &jsErr):
+			detail := jsErr.Error()
+			if jsErr.Stack != "" {
+				detail += "\n" + jsErr.Stack
+			}
+			s.log.Addf("error", "%s %s failed (%s): %s", r.Method, r.URL.Path, requestID, detail)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error", "requestId": requestID})
+		case errors.Is(err, ErrCallTimeout):
+			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": "the server took too long", "requestId": requestID})
+		case errors.Is(err, errSandboxStopped):
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the server is restarting", "requestId": requestID})
+		default:
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "the server failed", "requestId": requestID})
+		}
+		return
+	}
+	if err := writeJSResponse(w, raw); err != nil {
+		s.errors.Add(1)
+		s.log.Addf("error", "%s %s returned an invalid response (%s): %v", r.Method, r.URL.Path, requestID, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error", "requestId": requestID})
+	}
+}
+
+func queryMap(values url.Values) map[string]string {
+	result := make(map[string]string, len(values))
+	for key, list := range values {
+		if len(list) > 0 {
+			result[key] = list[0]
+		}
+	}
+	return result
+}
+
+func headerMap(header http.Header) map[string]string {
+	result := make(map[string]string, len(header))
+	for name, values := range header {
+		lower := strings.ToLower(name)
+		if lower == "authorization" || lower == "cookie" || lower == "proxy-authorization" {
+			continue
+		}
+		result[lower] = strings.Join(values, ", ")
+	}
+	return result
+}
+
+var blockedResponseHeaders = map[string]bool{
+	"content-length": true, "transfer-encoding": true, "connection": true, "keep-alive": true, "upgrade": true,
+	"trailer": true, "te": true, "proxy-authenticate": true, "set-cookie": true,
+}
+
+func writeJSResponse(w http.ResponseWriter, raw json.RawMessage) error {
+	var response struct {
+		Status     *float64        `json:"status"`
+		Headers    map[string]any  `json:"headers"`
+		JSON       json.RawMessage `json:"json"`
+		Body       *string         `json:"body"`
+		BodyBase64 *string         `json:"bodyBase64"`
+	}
+	if string(raw) == "null" || len(raw) == 0 {
+		return errors.New("server.handle returned nothing")
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return errors.New("server.handle must return an object")
+	}
+	status := http.StatusOK
+	if response.Status != nil {
+		status = int(*response.Status)
+		if float64(status) != *response.Status || status < 100 || status > 599 {
+			return fmt.Errorf("invalid status %v", *response.Status)
+		}
+	}
+	var body []byte
+	contentType := ""
+	switch {
+	case response.BodyBase64 != nil:
+		data, err := base64.StdEncoding.DecodeString(*response.BodyBase64)
+		if err != nil {
+			return errors.New("bodyBase64 is not base64")
+		}
+		body, contentType = data, "application/octet-stream"
+	case response.Body != nil:
+		body, contentType = []byte(*response.Body), "text/plain; charset=utf-8"
+	case len(response.JSON) > 0 && string(response.JSON) != "null":
+		body, contentType = response.JSON, "application/json"
+	}
+	header := w.Header()
+	for name, value := range response.Headers {
+		lower := strings.ToLower(name)
+		if blockedResponseHeaders[lower] || !validHeaderName(name) {
+			continue
+		}
+		text := fmt.Sprint(value)
+		if strings.ContainsAny(text, "\r\n\x00") {
+			continue
+		}
+		header.Set(name, text)
+	}
+	if header.Get("Content-Type") == "" && contentType != "" {
+		header.Set("Content-Type", contentType)
+	}
+	header.Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+	return nil
+}
+
+func validHeaderName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for _, r := range name {
+		if !(r == '-' || r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func randomID() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func kitAPIs(list []API) []serverkit.API {
+	result := make([]serverkit.API, 0, len(list))
+	for _, api := range list {
+		result = append(result, serverkit.API{API: api.API, V: api.V})
+	}
+	return result
+}
+
+func validEntryPath(file string) (string, error) {
+	if file == "" || strings.HasPrefix(file, "/") || strings.Contains(file, "\\") {
+		return "", errors.New("invalid path")
+	}
+	for _, part := range strings.Split(file, "/") {
+		if part == "" || part == "." || part == ".." || !entrySegment.MatchString(part) {
+			return "", errors.New("invalid path")
+		}
+	}
+	return file, nil
+}
+
+// ---- assistant tool runner ----
+
+// toolRunner implements AssistantToolRunner on the server's sandbox.
+type toolRunner struct{ s *server }
+
+func (t *toolRunner) Tools() []AssistantTool {
+	t.s.mu.Lock()
+	defer t.s.mu.Unlock()
+	return append([]AssistantTool(nil), t.s.tools...)
+}
+
+func (t *toolRunner) Call(ctx context.Context, user AssistantIdentity, name string, args json.RawMessage) (json.RawMessage, error) {
+	if len(args) == 0 {
+		args = json.RawMessage("{}")
+	}
+	var decoded any
+	if err := json.Unmarshal(args, &decoded); err != nil {
+		return nil, errors.New("tool arguments must be JSON")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	raw, err := t.s.call("tool", map[string]any{"name": name, "args": decoded,
+		"ctx": map[string]any{"user": map[string]any{"sub": user.Sub, "email": user.Email, "name": user.Name, "role": user.Role}}})
+	if err != nil {
+		return nil, err
+	}
+	host := t.s.currentHost()
+	if !host.spec.Has(PermSecrets) {
+		return raw, nil
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, err
+	}
+	return json.Marshal(redactStrings(value, host.redact))
+}
+
+// redactStrings applies redact to every string in a decoded JSON value.
+func redactStrings(value any, redact func(string) string) any {
+	switch typed := value.(type) {
+	case string:
+		return redact(typed)
+	case []any:
+		for i := range typed {
+			typed[i] = redactStrings(typed[i], redact)
+		}
+		return typed
+	case map[string]any:
+		for key, item := range typed {
+			typed[key] = redactStrings(item, redact)
+		}
+		return typed
+	}
+	return value
+}

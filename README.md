@@ -139,6 +139,7 @@ and network details:
 | `shellagent/assoc` | File associations and hosted-app open |
 | `shellagent/desktop` | Tray, hotkeys, screen capture, native drop targets, file-promise, Chromium PWA |
 | `shellagent/apphost` | Node runtime, source snapshots, runnable zips |
+| `shellagent/hosted` | Hosted DynApp servers: install store, QuickJS sandbox, host APIs, loopback HTTP |
 | `internal/agentutil` | Shared argument and path helpers |
 
 `main.go` imports `github.com/amitbet/dynapp-agent/shellagent`.
@@ -573,6 +574,29 @@ rule at each service start so a machine that enabled LAN mode after install
 is covered. macOS adds the signed executable to Application Firewall.
 Uninstalling removes the rule when the platform supports it. Loopback-only
 installs do not change firewall settings.
+
+## Hosted DynApp servers
+
+The agent can install and run **hosted DynApp servers**: store packages whose
+`app.json` has a `server` block and whose code is one open JavaScript file.
+Each runs in its own QuickJS-in-Wasm sandbox (`github.com/fastschema/qjs` on
+wazero, 128 MB, one call at a time) and listens on a stable loopback port
+(9100–9199) as a regular Phase 3a DynApp-aware server: serverkit descriptor
+and challenge, server-scoped tokens, `servers.list/verify`, mesh and relay
+access all work unchanged. The agent records each running server in its
+discovery registry with source `"hosted"`.
+
+Installs live in `<stateDir>/hosted-servers/<owner>/<app>/` (`install.json`,
+`code/`, `data/`, `config.json`, `logs/server.log`). Enabled installs start
+with the agent and stop with it. Management is RPC service `hostedServers`
+(`list`, `install`, `update`, `uninstall`, `start`, `stop`, `restart`,
+`setEnabled`, `logs`, `getConfig`, `setConfig`, `status`), gated by the
+very-high permission `servers.manage` and never available to shared (scoped)
+sockets.
+
+See [docs/hosted-servers.md](docs/hosted-servers.md) for the sandbox API,
+limits, the HTTP surface and the extension points for secret scanning and the
+agent-based assistant.
 
 ## Verified contract
 

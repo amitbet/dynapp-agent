@@ -12,7 +12,7 @@ import (
 // DangerousPermissions are ordinary capabilities that the Dyner permission
 // screen leaves unchecked by default. The agent never suggests them.
 var DangerousPermissions = []string{
-	"secrets.manage", "agent.session", "apps.publish",
+	"secrets.manage", "agent.session", "apps.publish", "servers.manage",
 }
 
 func dangerousPermission(permission string) bool {
@@ -95,7 +95,7 @@ var permissionGroups = []permissionGroup{
 var veryHighPermissions = map[string]bool{
 	"screen.capture": true, "secrets.manage": true, "apps.publish": true,
 	"apps.detach": true, "agent.session": true, "system.processes.terminate": true, "workspaces.shared.manage": true,
-	"permissions.manage": true,
+	"permissions.manage": true, "servers.manage": true,
 }
 
 var highPermissions = map[string]bool{
