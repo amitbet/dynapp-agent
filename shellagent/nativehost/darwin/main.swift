@@ -1123,7 +1123,10 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
       if let url { NSWorkspace.shared.open(url) }
       return nil
     }
-    let popup = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 680), configuration: configuration)
+    let available = (window.screen ?? NSScreen.main)?.visibleFrame.size ?? window.frame.size
+    let width = min(available.width, max(240, windowFeatures.width?.doubleValue ?? 520))
+    let height = min(available.height, max(120, windowFeatures.height?.doubleValue ?? 680))
+    let popup = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: configuration)
     popup.uiDelegate = self
     popup.navigationDelegate = self
     let popupWindow = NSWindow(
@@ -1134,14 +1137,22 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
     popupWindow.center()
     popupWindow.makeKeyAndOrderFront(nil)
     popups.append(popupWindow)
+    NotificationCenter.default.addObserver(self, selector: #selector(popupWillClose(_:)),
+      name: NSWindow.willCloseNotification, object: popupWindow)
     return popup
   }
 
+  @objc private func popupWillClose(_ notification: Notification) {
+    guard let popup = notification.object as? NSWindow else { return }
+    NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: popup)
+    // Release the web view on native title-bar close too, so the opener sees
+    // window.closed and can reclaim any content it moved into the popup.
+    popups.removeAll { $0 === popup }
+    popup.contentView = nil
+  }
+
   func webViewDidClose(_ webView: WKWebView) {
-    if let index = popups.firstIndex(where: { $0.contentView === webView }) {
-      popups[index].close()
-      popups.remove(at: index)
-    }
+    popups.first(where: { $0.contentView === webView })?.close()
   }
 
   func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {

@@ -312,7 +312,11 @@ static void on_popup_ready(WebKitWebView *view, gpointer data) {
   (void)data;
   GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
   gtk_window_set_title(GTK_WINDOW(window), main_window ? gtk_window_get_title(GTK_WINDOW(main_window)) : "");
-  gtk_window_set_default_size(GTK_WINDOW(window), 520, 680);
+  GdkRectangle bounds = {0};
+  webkit_window_properties_get_geometry(webkit_web_view_get_window_properties(view), &bounds);
+  gtk_window_set_default_size(GTK_WINDOW(window),
+      bounds.width > 0 ? MAX(240, bounds.width) : 520,
+      bounds.height > 0 ? MAX(120, bounds.height) : 680);
   if (main_window) gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(main_window));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
   g_signal_connect(view, "close", G_CALLBACK(on_popup_close), window);
