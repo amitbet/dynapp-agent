@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.124"
+  version "0.1.125"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.124/dynapp-shell-agent-0.1.124-darwin-arm64"
-      sha256 "857b6d720d7b91c4efee31a4dd6d8eddad2f428ed31590705e99dab278a40ad6"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.125/dynapp-shell-agent-0.1.125-darwin-arm64"
+      sha256 "c3db60ae2c8201fd6c031923a9800122ed5e362771f0a1c1df487fe4aa920e57"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.124/dynapp-shell-agent-0.1.124-darwin-amd64"
-      sha256 "b234cd3f0fa05d86ce72719aebdf2bf871c9b4c0d74245d7fce1e92e89a2d7ff"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.125/dynapp-shell-agent-0.1.125-darwin-amd64"
+      sha256 "935fbf713ec96e5a480957e1b3f923d00979bf013f54f70c91e605ddfecd6890"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.124/dynapp-shell-agent-0.1.124-linux-arm64"
-      sha256 "5be04296de7571c77f8b64598e071c9f1bbae1bfbb4fec9d75d5607f5f1294db"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.125/dynapp-shell-agent-0.1.125-linux-arm64"
+      sha256 "eebc10bae270a9a8d2706b5d23cbce3631678f5061e83be3e72884178aa0d445"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.124/dynapp-shell-agent-0.1.124-linux-amd64"
-      sha256 "a8c3c4b59c5b894f384d6dd4884476847ea26e99662435ce65f880a9b1988d45"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.125/dynapp-shell-agent-0.1.125-linux-amd64"
+      sha256 "53a734da42391dcd79fd4b4bac1dec8b89f24be2ecae5d5d8874569b9b6c646c"
     end
   end
 
