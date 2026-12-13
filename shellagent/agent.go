@@ -851,6 +851,22 @@ func (s *Server) serveAuthenticatedSocket(ctx context.Context, carrierSocket pro
 	} else if !send(connection, ctx, helloReply) {
 		return
 	}
+	// Keep control frames responsive. Preserve filesystem ordering and bound
+	// concurrent transfers and retained request bodies per logical connection.
+	workCtx, stopWork := context.WithCancel(ctx)
+	defer stopWork()
+	files := orderedRequests(workCtx)
+	httpCalls := orderedRequests(workCtx)
+	transfers := make(chan struct{}, 4)
+	startTransfer := func(run func()) bool {
+		select {
+		case transfers <- struct{}{}:
+			go func() { defer func() { <-transfers }(); run() }()
+			return true
+		default:
+			return false
+		}
+	}
 	for {
 		messageType, data, err := connection.Read(ctx)
 		if err != nil {
@@ -898,11 +914,13 @@ func (s *Server) serveAuthenticatedSocket(ctx context.Context, carrierSocket pro
 				sendRefusal(connection, ctx, "fs-error", request, s.refusal(&authentication, required, ""))
 				continue
 			}
+			run := func() { s.handleFilesystem(connection, workCtx, request, body) }
 			if request.Method == "move" {
-				// A cross-drive move can take minutes. Keep reading the control channel.
-				go s.handleFilesystem(connection, ctx, request, body)
-			} else {
-				s.handleFilesystem(connection, ctx, request, body)
+				if !startTransfer(run) {
+					sendError(connection, ctx, request.ID, "Too many active transfers")
+				}
+			} else if !files(len(data), run) {
+				sendError(connection, ctx, request.ID, "Filesystem queue is full")
 			}
 		case "exec":
 			required := "fs.execFile"
@@ -934,6 +952,15 @@ func (s *Server) serveAuthenticatedSocket(ctx context.Context, carrierSocket pro
 					rpcError(connection, ctx, request, callErr)
 				} else {
 					rpcResult(connection, ctx, request, result)
+				}
+				continue
+			}
+			if request.Service == "http" {
+				// A later frame can refresh grants while this request is in flight.
+				snapshot := authentication
+				request.auth = &snapshot
+				if !httpCalls(len(data), func() { s.handleRPC(connection, workCtx, agents, request, body) }) {
+					rpcError(connection, ctx, request, errors.New("HTTP queue is full"))
 				}
 				continue
 			}
@@ -1337,28 +1364,16 @@ func (s *Server) handleFilesystem(c protocolSocket, ctx context.Context, request
 			send(c, ctx, map[string]any{"type": "fs-progress", "id": request.ID, "event": event})
 		}
 	}
-	result, err := fs.CallWithMoveProgress(request.Method, request.Args, body, reportMove)
+	result, err := fs.CallForTransport(request.Method, request.Args, body, reportMove)
 	if err != nil {
 		sendError(c, ctx, request.ID, err.Error())
 		return
 	}
-	if request.Method == "readBase64" || request.Method == "readChunk" || request.Method == "readChunkBinary" {
-		response, ok := result.(map[string]any)
-		if !ok {
-			sendError(c, ctx, request.ID, "Remote filesystem response is invalid")
-			return
-		}
-		encoded, _ := response["base64"].(string)
-		bytes, decodeErr := base64.StdEncoding.DecodeString(encoded)
-		if decodeErr != nil {
-			sendError(c, ctx, request.ID, "Remote filesystem response is invalid")
-			return
-		}
-		delete(response, "base64")
+	if read, ok := result.(fs.BinaryRead); ok {
 		if request.Method == "readChunkBinary" {
-			response["binary"] = true
+			read.Metadata["binary"] = true
 		}
-		sendBinary(c, ctx, map[string]any{"type": "fs-result", "id": request.ID, "result": response}, bytes)
+		sendBinary(c, ctx, map[string]any{"type": "fs-result", "id": request.ID, "result": read.Metadata}, read.Data)
 		return
 	}
 	fsResult(c, ctx, request.ID, result)

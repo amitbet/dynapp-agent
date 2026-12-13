@@ -28,6 +28,21 @@ func Call(method string, args []any, body []byte) (any, error) {
 }
 
 func CallWithMoveProgress(method string, args []any, body []byte, report func(MoveProgress)) (any, error) {
+	result, err := CallForTransport(method, args, body, report)
+	if read, ok := result.(BinaryRead); ok {
+		read.Metadata["base64"] = base64.StdEncoding.EncodeToString(read.Data)
+		return read.Metadata, nil
+	}
+	return result, err
+}
+
+// BinaryRead keeps file bytes out of the JSON metadata on framed transports.
+type BinaryRead struct {
+	Data     []byte
+	Metadata map[string]any
+}
+
+func CallForTransport(method string, args []any, body []byte, report func(MoveProgress)) (any, error) {
 	pathArg := func(index int, label string) (string, error) {
 		if len(args) <= index {
 			return "", fmt.Errorf("%s is invalid", label)

@@ -1,7 +1,6 @@
 package fs
 
 import (
-	"encoding/base64"
 	"io"
 	"os"
 	"path/filepath"
@@ -66,16 +65,22 @@ func readText(path string, cap int) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, _ := os.Stat(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"content": string(data), "size": info.Size(), "truncated": info.Size() > int64(len(data))}, nil
 }
-func readBase64(path string, cap int) (map[string]any, error) {
+func readBase64(path string, cap int) (any, error) {
 	data, err := readAtMost(path, cap)
 	if err != nil {
 		return nil, err
 	}
-	info, _ := os.Stat(path)
-	return map[string]any{"base64": base64.StdEncoding.EncodeToString(data), "size": info.Size(), "truncated": info.Size() > int64(len(data))}, nil
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	return BinaryRead{Data: data, Metadata: map[string]any{"size": info.Size(), "truncated": info.Size() > int64(len(data))}}, nil
 }
 func readAtMost(path string, cap int) ([]byte, error) {
 	file, err := os.Open(path)
@@ -85,7 +90,7 @@ func readAtMost(path string, cap int) ([]byte, error) {
 	defer file.Close()
 	return io.ReadAll(io.LimitReader(file, int64(cap)))
 }
-func readChunk(path string, offset, length int) (map[string]any, error) {
+func readChunk(path string, offset, length int) (any, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -102,7 +107,7 @@ func readChunk(path string, offset, length int) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"base64": base64.StdEncoding.EncodeToString(data), "bytesRead": len(data), "size": info.Size(), "eof": int64(offset+len(data)) >= info.Size()}, nil
+	return BinaryRead{Data: data, Metadata: map[string]any{"bytesRead": len(data), "size": info.Size(), "eof": int64(offset+len(data)) >= info.Size()}}, nil
 }
 func writeChunk(path string, offset int64, data []byte, truncate bool) error {
 	flags := os.O_WRONLY | os.O_CREATE

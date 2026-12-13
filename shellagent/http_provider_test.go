@@ -69,3 +69,28 @@ func TestHTTPBinaryUploadOverPairedSocket(t *testing.T) {
 		t.Fatalf("upload result = %v", result)
 	}
 }
+
+func TestSlowHTTPDoesNotBlockPing(t *testing.T) {
+	started := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	server := httptest.NewServer(newTestServer(t).Handler())
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	socket, _ := dialTestAgent(t, ctx, server, testDialOptions{Connect: map[string]any{"http": []any{upstream.URL + "/"}}})
+	defer socket.CloseNow()
+	send(socket, ctx, map[string]any{"type": "rpc", "id": "slow", "service": "http", "method": "request", "args": []any{map[string]any{"url": upstream.URL}}})
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("request never started")
+	}
+	send(socket, ctx, map[string]any{"type": "ping", "id": "fast"})
+	if reply := receive(t, ctx, socket); reply["type"] != "pong" || reply["id"] != "fast" {
+		t.Fatal(reply)
+	}
+}
