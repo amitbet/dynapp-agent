@@ -363,6 +363,12 @@ func TestAccountLANRequestSwitchesTheListenerAndReportsIt(t *testing.T) {
 	if hashes, _ := report["serverCertificateHashes"].([]any); len(hashes) != 1 {
 		t.Fatalf("certificate hashes = %v", report["serverCertificateHashes"])
 	}
+	// The device credential carries what this machine offers, so an expired
+	// account sign-in cannot leave Dyner with an old list.
+	offered, _ := report["capabilities"].([]any)
+	if len(offered) != len(DefaultListenerCapabilities()) || !containsAny(offered, hostedServersPermission) {
+		t.Fatalf("reported capabilities = %v, want the agent's full list", report["capabilities"])
+	}
 
 	// The same request again is a no-op.
 	agent.applyAccountLANRequest(&on)
@@ -383,4 +389,13 @@ func TestAccountLANRequestSwitchesTheListenerAndReportsIt(t *testing.T) {
 	if endpoint, _ := report["endpoint"].(string); !strings.Contains(endpoint, "127.0.0.1") {
 		t.Fatalf("reported endpoint = %q, want loopback", endpoint)
 	}
+}
+
+func containsAny(values []any, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }

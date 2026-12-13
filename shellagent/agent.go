@@ -378,6 +378,11 @@ func (s *Server) ListenAndServe() error {
 		if err := s.ensureListenerRegistration(context.Background()); err != nil {
 			log.Printf("DynApp Shell agent: could not refresh this device with Dyner: %v", err)
 		}
+		// The account refresh above needs a live sign-in; this report does
+		// not, so Dyner learns what an updated agent offers either way.
+		if err := s.reportListener(context.Background(), false); err != nil {
+			log.Printf("DynApp Shell agent: could not report this device to Dyner: %v", err)
+		}
 	}
 	s.startIdentitySync()
 	s.startHostedServers()

@@ -113,8 +113,8 @@ func UpdateRemoteEnvironment(ctx context.Context, client *http.Client, baseURL, 
 	return nil
 }
 
-// ReportDeviceListener tells Dyner this agent's listener endpoint and
-// certificate with the device credential, which the agent always has (its
+// ReportDeviceListener tells Dyner this agent's listener endpoint,
+// certificate, and capabilities with the device credential, which the agent always has (its
 // account token lives only in memory). lanAccess is set only when the user
 // changed the listener on this computer, so the account's request follows
 // that decision.
@@ -129,7 +129,10 @@ func ReportDeviceListener(ctx context.Context, client *http.Client, config Confi
 	if err != nil {
 		return err
 	}
-	body := map[string]any{"endpoint": endpoint, "serverCertificateHashes": hashes}
+	// What this machine offers goes with it: the device credential always
+	// works, while the account token can expire and would otherwise leave
+	// Dyner with the list from before an update.
+	body := map[string]any{"endpoint": endpoint, "serverCertificateHashes": hashes, "capabilities": DefaultListenerCapabilities()}
 	if lanAccess != nil {
 		body["lanAccess"] = *lanAccess
 	}
