@@ -515,6 +515,52 @@ func (d *detector) credentialListRule() {
 }
 
 // ---------------------------------------------------------------------------
+// Login blocks: a user line ("U: me@x.com", "User: amit", "משתמש: …") with
+// "P: value" lines right below it, including "Old P:" / "New P:". A bare "P:"
+// is too common to trust on its own, so it counts only under a user line.
+
+var loginUserLineRE = regexp.MustCompile(`(?i)^[ \t]*(?:[-*•·][ \t]*)?(?:u|usr|user|user ?name|login|e-?mail|mail|id|שם משתמש|משתמש|מייל)[ \t]*[:=][ \t]*\S`)
+var loginPassLineRE = regexp.MustCompile(`(?i)^[ \t]*(?:[-*•·][ \t]*)?(?:(?:old|new|prev|previous|current|ישנה|חדשה)[ \t]+)?(?:p|pw|pwd|pass|password|סיסמה|סיסמא)[ \t]*[:=][ \t]*(\S+)`)
+
+func (d *detector) loginBlockRule() {
+	lines := strings.SplitAfter(d.text, "\n")
+	off := 0
+	sinceUser := -1 // lines since the last user line in this block
+	for _, line := range lines {
+		lineStart := off
+		off += len(line)
+		body := strings.TrimRight(line, "\r\n")
+		if strings.TrimSpace(body) == "" {
+			sinceUser = -1
+			continue
+		}
+		if loginUserLineRE.MatchString(body) && !loginPassLineRE.MatchString(body) {
+			sinceUser = 0
+			continue
+		}
+		if sinceUser < 0 {
+			continue
+		}
+		sinceUser++
+		if sinceUser > 4 {
+			sinceUser = -1
+			continue
+		}
+		m := loginPassLineRE.FindStringSubmatchIndex(body)
+		if m == nil {
+			continue
+		}
+		val := body[m[2]:m[3]]
+		if v := looksPassword(val, kwPass); v != "" {
+			a := lineStart + m[2] + strings.Index(val, v)
+			if !d.overlaps(a, a+len(v)) {
+				d.add(a, a+len(v), KindPassword)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Backup / recovery codes: a header line followed by lines of short codes.
 
 var backupHeaderRE = regexp.MustCompile(`(?i)(?:backup|recovery|2fa|mfa|one[- ]time|emergency)\s+codes?|קודי\s+(?:גיבוי|שחזור|אימות|חירום)|קודי\s+(?:ה)?גיבוי`)
@@ -633,6 +679,7 @@ func detectRules(text string) []rawSpan {
 	d.assignRule()
 	d.keywordRule()
 	d.credentialListRule()
+	d.loginBlockRule()
 	d.slashRule()
 	d.backupCodeRule()
 	d.entropyRule()

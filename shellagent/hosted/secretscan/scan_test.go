@@ -232,3 +232,19 @@ func TestEmptyAndBinaryInput(t *testing.T) {
 	}
 	_ = Rules(string([]byte{0xff, 0xfe, 'p', 'i', 'n', ' ', '1', '2', '3', '4'}))
 }
+
+func TestLoginBlockUserThenP(t *testing.T) {
+	text := "Amazon\nU: amit.bet@gmail.com\nOld P: 4CKRm7old!\nP: 4CKRmz9Q\n\nGitHub\nU: [amit.bet@gmail.com](mailto:amit.bet@gmail.com)\nP: Zx81spectrum"
+	var got []string
+	for _, sp := range Rules(text) {
+		got = append(got, jsSlice(text, sp)+"|"+sp.Kind)
+	}
+	want := []string{"4CKRm7old!|password", "4CKRmz9Q|password", "Zx81spectrum|password"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	// Without a user line above, "P:" is just text.
+	if spans := Rules("Plan\nP: buy milk tomorrow"); len(spans) != 0 {
+		t.Fatalf("bare P: flagged: %v", spans)
+	}
+}
