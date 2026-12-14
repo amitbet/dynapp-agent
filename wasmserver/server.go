@@ -241,12 +241,16 @@ func dispatch(input []byte) (reply []byte) {
 		}
 		return failure(wire)
 	}
-	data, err := json.Marshal(result)
+	// Marshal once. Re-marshalling a RawMessage rescans and copies every
+	// byte of binary responses inside the reactor's time and memory limits.
+	data, err := json.Marshal(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{true, result})
 	if err != nil {
 		return failure(&wireError{Message: "the result is not JSON: " + err.Error(), Code: "Internal"})
 	}
-	reply, _ = json.Marshal(envelope{OK: true, Result: data})
-	return reply
+	return data
 }
 
 func failure(err *wireError) []byte {

@@ -88,3 +88,30 @@ func TestJobAndTurnDispatch(t *testing.T) {
 		}
 	}
 }
+
+func TestGetBase64(t *testing.T) {
+	defer func() { TestHost = nil }()
+	for _, test := range []struct {
+		reply           string
+		want            string
+		missing, denied bool
+	}{
+		{`{"result":{"base64":"+/8=","mime":"image/jpeg","size":2}}`, "+/8=", false, false},
+		{`{"result":{"base64":"","size":0}}`, "", false, false},
+		{`{"result":{"size":2, "base64":"+/8="}}`, "+/8=", false, false},
+		{`{"result":{"base64":"+\/8="}}`, "+/8=", false, false},
+		{`{"result":null}`, "", true, false},
+		{`{"error":{"code":"PermissionDenied","message":"denied"}}`, "", true, true},
+	} {
+		TestHost = func(op string, args []byte) []byte {
+			if op != "blobs.get" || string(args) != `{"key":"image"}` {
+				t.Fatal(op, string(args))
+			}
+			return []byte(test.reply)
+		}
+		got, err := Blobs.GetBase64("image")
+		if (err != nil) != test.denied || (got == nil) != test.missing || got != nil && *got != test.want {
+			t.Fatal(test.reply, got, err)
+		}
+	}
+}

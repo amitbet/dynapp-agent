@@ -72,3 +72,9 @@ Message: map[string]any{"requestId": key, "text": prompt}}`. The agent
 checks session ownership and returns the queued run. See the
 [hosted contract](https://github.com/amitbet/dynapp/blob/main/docs/hosted-servers.md)
 for wire formats and limits.
+
+For a binary download, check the caller's access to the record before reading
+its blob. Use `encoded, err := wasmserver.Blobs.GetBase64(key)` and return
+`&wasmserver.Response{Status: 200, BodyBase64: encoded}` with the appropriate
+headers. Handle errors and a nil result (missing blob) first. This uses the
+existing server.blobs permission and keeps the encoded bytes intact.

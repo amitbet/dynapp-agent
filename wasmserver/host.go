@@ -1,6 +1,7 @@
 package wasmserver
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -115,6 +116,43 @@ func (blobsAPI) Put(key string, data []byte, mime string) (BlobInfo, error) {
 	var info BlobInfo
 	err := Call("blobs.put", map[string]string{"key": key, "base64": base64.StdEncoding.EncodeToString(data), "mime": mime}, &info)
 	return info, err
+}
+
+// GetBase64 returns the host's encoded data for use in Response.BodyBase64.
+// A missing blob returns nil. The agent checks the same permission as Get.
+func (blobsAPI) GetBase64(key string) (*string, error) {
+	args, _ := json.Marshal(map[string]string{"key": key})
+	raw := transport("blobs.get", args)
+	// The agent emits compact JSON with base64 first. Skip scanning the
+	// multi-megabyte string in encoding/json when the reply has that shape.
+	// Keep normal JSON handling for reordered fields, escapes and errors.
+	const prefix = `{"result":{"base64":"`
+	if b, ok := bytes.CutPrefix(raw, []byte(prefix)); ok {
+		end := bytes.IndexByte(b, '"')
+		if end >= 0 && bytes.IndexByte(b[:end], '\\') < 0 {
+			trailer := append([]byte(prefix), b[end:]...)
+			if json.Valid(trailer) {
+				encoded := string(b[:end])
+				return &encoded, nil
+			}
+		}
+	}
+	var reply struct {
+		Result *struct {
+			Base64 *string `json:"base64"`
+		} `json:"result"`
+		Error *Error `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return nil, &Error{Code: "Internal", Message: "invalid blob response"}
+	}
+	if reply.Error != nil {
+		return nil, reply.Error
+	}
+	if reply.Result == nil {
+		return nil, nil
+	}
+	return reply.Result.Base64, nil
 }
 
 // Get returns the blob, or nil when there is none.
