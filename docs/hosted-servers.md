@@ -2,7 +2,7 @@
 
 A hosted server is a Phase 3a DynApp-aware server (see `docs/mesh-network.md`
 in the dynapp repository) whose application code is one open JavaScript file
-from a Dyner store package. This agent downloads it, runs it in a sandbox and
+or one WebAssembly module from a Dyner store package. This agent downloads it, runs it in a sandbox and
 serves it on a loopback port. Clients cannot tell it apart from a native
 server: they use `servers.connect` and `appShell.servers.request` as usual.
 
@@ -32,8 +32,9 @@ A schema-v2 `app.json` with a top-level `server` block:
 }
 ```
 
-`hosted.ParseSpec` / `hosted.ParsePackage` validate it: a relative `.js`
-entry without `..`; 1–8 `provides` (API id regex, `v ≥ 1`); ≤ 8 `apps`;
+`hosted.ParseSpec` / `hosted.ParsePackage` validate it: `runtime` `js`
+(default) or `wasm`; a relative entry without `..` ending in `.js` or
+`.wasm` to match; 1–8 `provides` (API id regex, `v ≥ 1`); ≤ 8 `apps`;
 known permissions with reasons of 20–400 characters, `quotaMB` 1–65536
 (default 1024) only on `server.blobs`, `providers` ⊆ {claude, codex} only
 on `server.agent`, `connect` (https origins or path prefixes) only on
@@ -80,6 +81,12 @@ sha256 is stored in `install.json`.
   `crashed`.
 
 ## Sandbox
+
+Both runtimes implement one `sandbox` interface (`Start`, `Call(kind,
+input)`, `Close`, `Alive`, `MemoryBytes`) and call the same
+`hostAPI.dispatch`, so permissions, quotas, limits, restarts and the
+assistant are shared. This section describes the JavaScript runtime; see
+[Wasm servers](#wasm-servers-runtime-wasm) for the other.
 
 One QuickJS runtime per server (128 MB), calls serialized. Data crosses the
 boundary as JSON through a single Go binding; a prelude builds `host.*` and
@@ -150,6 +157,94 @@ key-encryption key with `pbkdf2` (600 000 iterations, 16-byte random salt),
 wrap a `sealKeyPair` private key with `aesGcmEncrypt`, `seal` new values to
 the public key without the password, and `open` them only after unlocking.
 Keep unwrapped keys in JS memory only; they are lost on a restart.
+
+## Wasm servers (`"runtime": "wasm"`)
+
+A server package may ship a WebAssembly module instead of JavaScript, so
+servers can be written in Go, Rust or any language that targets WASI
+preview 1:
+
+```json
+"server": { "runtime": "wasm", "entry": "server.wasm", "provides": [ … ], "permissions": [ … ] }
+```
+
+`runtime` is `"js"` (the default) or `"wasm"`; a `js` entry ends in `.js`,
+a `wasm` entry in `.wasm`. The entry may be up to 32 MiB. Everything else is
+the same for both runtimes: permissions, config, install and update, the
+HTTP surface, `server.handle`/hooks/assistant semantics, the host API
+operations, 128 MB of memory, the 10 s execution budget (host calls
+excluded), the 3-minute wall clock, serialized calls and crash-loop
+handling.
+
+The agent runs the module with wazero (pure Go, compiled once when the server starts
+and reused when the runtime restarts). The module gets WASI clocks,
+cryptographic randomness and stdout/stderr (each line goes to the server
+log: stdout as `info`, stderr as `warn`). It gets no files, directories,
+environment, arguments or sockets. A module that imports anything outside
+`wasi_snapshot_preview1` and `dynapp` is refused at start.
+
+### ABI v1
+
+The module must be a WASI **reactor**: it exports `_initialize` (run once
+per instance) and `dynapp_call()`, and has no `_start`. Go:
+`GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared`; Rust:
+`crate-type = ["cdylib"]` with `--target wasm32-wasip1`.
+
+Host imports, module `dynapp` (all `i32`):
+
+| Import | Meaning |
+| --- | --- |
+| `input_len() -> len` | length of the current call's input |
+| `input_read(ptr)` | copy the input to `ptr` |
+| `output_write(ptr, len)` | set the call's reply |
+| `host_call(op, opLen, args, argsLen) -> len` | run host API `op` with JSON `args`; returns the reply length |
+| `host_reply(ptr)` | copy the last `host_call` reply to `ptr` |
+
+The guest never exports an allocator: it asks for a length, allocates in
+its own heap and asks the host to copy. One `dynapp_call()` handles one
+agent call:
+
+- input: `{"kind": K, "input": I}` with `K` one of `check`, `handle`,
+  `hook`, `assistant`, `tool`:
+  - `check`, `I = {}` → `{"handle": bool, "assistant": bool}`
+  - `handle`, `I = {req, ctx}` (as for JS) → the response object
+  - `hook`, `I = {name: "onInstall"|"onStart", ctx: {storeId}}` → `null`
+  - `assistant`, `I = {}` → `{name, instructions, tools: [{name, description, inputSchema}]}` or `null`
+  - `tool`, `I = {name, args, ctx}` → any JSON value
+- reply: `{"ok": true, "result": R}` or
+  `{"ok": false, "error": {"message", "code"?, "stack"?}}`. An error reply
+  is an exception: it does not restart the runtime. A trap (a Rust panic, a
+  Go `os.Exit`) is a crash, and the runtime restarts. A call that returns
+  without `output_write` fails with code `NoReply`.
+
+`host_call` ops are the JS host API names, with a JSON object of arguments,
+answered `{"result": R}` or `{"error": {"code", "message"}}`:
+`db.exec` / `db.query` `{sql, params}`; `blobs.put` `{key, base64, mime}`,
+`blobs.get` / `blobs.delete` `{key}`, `blobs.usage` `{}`; `secrets.scan`
+`{text}`, `secrets.redact` `{text, spans?}`; `config.get` `{}`; `log`
+`{level, message}`; `uuid` `{}`; `randomBase64` `{n}`; `net.request` (the
+JS options object); `crypto.sha256` `{data}`, `crypto.hmacSha256` `{key,
+data}`, `crypto.pbkdf2` `{password, salt, iterations, length}`,
+`crypto.aesGcmEncrypt` `{key, plaintext, aad?}`, `crypto.aesGcmDecrypt`
+`{key, iv, ciphertext, aad?}`, `crypto.sealKeyPair` `{}`, `crypto.seal`
+`{publicKey, plaintext}`, `crypto.open` `{privateKey, sealed}`,
+`crypto.timingSafeEqual` `{a, b}`, `crypto.utf8ToBase64` `{text}`,
+`crypto.base64ToUtf8` `{data}`. Permissions are checked exactly as for JS.
+Secret spans are UTF-16 code-unit offsets in both runtimes.
+
+### SDKs
+
+- Go: `github.com/amitbet/dynapp-agent/wasmserver` (register with
+  `wasmserver.Serve` from `init`; a reactor never runs `main`). Typed
+  `DB`, `Blobs`, `Secrets`, `Net`, `Config`, `Log`, `UUID`, and `Call` for
+  any other op. A Go panic in a handler becomes a `Panic` error reply.
+  Example: `wasmserver/example`.
+- Rust: crate `dynapp-wasmserver` in `wasmserver-rust/` (implement
+  `Server`, then `export_server!(…)`). Panics abort the instance, so return
+  `Error` instead. Example: `wasmserver-rust/examples/items.rs`.
+
+Both SDKs run handlers natively for unit tests (`wasmserver.TestHost` /
+`host::set_test_host`).
 
 ## HTTP surface
 

@@ -1,0 +1,310 @@
+// Package wasmserver writes hosted DynApp servers in Go.
+//
+// Build the server as a WASI preview 1 reactor and ship the .wasm file as the
+// package's server.entry with "runtime": "wasm":
+//
+//	GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o content/server.wasm .
+//
+// A reactor never runs main, so register the server from init:
+//
+//	func init() {
+//		wasmserver.Serve(&wasmserver.Server{Handle: handle})
+//	}
+//
+//	func main() {}
+//
+// The DynApp agent runs the module with wazero, 128 MB of memory and a
+// 10-second budget per call. Calls are serialized; package-level state
+// survives between calls until the runtime restarts. Do not start goroutines
+// that must outlive a call. Host APIs (DB, Blobs, Secrets, Net, Config, Log)
+// need the matching server.permissions entry in app.json.
+package wasmserver
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"runtime/debug"
+	"sort"
+)
+
+// Request is the HTTP request the agent passes to Handle. Binary bodies
+// (images, audio, octet-stream, non-UTF-8) arrive in BodyBase64.
+type Request struct {
+	Method     string            `json:"method"`
+	Path       string            `json:"path"`
+	Query      map[string]string `json:"query"`
+	Headers    map[string]string `json:"headers"`
+	Body       *string           `json:"body"`
+	BodyBase64 *string           `json:"bodyBase64"`
+}
+
+// Bytes returns the request body, decoding BodyBase64 when needed.
+func (r *Request) Bytes() ([]byte, error) {
+	switch {
+	case r.BodyBase64 != nil:
+		return base64.StdEncoding.DecodeString(*r.BodyBase64)
+	case r.Body != nil:
+		return []byte(*r.Body), nil
+	}
+	return nil, nil
+}
+
+// DecodeJSON decodes the request body into v.
+func (r *Request) DecodeJSON(v any) error {
+	data, err := r.Bytes()
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return &Error{Code: "BadRequest", Message: "the request has no body"}
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		return &Error{Code: "BadRequest", Message: "the request body is not valid JSON: " + err.Error()}
+	}
+	return nil
+}
+
+// User is the signed-in user a request or assistant run belongs to.
+type User struct {
+	Sub   string `json:"sub"`
+	Email string `json:"email"`
+	Name  string `json:"name"`
+	Role  string `json:"role"`
+	// AuthTime is the last fresh Google sign-in in ms since the epoch, or
+	// nil (docs/hosted-servers.md, "Step-up sign-in").
+	AuthTime *int64   `json:"authTime"`
+	AMR      []string `json:"amr"`
+}
+
+// Context accompanies a request or tool call.
+type Context struct {
+	User      *User  `json:"user"`
+	API       string `json:"api"`
+	RequestID string `json:"requestId"`
+}
+
+// HookContext accompanies OnInstall and OnStart. It has no user.
+type HookContext struct {
+	StoreID string `json:"storeId"`
+}
+
+// Response is what Handle returns. Set one of JSON, Body or BodyBase64; the
+// agent picks a Content-Type when Headers has none.
+type Response struct {
+	Status     int               `json:"status,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	JSON       any               `json:"json,omitempty"`
+	Body       *string           `json:"body,omitempty"`
+	BodyBase64 *string           `json:"bodyBase64,omitempty"`
+}
+
+// JSON returns a JSON response.
+func JSON(status int, value any) *Response { return &Response{Status: status, JSON: value} }
+
+// Text returns a text/plain response.
+func Text(status int, text string) *Response { return &Response{Status: status, Body: &text} }
+
+// Binary returns a binary response with contentType.
+func Binary(status int, data []byte, contentType string) *Response {
+	encoded := base64.StdEncoding.EncodeToString(data)
+	return &Response{Status: status, BodyBase64: &encoded, Headers: map[string]string{"Content-Type": contentType}}
+}
+
+// Handler answers one authenticated request.
+type Handler func(req *Request, ctx *Context) (*Response, error)
+
+// Server is the hosted server's code.
+type Server struct {
+	// Handle answers every authenticated request. Required.
+	Handle Handler
+	// OnInstall runs once, the first time the installed server starts.
+	OnInstall func(ctx *HookContext) error
+	// OnStart runs each time the runtime starts.
+	OnStart func(ctx *HookContext) error
+	// Assistant is required when app.json declares server.agent.
+	Assistant *Assistant
+}
+
+// Assistant describes the MCP tools a coding agent may use.
+type Assistant struct {
+	// Name becomes the MCP server name: tools appear as mcp__<name>__<tool>.
+	Name string
+	// Instructions are appended to the agent's system prompt.
+	Instructions string
+	Tools        map[string]Tool
+}
+
+// Tool is one assistant tool.
+type Tool struct {
+	Description string
+	// InputSchema is a JSON Schema object; nil means {"type":"object"}.
+	InputSchema any
+	Run         func(args json.RawMessage, ctx *Context) (any, error)
+}
+
+// Error is an error with a code. Host API failures are *Error (for example
+// Code "PermissionDenied"); return one from Handle to report a code.
+type Error struct {
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message"`
+}
+
+func (e *Error) Error() string {
+	if e.Code != "" {
+		return e.Code + ": " + e.Message
+	}
+	return e.Message
+}
+
+var registered *Server
+
+// Serve registers the server. Call it from init.
+func Serve(server *Server) { registered = server }
+
+type envelope struct {
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *wireError      `json:"error,omitempty"`
+}
+
+type wireError struct {
+	Message string `json:"message"`
+	Code    string `json:"code,omitempty"`
+	Stack   string `json:"stack,omitempty"`
+}
+
+// dispatch runs one agent call: input is {"kind","input"}, the reply is the
+// envelope the agent decodes.
+func dispatch(input []byte) (reply []byte) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			reply = failure(&wireError{Message: fmt.Sprint(recovered), Code: "Panic", Stack: string(debug.Stack())})
+		}
+	}()
+	var call struct {
+		Kind  string          `json:"kind"`
+		Input json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(input, &call); err != nil {
+		return failure(&wireError{Message: "invalid call: " + err.Error(), Code: "Internal"})
+	}
+	result, err := run(call.Kind, call.Input)
+	if err != nil {
+		wire := &wireError{Message: err.Error()}
+		var coded *Error
+		if errors.As(err, &coded) {
+			wire.Message, wire.Code = coded.Message, coded.Code
+		}
+		return failure(wire)
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return failure(&wireError{Message: "the result is not JSON: " + err.Error(), Code: "Internal"})
+	}
+	reply, _ = json.Marshal(envelope{OK: true, Result: data})
+	return reply
+}
+
+func failure(err *wireError) []byte {
+	data, _ := json.Marshal(envelope{OK: false, Error: err})
+	return data
+}
+
+func run(kind string, input json.RawMessage) (any, error) {
+	server := registered
+	if server == nil {
+		return nil, &Error{Code: "NoServer", Message: "wasmserver.Serve was not called (call it from init)"}
+	}
+	switch kind {
+	case "check":
+		return map[string]bool{"handle": server.Handle != nil, "assistant": server.Assistant != nil}, nil
+	case "handle":
+		if server.Handle == nil {
+			return nil, &Error{Code: "NoHandler", Message: "Server.Handle is nil"}
+		}
+		var args struct {
+			Req Request `json:"req"`
+			Ctx Context `json:"ctx"`
+		}
+		if err := json.Unmarshal(input, &args); err != nil {
+			return nil, &Error{Code: "Internal", Message: "invalid handle input: " + err.Error()}
+		}
+		response, err := server.Handle(&args.Req, &args.Ctx)
+		if err != nil {
+			return nil, err
+		}
+		if response == nil {
+			return nil, &Error{Code: "NoResponse", Message: "Handle returned no response"}
+		}
+		return response, nil
+	case "hook":
+		var args struct {
+			Name string      `json:"name"`
+			Ctx  HookContext `json:"ctx"`
+		}
+		if err := json.Unmarshal(input, &args); err != nil {
+			return nil, &Error{Code: "Internal", Message: "invalid hook input: " + err.Error()}
+		}
+		var hook func(*HookContext) error
+		switch args.Name {
+		case "onInstall":
+			hook = server.OnInstall
+		case "onStart":
+			hook = server.OnStart
+		}
+		if hook == nil {
+			return nil, nil
+		}
+		return nil, hook(&args.Ctx)
+	case "assistant":
+		assistant := server.Assistant
+		if assistant == nil {
+			return nil, nil
+		}
+		names := make([]string, 0, len(assistant.Tools))
+		for name, tool := range assistant.Tools {
+			if tool.Run != nil {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		tools := make([]map[string]any, 0, len(names))
+		for _, name := range names {
+			tool := assistant.Tools[name]
+			schema := tool.InputSchema
+			if schema == nil {
+				schema = map[string]any{"type": "object"}
+			}
+			tools = append(tools, map[string]any{"name": name, "description": tool.Description, "inputSchema": schema})
+		}
+		return map[string]any{"name": assistant.Name, "instructions": assistant.Instructions, "tools": tools}, nil
+	case "tool":
+		var args struct {
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args"`
+			Ctx  Context         `json:"ctx"`
+		}
+		if err := json.Unmarshal(input, &args); err != nil {
+			return nil, &Error{Code: "Internal", Message: "invalid tool input: " + err.Error()}
+		}
+		var tool Tool
+		found := false
+		if server.Assistant != nil {
+			tool, found = server.Assistant.Tools[args.Name]
+		}
+		if !found || tool.Run == nil {
+			return nil, &Error{Code: "UnknownTool", Message: "unknown tool " + args.Name}
+		}
+		if len(args.Args) == 0 {
+			args.Args = json.RawMessage("null")
+		}
+		return tool.Run(args.Args, &args.Ctx)
+	}
+	return nil, &Error{Code: "Internal", Message: "unknown dispatch " + kind}
+}
+
+func marshalCall(kind string, input any) ([]byte, error) {
+	return json.Marshal(map[string]any{"kind": kind, "input": input})
+}

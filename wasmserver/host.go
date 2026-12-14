@@ -1,0 +1,255 @@
+package wasmserver
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// Call runs any host API by name with JSON-encodable args and decodes its
+// result into result (which may be nil). The typed helpers below wrap it;
+// use Call directly for the crypto.* functions, for example
+//
+//	var digest string
+//	err := wasmserver.Call("crypto.sha256", map[string]string{"data": b64}, &digest)
+func Call(op string, args any, result any) error {
+	payload := []byte("null")
+	if args != nil {
+		data, err := json.Marshal(args)
+		if err != nil {
+			return &Error{Code: "InvalidArgument", Message: err.Error()}
+		}
+		payload = data
+	}
+	reply := transport(op, payload)
+	var decoded struct {
+		Result json.RawMessage `json:"result"`
+		Error  *Error          `json:"error"`
+	}
+	if err := json.Unmarshal(reply, &decoded); err != nil {
+		return &Error{Code: "Internal", Message: "invalid host reply: " + err.Error()}
+	}
+	if decoded.Error != nil {
+		return decoded.Error
+	}
+	if result == nil || len(decoded.Result) == 0 || string(decoded.Result) == "null" {
+		return nil
+	}
+	if err := json.Unmarshal(decoded.Result, result); err != nil {
+		return &Error{Code: "Internal", Message: fmt.Sprintf("decoding %s result: %v", op, err)}
+	}
+	return nil
+}
+
+// ---- server.store ----
+
+// ExecResult is what DB.Exec returns.
+type ExecResult struct {
+	Changes         int64 `json:"changes"`
+	LastInsertRowid int64 `json:"lastInsertRowid"`
+}
+
+type dbAPI struct{}
+
+// DB is the server's private SQLite database (FTS5 available). Requires
+// server.store.
+var DB dbAPI
+
+// Exec runs a statement that returns no rows.
+func (dbAPI) Exec(sql string, params ...any) (ExecResult, error) {
+	var result ExecResult
+	err := Call("db.exec", dbArgs(sql, params), &result)
+	return result, err
+}
+
+// Query returns rows as objects keyed by column name.
+func (dbAPI) Query(sql string, params ...any) ([]map[string]any, error) {
+	var rows []map[string]any
+	err := Call("db.query", dbArgs(sql, params), &rows)
+	return rows, err
+}
+
+// QueryInto decodes the rows into dst, a pointer to a slice of structs
+// (use `json` tags for column names).
+func (dbAPI) QueryInto(dst any, sql string, params ...any) error {
+	return Call("db.query", dbArgs(sql, params), dst)
+}
+
+func dbArgs(sql string, params []any) map[string]any {
+	if params == nil {
+		params = []any{}
+	}
+	return map[string]any{"sql": sql, "params": params}
+}
+
+// ---- server.blobs ----
+
+// BlobInfo is what Blobs.Put returns.
+type BlobInfo struct {
+	Key  string `json:"key"`
+	Size int64  `json:"size"`
+}
+
+// Blob is a stored blob.
+type Blob struct {
+	Data []byte
+	Mime string
+	Size int64
+}
+
+// BlobUsage is the storage used and the quota, in bytes.
+type BlobUsage struct {
+	Bytes      int64 `json:"bytes"`
+	QuotaBytes int64 `json:"quotaBytes"`
+}
+
+type blobsAPI struct{}
+
+// Blobs stores binary data under keys matching [A-Za-z0-9._-]{1,128}.
+// Requires server.blobs; the quota is enforced.
+var Blobs blobsAPI
+
+// Put stores data under key.
+func (blobsAPI) Put(key string, data []byte, mime string) (BlobInfo, error) {
+	var info BlobInfo
+	err := Call("blobs.put", map[string]string{"key": key, "base64": base64.StdEncoding.EncodeToString(data), "mime": mime}, &info)
+	return info, err
+}
+
+// Get returns the blob, or nil when there is none.
+func (blobsAPI) Get(key string) (*Blob, error) {
+	var stored *struct {
+		Base64 string `json:"base64"`
+		Mime   string `json:"mime"`
+		Size   int64  `json:"size"`
+	}
+	if err := Call("blobs.get", map[string]string{"key": key}, &stored); err != nil || stored == nil {
+		return nil, err
+	}
+	data, err := base64.StdEncoding.DecodeString(stored.Base64)
+	if err != nil {
+		return nil, &Error{Code: "Internal", Message: "invalid blob data"}
+	}
+	return &Blob{Data: data, Mime: stored.Mime, Size: stored.Size}, nil
+}
+
+// Delete removes the blob; a missing blob is not an error.
+func (blobsAPI) Delete(key string) error {
+	return Call("blobs.delete", map[string]string{"key": key}, nil)
+}
+
+// Usage reports storage use against the quota.
+func (blobsAPI) Usage() (BlobUsage, error) {
+	var usage BlobUsage
+	err := Call("blobs.usage", map[string]any{}, &usage)
+	return usage, err
+}
+
+// ---- server.secrets ----
+
+// SecretSpan is one secret found in text. Start and End are UTF-16
+// code-unit offsets (JavaScript string indices), not byte offsets; pass
+// spans back to Secrets.Redact unchanged.
+type SecretSpan struct {
+	Start  int    `json:"start"`
+	End    int    `json:"end"`
+	Kind   string `json:"kind"`
+	Source string `json:"source"`
+}
+
+type secretsAPI struct{}
+
+// Secrets finds and redacts passwords and keys. Requires server.secrets.
+var Secrets secretsAPI
+
+// Scan returns the secrets in text.
+func (secretsAPI) Scan(text string) ([]SecretSpan, error) {
+	var spans []SecretSpan
+	err := Call("secrets.scan", map[string]string{"text": text}, &spans)
+	return spans, err
+}
+
+// Redact replaces each secret with [secret:<kind>]. With nil spans it scans
+// first.
+func (secretsAPI) Redact(text string, spans []SecretSpan) (string, error) {
+	args := map[string]any{"text": text}
+	if spans != nil {
+		args["spans"] = spans
+	}
+	var redacted string
+	err := Call("secrets.redact", args, &redacted)
+	return redacted, err
+}
+
+// ---- server.net ----
+
+// NetRequest is an outgoing HTTPS request. The URL must match a
+// server.net connect entry.
+type NetRequest struct {
+	URL        string            `json:"url"`
+	Method     string            `json:"method,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Body       *string           `json:"body,omitempty"`
+	BodyBase64 *string           `json:"bodyBase64,omitempty"`
+	TimeoutMs  int               `json:"timeoutMs,omitempty"`
+}
+
+// NetResponse is the answer to a NetRequest.
+type NetResponse struct {
+	Status     int               `json:"status"`
+	Headers    map[string]string `json:"headers"`
+	Body       *string           `json:"body"`
+	BodyBase64 *string           `json:"bodyBase64"`
+}
+
+// Bytes returns the response body.
+func (r *NetResponse) Bytes() ([]byte, error) {
+	switch {
+	case r.BodyBase64 != nil:
+		return base64.StdEncoding.DecodeString(*r.BodyBase64)
+	case r.Body != nil:
+		return []byte(*r.Body), nil
+	}
+	return nil, nil
+}
+
+type netAPI struct{}
+
+// Net makes HTTPS requests. Requires server.net.
+var Net netAPI
+
+// Request sends req.
+func (netAPI) Request(req NetRequest) (*NetResponse, error) {
+	var response NetResponse
+	if err := Call("net.request", req, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// ---- always available ----
+
+// Config returns the owner's settings with defaults applied, secret values
+// included.
+func Config() (map[string]any, error) {
+	values := map[string]any{}
+	err := Call("config.get", map[string]any{}, &values)
+	return values, err
+}
+
+// Log writes to the server log. level is debug, info, warn or error.
+func Log(level string, args ...any) {
+	parts := make([]string, len(args))
+	for i, arg := range args {
+		parts[i] = fmt.Sprint(arg)
+	}
+	_ = Call("log", map[string]string{"level": level, "message": strings.Join(parts, " ")}, nil)
+}
+
+// UUID returns a random UUID.
+func UUID() (string, error) {
+	var id string
+	err := Call("uuid", map[string]any{}, &id)
+	return id, err
+}

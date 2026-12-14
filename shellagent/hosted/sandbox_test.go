@@ -40,12 +40,12 @@ func perm(name string, extra ...any) map[string]any {
 	return p
 }
 
-func newTestSandbox(t *testing.T, spec *Spec, source string) *sandbox {
+func newTestSandbox(t *testing.T, spec *Spec, source string) *jsSandbox {
 	t.Helper()
 	dir := t.TempDir()
 	host := &hostAPI{spec: spec, dataDir: filepath.Join(dir, "data"), log: newServerLog(filepath.Join(dir, "server.log")),
 		config: func() map[string]any { return map[string]any{"greeting": "hello", "token": "s3cret"} }}
-	sb := newSandbox("server.js", source, host)
+	sb := newJSSandbox("server.js", source, host)
 	if err := sb.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func newTestSandbox(t *testing.T, spec *Spec, source string) *sandbox {
 	return sb
 }
 
-func callJSON(t *testing.T, sb *sandbox, kind string, input any) map[string]any {
+func callJSON(t *testing.T, sb *jsSandbox, kind string, input any) map[string]any {
 	t.Helper()
 	raw, err := sb.Call(kind, input)
 	if err != nil {
@@ -261,7 +261,7 @@ globalThis.server = {
 
 func TestSandboxEvalErrorFailsStart(t *testing.T) {
 	host := &hostAPI{spec: testSpec(t), dataDir: t.TempDir(), log: newServerLog("")}
-	sb := newSandbox("server.js", "this is not javascript", host)
+	sb := newJSSandbox("server.js", "this is not javascript", host)
 	var jsErr *JSError
 	if err := sb.Start(); !errors.As(err, &jsErr) || jsErr.Code != "EvalError" {
 		t.Fatalf("err = %v", err)

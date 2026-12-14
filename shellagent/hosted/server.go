@@ -47,7 +47,7 @@ type server struct {
 	// running pieces, guarded by mu; replaced only under opMu.
 	kit             *serverkit.Kit
 	host            *hostAPI
-	sandbox         *sandbox
+	sandbox         sandbox
 	listener        net.Listener
 	httpServer      *http.Server
 	assistant       http.Handler
@@ -178,9 +178,6 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 	if err != nil {
 		return fmt.Errorf("could not read the server code: %w", err)
 	}
-	if !utf8.Valid(source) {
-		return errors.New("the server code is not UTF-8")
-	}
 	dataDir := filepath.Join(s.dir, "data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
@@ -191,9 +188,10 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 		return err
 	}
 	host := &hostAPI{spec: pkg.Server, dataDir: dataDir, log: s.log, config: s.config, scanner: s.m.scanner(), client: s.m.opts.NetClient}
-	sb := newSandbox(pkg.Server.Entry, string(source), host)
-	if s.m.opts.CallBudget > 0 {
-		sb.budget = s.m.opts.CallBudget
+	sb, err := newSandbox(pkg.Server, source, host, s.m.opts.CallBudget)
+	if err != nil {
+		host.close()
+		return err
 	}
 	s.mu.Lock()
 	s.kit, s.host, s.sandbox = kit, host, sb

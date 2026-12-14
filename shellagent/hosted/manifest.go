@@ -61,6 +61,9 @@ type ConfigField struct {
 
 // Spec is a validated `server` block.
 type Spec struct {
+	// Runtime is RuntimeJS (a classic script run by QuickJS) or RuntimeWasm
+	// (a WASI preview 1 reactor module). It defaults to RuntimeJS.
+	Runtime     string        `json:"runtime"`
 	Entry       string        `json:"entry"`
 	Provides    []API         `json:"provides"`
 	Apps        []string      `json:"apps"`
@@ -173,7 +176,15 @@ func ParseSpec(block any) (*Spec, error) {
 		return nil, errors.New("server block must be an object")
 	}
 	spec := &Spec{Apps: []string{}, Permissions: []Permission{}, Config: []ConfigField{}}
-	entry, err := validEntry(stringOf(raw["entry"]))
+	runtime := RuntimeJS
+	if value, present := raw["runtime"]; present && value != nil {
+		runtime = stringOf(value)
+		if runtime != RuntimeJS && runtime != RuntimeWasm {
+			return nil, errors.New(`server.runtime must be "js" or "wasm"`)
+		}
+	}
+	spec.Runtime = runtime
+	entry, err := validEntry(stringOf(raw["entry"]), runtime)
 	if err != nil {
 		return nil, err
 	}
@@ -252,13 +263,20 @@ func ParseSpec(block any) (*Spec, error) {
 	return spec, nil
 }
 
-func validEntry(entry string) (string, error) {
-	if entry == "" || len(entry) > 200 || strings.HasPrefix(entry, "/") || strings.Contains(entry, "\\") || !strings.HasSuffix(entry, ".js") {
-		return "", errors.New("server.entry must be a relative path to a .js file")
+// validEntry checks server.entry for runtime: a relative path to a .js file
+// (js) or a .wasm file (wasm).
+func validEntry(entry, runtime string) (string, error) {
+	extension := ".js"
+	if runtime == RuntimeWasm {
+		extension = ".wasm"
+	}
+	invalid := fmt.Errorf("server.entry must be a relative path to a %s file", extension)
+	if entry == "" || len(entry) > 200 || strings.HasPrefix(entry, "/") || strings.Contains(entry, "\\") || !strings.HasSuffix(entry, extension) {
+		return "", invalid
 	}
 	for _, part := range strings.Split(entry, "/") {
 		if part == "" || part == "." || part == ".." || !entrySegment.MatchString(part) {
-			return "", errors.New("server.entry must be a relative path to a .js file")
+			return "", invalid
 		}
 	}
 	return path.Clean(entry), nil

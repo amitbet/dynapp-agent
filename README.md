@@ -139,7 +139,8 @@ and network details:
 | `shellagent/assoc` | File associations and hosted-app open |
 | `shellagent/desktop` | Tray, hotkeys, screen capture, native drop targets, file-promise, Chromium PWA |
 | `shellagent/apphost` | Node runtime, source snapshots, runnable zips |
-| `shellagent/hosted` | Hosted DynApp servers: install store, QuickJS sandbox, host APIs, loopback HTTP |
+| `shellagent/hosted` | Hosted DynApp servers: install store, QuickJS and Wasm sandboxes, host APIs, loopback HTTP |
+| `wasmserver/`, `wasmserver-rust/` | SDKs for hosted servers written in Go and Rust (Wasm ABI v1) |
 | `internal/agentutil` | Shared argument and path helpers |
 
 `main.go` imports `github.com/amitbet/dynapp-agent/shellagent`.
@@ -578,9 +579,12 @@ installs do not change firewall settings.
 ## Hosted DynApp servers
 
 The agent can install and run **hosted DynApp servers**: store packages whose
-`app.json` has a `server` block and whose code is one open JavaScript file.
-Each runs in its own QuickJS-in-Wasm sandbox (`github.com/fastschema/qjs` on
-wazero, 128 MB, one call at a time) and listens on a stable loopback port
+`app.json` has a `server` block and whose code is one open JavaScript file
+or, with `"runtime": "wasm"`, one WASI preview 1 WebAssembly module (write
+those in Go with [`wasmserver`](wasmserver/) or in Rust with
+[`wasmserver-rust`](wasmserver-rust/)). Each runs in its own sandbox on
+wazero (JavaScript through `github.com/fastschema/qjs`; 128 MB, one call at a
+time) and listens on a stable loopback port
 (9100–9199) as a regular Phase 3a DynApp-aware server: serverkit descriptor
 and challenge, server-scoped tokens, `servers.list/verify`, mesh and relay
 access all work unchanged. The agent records each running server in its

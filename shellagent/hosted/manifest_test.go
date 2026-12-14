@@ -55,8 +55,16 @@ func TestParseSpecValid(t *testing.T) {
 	}
 	minimal, err := ParseSpec(map[string]any{"entry": "lib/main.js", "provides": []any{map[string]any{"api": "a/b", "v": 2.0}},
 		"permissions": []any{map[string]any{"permission": "server.blobs", "reason": reason}}})
-	if err != nil || minimal.BlobQuotaBytes() != 1024<<20 || minimal.Entry != "lib/main.js" {
+	if err != nil || minimal.BlobQuotaBytes() != 1024<<20 || minimal.Entry != "lib/main.js" || minimal.Runtime != RuntimeJS {
 		t.Fatalf("%+v %v", minimal, err)
+	}
+	wasm, err := ParseSpec(map[string]any{"runtime": "wasm", "entry": "bin/server.wasm", "provides": []any{map[string]any{"api": "a/b", "v": 1.0}}})
+	if err != nil || wasm.Runtime != RuntimeWasm || wasm.Entry != "bin/server.wasm" {
+		t.Fatalf("%+v %v", wasm, err)
+	}
+	explicitJS, err := ParseSpec(map[string]any{"runtime": "js", "entry": "server.js", "provides": []any{map[string]any{"api": "a/b", "v": 1.0}}})
+	if err != nil || explicitJS.Runtime != RuntimeJS {
+		t.Fatalf("%+v %v", explicitJS, err)
 	}
 }
 
@@ -89,6 +97,9 @@ func TestParseSpecRejects(t *testing.T) {
 		"backslash entry":     set("entry", `lib\server.js`),
 		"not js":              set("entry", "server.ts"),
 		"dot segment":         set("entry", "./server.js"),
+		"unknown runtime":     set("runtime", "python"),
+		"wasm with js entry":  set("runtime", "wasm"),
+		"js with wasm entry":  set("entry", "server.wasm"),
 		"no provides":         set("provides", []any{}),
 		"too many provides":   set("provides", manyAPIs),
 		"bad api":             set("provides", []any{map[string]any{"api": "Bad/API", "v": 1.0}}),

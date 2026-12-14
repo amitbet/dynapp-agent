@@ -1,0 +1,75 @@
+package wasmserver
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestDispatchLikeTheAgent(t *testing.T) {
+	TestHost = func(op string, args []byte) []byte {
+		switch op {
+		case "uuid":
+			return []byte(`{"result":"id-1"}`)
+		case "db.query":
+			if !strings.Contains(string(args), `"params":["u1"]`) {
+				return []byte(`{"error":{"code":"InvalidArgument","message":"bad params"}}`)
+			}
+			return []byte(`{"result":[{"n":3}]}`)
+		}
+		return []byte(`{"error":{"code":"PermissionDenied","message":"no"}}`)
+	}
+	defer func() { TestHost = nil }()
+	Serve(&Server{
+		Handle: func(req *Request, ctx *Context) (*Response, error) {
+			if req.Path == "/fail" {
+				return nil, &Error{Code: "Nope", Message: "failed"}
+			}
+			if req.Path == "/panic" {
+				panic("boom")
+			}
+			id, err := UUID()
+			if err != nil {
+				return nil, err
+			}
+			body, _ := req.Bytes()
+			return JSON(200, map[string]any{"path": req.Path, "user": ctx.User.Sub, "id": id, "body": body}), nil
+		},
+		Assistant: &Assistant{Name: "t", Tools: map[string]Tool{
+			"count": {Description: "Count", Run: func(args json.RawMessage, ctx *Context) (any, error) {
+				rows, err := DB.Query("select count(*) as n", ctx.User.Sub)
+				if err != nil {
+					return nil, err
+				}
+				return rows[0]["n"], nil
+			}},
+		}},
+	})
+	defer Serve(nil)
+
+	cases := []struct {
+		kind, want string
+		input      any
+	}{
+		{"check", `{"ok":true,"result":{"assistant":true,"handle":true}}`, map[string]any{}},
+		{"handle", `{"ok":true,"result":{"status":200,"json":{"body":"AAH/","id":"id-1","path":"/x","user":"u1"}}}`,
+			map[string]any{"req": map[string]any{"path": "/x", "bodyBase64": "AAH/"}, "ctx": map[string]any{"user": map[string]any{"sub": "u1"}}}},
+		{"handle", `{"ok":false,"error":{"message":"failed","code":"Nope"}}`, map[string]any{"req": map[string]any{"path": "/fail"}}},
+		{"hook", `{"ok":true,"result":null}`, map[string]any{"name": "onStart"}},
+		{"assistant", `{"ok":true,"result":{"instructions":"","name":"t","tools":[{"description":"Count","inputSchema":{"type":"object"},"name":"count"}]}}`, map[string]any{}},
+		{"tool", `{"ok":true,"result":3}`, map[string]any{"name": "count", "ctx": map[string]any{"user": map[string]any{"sub": "u1"}}}},
+		{"tool", `{"ok":false,"error":{"message":"unknown tool nope","code":"UnknownTool"}}`, map[string]any{"name": "nope"}},
+	}
+	for _, c := range cases {
+		if got := string(Dispatch(c.kind, c.input)); got != c.want {
+			t.Errorf("%s %v:\n got %s\nwant %s", c.kind, c.input, got, c.want)
+		}
+	}
+	panicked := string(Dispatch("handle", map[string]any{"req": map[string]any{"path": "/panic"}}))
+	if !strings.Contains(panicked, `"code":"Panic"`) || !strings.Contains(panicked, `"message":"boom"`) {
+		t.Fatal(panicked)
+	}
+	if _, err := DB.Exec("x"); err == nil || err.(*Error).Code != "PermissionDenied" {
+		t.Fatalf("host error %v", err)
+	}
+}

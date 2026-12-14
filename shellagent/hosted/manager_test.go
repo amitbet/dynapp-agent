@@ -43,6 +43,15 @@ type fakeDyner struct {
 	corrupt  bool
 	noZip    bool
 	details  atomic.Int32
+	// entry is the server entry file name; empty means server.js.
+	entry string
+}
+
+func (d *fakeDyner) entryName() string {
+	if d.entry == "" {
+		return "server.js"
+	}
+	return d.entry
 }
 
 func newFakeDyner(t *testing.T, manifest map[string]any, source string) *fakeDyner {
@@ -60,7 +69,7 @@ func newFakeDyner(t *testing.T, manifest map[string]any, source string) *fakeDyn
 func (d *fakeDyner) archive() []byte {
 	var buffer bytes.Buffer
 	writer := zip.NewWriter(&buffer)
-	file, _ := writer.Create("server.js")
+	file, _ := writer.Create(d.entryName())
 	_, _ = file.Write([]byte(d.source))
 	icon, _ := writer.Create("icon.svg")
 	_, _ = icon.Write([]byte("<svg/>"))
@@ -98,7 +107,7 @@ func (d *fakeDyner) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write(d.archive())
 	case strings.HasPrefix(r.URL.Path, "/api/v1/client/apps/acme/notes-server/content/"):
-		if strings.HasSuffix(r.URL.Path, "/server.js") {
+		if strings.HasSuffix(r.URL.Path, "/"+d.entryName()) {
 			_, _ = io.WriteString(w, d.source)
 			return
 		}

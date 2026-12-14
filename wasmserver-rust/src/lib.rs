@@ -1,0 +1,330 @@
+//! Write hosted DynApp servers in Rust.
+//!
+//! Build a WASI preview 1 reactor (`crate-type = ["cdylib"]`) and ship the
+//! `.wasm` file as the package's `server.entry` with `"runtime": "wasm"`:
+//!
+//! ```sh
+//! cargo build --release --target wasm32-wasip1
+//! ```
+//!
+//! ```ignore
+//! use dynapp_wasmserver::{export_server, Context, Error, Request, Response, Server};
+//!
+//! #[derive(Default)]
+//! struct Hello;
+//!
+//! impl Server for Hello {
+//!     fn handle(&mut self, req: Request, ctx: Context) -> Result<Response, Error> {
+//!         Ok(Response::json(200, &serde_json::json!({ "path": req.path, "user": ctx.sub() })))
+//!     }
+//! }
+//!
+//! export_server!(Hello::default());
+//! ```
+//!
+//! The DynApp agent runs the module with wazero, 128 MB of memory and a
+//! 10-second budget per call. Calls are serialized and the server value lives
+//! until the runtime restarts. A panic aborts the instance (Wasm has no
+//! unwinding); the agent restarts it, so return [`Error`] instead. Host APIs
+//! in [`host`] need the matching `server.permissions` entry in app.json.
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+
+pub mod base64;
+pub mod host;
+mod transport;
+
+pub use serde_json;
+
+/// The HTTP request the agent passes to [`Server::handle`]. Binary bodies
+/// arrive in `body_base64`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+    pub body: Option<String>,
+    pub body_base64: Option<String>,
+}
+
+impl Request {
+    /// The request body, decoding `body_base64` when needed.
+    pub fn bytes(&self) -> Result<Vec<u8>, Error> {
+        if let Some(encoded) = &self.body_base64 {
+            return base64::decode(encoded).ok_or_else(|| Error::coded("BadRequest", "the body is not base64"));
+        }
+        Ok(self.body.clone().unwrap_or_default().into_bytes())
+    }
+
+    /// Decodes the JSON body.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, Error> {
+        let data = self.bytes()?;
+        if data.is_empty() {
+            return Err(Error::coded("BadRequest", "the request has no body"));
+        }
+        serde_json::from_slice(&data).map_err(|e| Error::coded("BadRequest", format!("the request body is not valid JSON: {e}")))
+    }
+}
+
+/// The signed-in user a request or tool call belongs to.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct User {
+    pub sub: String,
+    pub email: String,
+    pub name: String,
+    pub role: String,
+    /// Last fresh Google sign-in in ms since the epoch (step-up sign-in).
+    pub auth_time: Option<i64>,
+    pub amr: Vec<String>,
+}
+
+/// Accompanies a request or tool call.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Context {
+    pub user: Option<User>,
+    pub api: String,
+    pub request_id: String,
+}
+
+impl Context {
+    /// The user's subject, or "" without a user.
+    pub fn sub(&self) -> &str {
+        self.user.as_ref().map(|u| u.sub.as_str()).unwrap_or("")
+    }
+}
+
+/// Accompanies `on_install` and `on_start`. It has no user.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HookContext {
+    pub store_id: String,
+}
+
+/// What [`Server::handle`] returns. Set one of `json`, `body` or
+/// `body_base64`; the agent picks a Content-Type when `headers` has none.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Response {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub headers: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
+}
+
+impl Response {
+    /// A JSON response.
+    pub fn json<T: Serialize + ?Sized>(status: u16, value: &T) -> Response {
+        Response { status: Some(status), json: Some(serde_json::to_value(value).unwrap_or(Value::Null)), ..Default::default() }
+    }
+
+    /// A text/plain response.
+    pub fn text(status: u16, text: impl Into<String>) -> Response {
+        Response { status: Some(status), body: Some(text.into()), ..Default::default() }
+    }
+
+    /// A binary response.
+    pub fn binary(status: u16, data: &[u8], content_type: &str) -> Response {
+        let mut headers = HashMap::new();
+        headers.insert("Content-Type".to_string(), content_type.to_string());
+        Response { status: Some(status), headers, body_base64: Some(base64::encode(data)), ..Default::default() }
+    }
+}
+
+/// An error with an optional code. Host API failures carry the host's code
+/// (for example `PermissionDenied`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Error {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Error {
+        Error { code: None, message: message.into() }
+    }
+
+    pub fn coded(code: impl Into<String>, message: impl Into<String>) -> Error {
+        Error { code: Some(code.into()), message: message.into() }
+    }
+
+    /// The error's code, or "".
+    pub fn code(&self) -> &str {
+        self.code.as_deref().unwrap_or("")
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.code {
+            Some(code) => write!(f, "{code}: {}", self.message),
+            None => write!(f, "{}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Error {
+        Error::coded("Internal", error.to_string())
+    }
+}
+
+/// One assistant tool as the coding agent sees it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolInfo {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+/// The MCP tools a coding agent may use (requires `server.agent`).
+#[derive(Debug, Clone, Serialize)]
+pub struct Assistant {
+    /// Tools appear as `mcp__<name>__<tool>`.
+    pub name: String,
+    /// Appended to the agent's system prompt.
+    pub instructions: String,
+    pub tools: Vec<ToolInfo>,
+}
+
+/// A hosted server.
+pub trait Server {
+    /// Answers every authenticated request.
+    fn handle(&mut self, req: Request, ctx: Context) -> Result<Response, Error>;
+
+    /// Runs once, the first time the installed server starts.
+    fn on_install(&mut self, _ctx: HookContext) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Runs each time the runtime starts.
+    fn on_start(&mut self, _ctx: HookContext) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// The assistant, required when app.json declares `server.agent`.
+    fn assistant(&self) -> Option<Assistant> {
+        None
+    }
+
+    /// Runs assistant tool `name`.
+    fn call_tool(&mut self, name: &str, _args: Value, _ctx: Context) -> Result<Value, Error> {
+        Err(Error::coded("UnknownTool", format!("unknown tool {name}")))
+    }
+}
+
+/// Exports `dynapp_call` for the server built by `$make` (evaluated on the
+/// first call).
+#[macro_export]
+macro_rules! export_server {
+    ($make:expr) => {
+        #[no_mangle]
+        pub extern "C" fn dynapp_call() {
+            $crate::__dynapp_call(|| ::std::boxed::Box::new($make));
+        }
+    };
+}
+
+thread_local! {
+    static SERVER: RefCell<Option<Box<dyn Server>>> = RefCell::new(None);
+}
+
+#[doc(hidden)]
+pub fn __dynapp_call(make: impl FnOnce() -> Box<dyn Server>) {
+    let input = transport::read_input();
+    let reply = dispatch_with(make, &input);
+    transport::write_output(&reply);
+}
+
+/// Runs one agent call (`{"kind","input"}`) and returns the reply envelope.
+/// Native tests call it directly.
+pub fn dispatch_with(make: impl FnOnce() -> Box<dyn Server>, input: &[u8]) -> Vec<u8> {
+    SERVER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let server = slot.get_or_insert_with(make);
+        let envelope = match run(server.as_mut(), input) {
+            Ok(result) => json!({ "ok": true, "result": result }),
+            Err(error) => json!({ "ok": false, "error": error }),
+        };
+        serde_json::to_vec(&envelope).unwrap_or_else(|_| br#"{"ok":false,"error":{"message":"unserializable reply"}}"#.to_vec())
+    })
+}
+
+fn input_of<T: DeserializeOwned>(input: Value, what: &str) -> Result<T, Error> {
+    serde_json::from_value(input).map_err(|e| Error::coded("Internal", format!("invalid {what} input: {e}")))
+}
+
+fn run(server: &mut dyn Server, input: &[u8]) -> Result<Value, Error> {
+    #[derive(Deserialize)]
+    struct Call {
+        kind: String,
+        #[serde(default)]
+        input: Value,
+    }
+    let call: Call = serde_json::from_slice(input).map_err(|e| Error::coded("Internal", format!("invalid call: {e}")))?;
+    match call.kind.as_str() {
+        "check" => Ok(json!({ "handle": true, "assistant": server.assistant().is_some() })),
+        "handle" => {
+            #[derive(Deserialize)]
+            struct Args {
+                #[serde(default)]
+                req: Request,
+                #[serde(default)]
+                ctx: Context,
+            }
+            let args: Args = input_of(call.input, "handle")?;
+            let response = server.handle(args.req, args.ctx)?;
+            Ok(serde_json::to_value(response)?)
+        }
+        "hook" => {
+            #[derive(Deserialize)]
+            struct Args {
+                name: String,
+                #[serde(default)]
+                ctx: HookContext,
+            }
+            let args: Args = input_of(call.input, "hook")?;
+            match args.name.as_str() {
+                "onInstall" => server.on_install(args.ctx)?,
+                "onStart" => server.on_start(args.ctx)?,
+                _ => {}
+            }
+            Ok(Value::Null)
+        }
+        "assistant" => Ok(match server.assistant() {
+            Some(assistant) => serde_json::to_value(assistant)?,
+            None => Value::Null,
+        }),
+        "tool" => {
+            #[derive(Deserialize)]
+            struct Args {
+                name: String,
+                #[serde(default)]
+                args: Value,
+                #[serde(default)]
+                ctx: Context,
+            }
+            let args: Args = input_of(call.input, "tool")?;
+            server.call_tool(&args.name, args.args, args.ctx)
+        }
+        other => Err(Error::coded("Internal", format!("unknown dispatch {other}"))),
+    }
+}

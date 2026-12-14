@@ -16,10 +16,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - name: Rust Wasm target
+        run: rustup target add wasm32-wasip1
       - name: Test
         run: go test ./...
       - name: Vet
         run: go vet ./...
+      - name: Wasm server SDKs
+        run: |
+          (cd wasmserver && go vet ./... && go test ./... && GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o /dev/null ./example)
+          (cd wasmserver-rust && cargo test && cargo build --release --target wasm32-wasip1 --example items)
       - name: Native host bridge
         run: node --test shellagent/*.test.mjs
       - name: Windows build

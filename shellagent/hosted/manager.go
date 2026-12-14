@@ -1,5 +1,5 @@
-// Package hosted runs hosted DynApp servers: open JavaScript server packages
-// from the Dyner store, executed by the agent in a QuickJS-in-Wasm sandbox
+// Package hosted runs hosted DynApp servers: open JavaScript or WebAssembly server packages
+// from the Dyner store, executed by the agent in a QuickJS or Wasm sandbox
 // and exposed as Phase 3a DynApp-aware servers on a loopback port.
 //
 // The contract lives in the dynapp repository (docs/mesh-network.md, phase
