@@ -251,7 +251,7 @@ Both SDKs run handlers natively for unit tests (`wasmserver.TestHost` /
 On `127.0.0.1:<port>`:
 
 - `/.well-known/dynapp-server` and `/challenge`: serverkit, no auth.
-- `GET /health`: `{ok, name, version, instanceId, features:{dynappServer, hosted, assistant, secretScan}}`.
+- `GET /health`: `{ok, name, version, instanceId, runtime, agentVersion, features:{dynappServer, hosted, assistant, secretScan, wasmRuntime}}`.
 - `/_mcp/*`: only when `server.agent` is declared and an assistant runtime
   is plugged in; loopback peers only, the assistant checks its per-run token.
 - `/v1/assistant/*` (with `server.agent`): authenticated, then the assistant

@@ -70,6 +70,7 @@ func (s *Server) hostedServers() *hosted.Manager {
 		OnRunning:        s.recordHostedServer,
 		OnStopped:        s.forgetHostedServer,
 		Logf:             log.Printf,
+		AgentVersion:     AgentVersion,
 	})
 	return s.hosted
 }

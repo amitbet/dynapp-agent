@@ -459,10 +459,15 @@ func (s *server) serveHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "name": pkg.Name, "version": version, "instanceId": kit.InstanceID(),
-		"features": map[string]bool{"dynappServer": true, "hosted": true, "assistant": assistant, "secretScan": scanner && pkg.Server.Has(PermSecrets)},
-	})
+	health := map[string]any{
+		"ok": true, "name": pkg.Name, "version": version, "instanceId": kit.InstanceID(), "runtime": pkg.Server.Runtime,
+		"features": map[string]bool{"dynappServer": true, "hosted": true, "assistant": assistant, "secretScan": scanner && pkg.Server.Has(PermSecrets),
+			"wasmRuntime": true},
+	}
+	if s.m.opts.AgentVersion != "" {
+		health["agentVersion"] = s.m.opts.AgentVersion
+	}
+	writeJSON(w, http.StatusOK, health)
 }
 
 // serveMCP is the unauthenticated loopback MCP endpoint; the assistant

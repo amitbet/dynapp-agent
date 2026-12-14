@@ -69,6 +69,8 @@ type Options struct {
 	PortLow, PortHigh int
 	// CallBudget overrides the 10 s JS budget per call (tests).
 	CallBudget time.Duration
+	// AgentVersion is reported by each server's /health.
+	AgentVersion string
 }
 
 // Entry is one hosted server as `hostedServers.list` reports it.

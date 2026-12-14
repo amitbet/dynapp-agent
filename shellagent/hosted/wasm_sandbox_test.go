@@ -284,6 +284,7 @@ func TestManagerInstallsAndServesWasmServer(t *testing.T) {
 	created := make(chan AssistantOptions, 1)
 	m := newTestManager(t, dyner, t.TempDir(), func(o *Options) {
 		o.CallBudget = 5 * time.Second
+		o.AgentVersion = "9.9.9"
 		o.AssistantFactory = func(options AssistantOptions) (http.Handler, io.Closer, error) {
 			created <- options
 			return http.NotFoundHandler(), io.NopCloser(nil), nil
@@ -297,6 +298,10 @@ func TestManagerInstallsAndServesWasmServer(t *testing.T) {
 		t.Fatalf("%+v", entry)
 	}
 	base := fmt.Sprintf("http://127.0.0.1:%d", entry.Port)
+	if status, _, body := doRequest(t, "GET", base+"/health", "", "", nil); status != 200 || !strings.Contains(string(body), `"runtime":"wasm"`) ||
+		!strings.Contains(string(body), `"agentVersion":"9.9.9"`) || !strings.Contains(string(body), `"wasmRuntime":true`) {
+		t.Fatalf("health %d %s", status, body)
+	}
 	token := dyner.token(t, entry.InstanceID, "acme/notes", "u1")
 	status, header, body := doRequest(t, "POST", base+"/v1/items", token, "application/json", []byte(`{"text":"from http"}`))
 	if status != 201 || header.Get("Content-Type") != "application/json" {
