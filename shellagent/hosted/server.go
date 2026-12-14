@@ -153,6 +153,14 @@ func (s *server) config() map[string]any {
 func (s *server) start() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	if !s.isActive() {
+		if err := s.recoverSwap(); err != nil {
+			return err
+		}
+	}
+	return s.resumeLocked()
+}
+func (s *server) resumeLocked() error {
 	s.mu.Lock()
 	if s.listener != nil {
 		s.mu.Unlock()
@@ -175,6 +183,9 @@ func (s *server) start() error {
 func (s *server) startLocked(pkg *Package, record installRecord) error {
 	if pkg == nil {
 		return errors.New("the install has no valid server manifest")
+	}
+	if err := s.m.compatible(pkg.Server); err != nil {
+		return err
 	}
 	source, err := os.ReadFile(filepath.Join(s.dir, "code", filepath.FromSlash(pkg.Server.Entry)))
 	if err != nil {
@@ -237,7 +248,7 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 	}()
 	if pkg.Server.Has(PermJobs) {
 		host.work.wg.Add(1)
-		go host.jobs(s)
+		go host.jobs(s, source)
 	}
 	s.log.Addf("info", "running on 127.0.0.1:%d (instance %s)", record.Port, kit.InstanceID())
 	s.m.logf("hosted server %s running on 127.0.0.1:%d", s.storeID, record.Port)
@@ -422,6 +433,9 @@ func (s *server) currentHost() *hostAPI {
 func (s *server) stop(status, lastError string) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.stopLocked(status, lastError)
+}
+func (s *server) stopLocked(status, lastError string) {
 	s.mu.Lock()
 	port, wasListening := s.record.Port, s.listener != nil
 	s.mu.Unlock()

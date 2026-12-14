@@ -130,6 +130,9 @@ func (m *Manager) fetchRelease(ctx context.Context, storeID string) (*release, e
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", storeID, err)
 	}
+	if err := m.compatible(pkg.Server); err != nil {
+		return nil, err
+	}
 	result := &release{RevisionID: chosen.ID, Version: chosen.Version, Manifest: chosen.Manifest, Package: pkg}
 	if result.Version == "" {
 		result.Version = pkg.Version

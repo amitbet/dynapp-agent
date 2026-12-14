@@ -63,6 +63,7 @@ type hostAPI struct {
 	scanner SecretScanner
 	client  *http.Client
 
+	parent *hostAPI // isolated worker shares blob locks, quotas and downloads
 	dbOnce sync.Once
 	db     *sql.DB
 	conn   *sql.Conn
@@ -122,6 +123,9 @@ func decodeArgs(payload json.RawMessage, target any) error {
 }
 
 func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (any, error) {
+	if h.parent != nil && op != "db.exec" && op != "db.query" {
+		return h.parent.run(ctx, op, payload)
+	}
 	if strings.HasPrefix(op, "crypto.") {
 		return h.cryptoOp(ctx, op, payload)
 	}

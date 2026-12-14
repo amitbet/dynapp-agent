@@ -1,0 +1,83 @@
+package hosted
+
+import (
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+var releasePattern = regexp.MustCompile("^(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})$")
+var featurePattern = regexp.MustCompile("^[a-z][a-zA-Z0-9.-]{0,79}$")
+
+func (s *Spec) requirements(raw map[string]any) error {
+	if v, ok := raw["minAgentVersion"]; ok {
+		s.MinAgentVersion, _ = v.(string)
+		if !releasePattern.MatchString(s.MinAgentVersion) {
+			return fmt.Errorf("server.minAgentVersion must be major.minor.patch")
+		}
+	}
+	if v, ok := raw["requires"]; ok {
+		list, ok := v.([]any)
+		if !ok || len(list) > 64 {
+			return fmt.Errorf("server.requires must list at most 64 capabilities")
+		}
+		for _, item := range list {
+			name, _ := item.(string)
+			if !featurePattern.MatchString(name) || slices.Contains(s.Requires, name) {
+				return fmt.Errorf("invalid or repeated server.requires entry %q", name)
+			}
+			s.Requires = append(s.Requires, name)
+		}
+	}
+	if v, ok := raw["isolatedJobs"]; ok {
+		flag, ok := v.(bool)
+		if !ok || flag && !s.Has(PermJobs) {
+			return fmt.Errorf("server.isolatedJobs must be boolean and requires server.jobs when enabled")
+		}
+		s.IsolatedJobs = flag
+	}
+	return nil
+}
+
+type RuntimeInfo struct {
+	AgentVersion string   `json:"agentVersion"`
+	Capabilities []string `json:"capabilities"`
+}
+
+// Runtime support is distinct from permissions granted to an individual install.
+func (m *Manager) RuntimeInfo() RuntimeInfo {
+	names := []string{"runtime.js", "runtime.wasm", "jobs.isolated", "snapshots.v1", "blobs.read", "blobs.zip", "net.download", PermStore, PermNet, PermJobs, PermBlobs}
+	if m.assistantFactory() != nil {
+		names = append(names, PermAgent, PermSubmit, "assistant.skills", "assistant.prepare", "assistant.complete", "assistant.structuredCompletion", "assistant.customRoutes", "assistant.deleteSession", "assistant.images", "assistant.turnText")
+	}
+	if m.scanner() != nil {
+		names = append(names, PermSecrets)
+	}
+	slices.Sort(names)
+	return RuntimeInfo{m.opts.AgentVersion, names}
+}
+func versionParts(v string) []int {
+	var result []int
+	for _, part := range strings.Split(v, ".") {
+		n, _ := strconv.Atoi(part)
+		result = append(result, n)
+	}
+	return result
+}
+func (m *Manager) compatible(s *Spec) error {
+	info := m.RuntimeInfo()
+	if min := s.MinAgentVersion; min != "" {
+		v := strings.TrimPrefix(info.AgentVersion, "v")
+		if !releasePattern.MatchString(v) || slices.Compare(versionParts(v), versionParts(min)) < 0 {
+			return fmt.Errorf("requires DynApp Agent %s or newer (installed %q)", min, info.AgentVersion)
+		}
+	}
+	for _, name := range s.Requires {
+		if !slices.Contains(info.Capabilities, name) {
+			return fmt.Errorf("agent does not support required server capability %q", name)
+		}
+	}
+	return nil
+}

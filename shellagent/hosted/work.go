@@ -51,8 +51,10 @@ func (h *hostAPI) invalidateZip(key string) {
 
 // Jobs are cooperative. Each batch has the same watchdog as an HTTP call.
 // The server owns durable cursors and due dates in its private database.
-func (h *hostAPI) jobs(s *server) {
+func (h *hostAPI) jobs(s *server, source []byte) {
 	defer h.work.wg.Done()
+	var worker jobWorker
+	defer worker.close()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -61,7 +63,14 @@ func (h *hostAPI) jobs(s *server) {
 			return
 		case <-timer.C:
 		}
-		raw, err := s.call("hook", map[string]any{"name": "onJob", "ctx": map[string]any{"storeId": s.storeID, "now": time.Now().UnixMilli()}})
+		input := map[string]any{"name": "onJob", "ctx": map[string]any{"storeId": s.storeID, "now": time.Now().UnixMilli(), "isolated": h.spec.IsolatedJobs}}
+		var raw json.RawMessage
+		var err error
+		if h.spec.IsolatedJobs {
+			raw, err = worker.batch(s, h, source, input)
+		} else {
+			raw, err = s.call("hook", input)
+		}
 		var next struct {
 			AfterMs int64 `json:"afterMs"`
 		}
@@ -299,4 +308,47 @@ func (h *hostAPI) zipBatch(path string, a workArgs) (any, error) {
 		entries = append(entries, map[string]any{"name": f.Name, "base64": data})
 	}
 	return map[string]any{"entries": entries, "next": a.Offset + int64(len(entries)), "total": len(files)}, nil
+}
+
+// The worker belongs to the scheduler goroutine. It never holds the request
+// sandbox lock. On failure discard the pinned connection as well, so even a
+// trap between BEGIN and COMMIT cannot strand a writer lock.
+type jobWorker struct {
+	sb   sandbox
+	host *hostAPI
+}
+
+func (w *jobWorker) close() {
+	if w.sb != nil {
+		w.sb.Close()
+	}
+	if w.host != nil {
+		w.host.close()
+	}
+	*w = jobWorker{}
+}
+func (w *jobWorker) batch(s *server, h *hostAPI, source []byte, input any) (out json.RawMessage, err error) {
+	defer func() {
+		if err != nil {
+			w.close()
+		}
+	}()
+	if w.sb == nil {
+		w.host = &hostAPI{parent: h, spec: h.spec, dataDir: h.dataDir, log: h.log, config: h.config, scanner: h.scanner, client: h.client}
+		w.sb, err = newSandbox(h.spec, source, w.host, s.m.opts.CallBudget)
+		if err != nil {
+			return nil, err
+		}
+		if err = w.sb.Start(); err != nil {
+			return nil, err
+		}
+	}
+	out, err = w.sb.Call("hook", input)
+	if err == nil && w.host.conn != nil {
+		// A batch cannot carry an open transaction across scheduler sleeps.
+		if _, e := w.host.conn.ExecContext(context.Background(), "ROLLBACK"); e == nil {
+			return nil, errors.New("job left a transaction open")
+		}
+	}
+	return out, err
 }

@@ -99,8 +99,9 @@ type Context struct {
 
 // HookContext accompanies OnInstall and OnStart. It has no user.
 type HookContext struct {
-	Now     int64  `json:"now"`
-	StoreID string `json:"storeId"`
+	Isolated bool   `json:"isolated,omitempty"`
+	Now      int64  `json:"now"`
+	StoreID  string `json:"storeId"`
 }
 
 // Response is what Handle returns. Set one of JSON, Body or BodyBase64; the

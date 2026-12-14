@@ -399,3 +399,23 @@ true`, the completion hook returns a JSON-encoded object containing a nonempty
 `provider` and `tools`. An optional `deleteSession({user,sessionId})` hook runs
 after the host checks ownership and inactivity, before deleting local history.
 Make it idempotent. An error prevents deletion.
+
+### Runtime requirements
+
+Optional fields inside the server block are `minAgentVersion` (a three-part numeric version, for example `"0.1.133"`) and `requires` (an array of capability names). The agent checks them before fetching the runnable, before replacing an existing installation and on startup. An unknown or development agent version cannot meet a declared minimum. Older agents that predate these fields can ignore them. Upgrade the agent before relying on these checks.
+
+Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, blobs.read, blobs.zip, net.download, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
+
+### Isolated background jobs
+
+With `server.jobs` granted, set `server.isolatedJobs` to true for a dedicated instance of the same JS or Wasm entry. The foreground runs onInstall and onStart. The worker starts after those hooks and runs only onJob with its own globals, memory limit, watchdog and SQLite connection. A failed worker is discarded and retried independently. Both instances share the same blob namespace, quota, download state and committed database. Existing jobs default to shared execution.
+
+Store progress and cache versions in SQLite. Read them from foreground handlers when needed. Finish transactions within a batch and keep write locks short because SQLite still serializes writers. Budget for a second sandbox while the worker is active.
+
+### Portable data snapshots
+
+The hostedServers management RPCs require servers.manage on an owned device. backup takes a storeId and returns a snapshot descriptor. snapshots lists descriptors for that store. restore takes storeId and snapshotId and returns the previous data snapshot. Running instances briefly stop for backup or replacement, interrupting active requests and provider turns. Stopped instances stay stopped. A failed restore startup rolls back the directory swap.
+
+Archives are private, unencrypted ZIP files under StateDir/hosted-snapshots/owner/app/<sha256>.zip. They include SQLite, committed blobs and assistant sessions and events. They exclude code, logs, configuration, provider resume handles, in-flight downloads and machine identity. Keep them protected and remove old archives when no longer needed. Uninstalling a server leaves its backups in place.
+
+To migrate, install the same server version on the destination, transfer the archive privately into its matching snapshots directory, verify the digest against the source, then restore by ID. Only restore trusted archives. The destination keeps its own signing key, configuration and grants. Select or share that instance separately. Snapshot restore replaces data in full and does not merge concurrent changes.

@@ -64,6 +64,9 @@ type ConfigField struct {
 
 // Spec is a validated `server` block.
 type Spec struct {
+	MinAgentVersion string   `json:"minAgentVersion,omitempty"`
+	Requires        []string `json:"requires,omitempty"`
+	IsolatedJobs    bool     `json:"isolatedJobs,omitempty"`
 	// Runtime is RuntimeJS (a classic script run by QuickJS) or RuntimeWasm
 	// (a WASI preview 1 reactor module). It defaults to RuntimeJS.
 	Runtime     string        `json:"runtime"`
@@ -265,6 +268,9 @@ func ParseSpec(block any) (*Spec, error) {
 	}
 	if spec.Has(PermSubmit) && !spec.Has(PermAgent) {
 		return nil, errors.New("server.agent.submit requires server.agent")
+	}
+	if err := spec.requirements(raw); err != nil {
+		return nil, err
 	}
 	return spec, nil
 }

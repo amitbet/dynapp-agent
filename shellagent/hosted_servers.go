@@ -165,6 +165,17 @@ func (s *Server) handleHostedServersRPC(ctx context.Context, request message) (a
 	switch request.Method {
 	case "list":
 		return map[string]any{"servers": manager.List()}, nil
+	case "runtimeInfo":
+		return manager.RuntimeInfo(), nil
+	case "backup":
+		return manager.Backup(storeID)
+	case "snapshots":
+		snapshots, err := manager.Snapshots(storeID)
+		return map[string]any{"snapshots": snapshots}, err
+	case "restore":
+		id := stringValue(options["snapshotId"])
+		safety, err := manager.Restore(storeID, id)
+		return map[string]any{"previous": safety}, err
 	case "install":
 		return manager.Install(ctx, storeID)
 	case "update":
