@@ -216,6 +216,9 @@ pub trait Server {
 
     fn features(&self) -> Value { json!({}) }
     fn on_job(&mut self, _ctx: HookContext) -> Result<u64, Error> { Ok(0) }
+    fn custom_routes(&self) -> bool { false }
+    fn structured_completion(&self) -> bool { false }
+    fn delete_session(&mut self, _user: User, _session: String) -> Result<(), Error> { Ok(()) }
     fn skills(&self) -> Vec<Value> { vec![] }
     fn complete(&mut self, reply: String, _ctx: Context) -> Result<String, Error> { Ok(reply) }
     fn prepare(&mut self, _ctx: Context) -> Result<Value, Error> { Ok(json!({})) }
@@ -328,6 +331,9 @@ fn run(server: &mut dyn Server, input: &[u8]) -> Result<Value, Error> {
         "assistant" => Ok(match server.assistant() {
             Some(assistant) => {
                 let mut meta = serde_json::to_value(assistant)?;
+                meta["customRoutes"] = json!(server.custom_routes());
+                meta["structuredCompletion"] = json!(server.structured_completion());
+                meta["deleteSession"] = json!(true);
                 meta["skills"] = json!(server.skills());
                 meta["prepare"] = json!(true);
                 meta["complete"] = json!(true);
@@ -335,6 +341,10 @@ fn run(server: &mut dyn Server, input: &[u8]) -> Result<Value, Error> {
             },
             None => Value::Null,
         }),
+        "deleteSession" => {
+            server.delete_session(input_of(call.input["user"].clone(), "deleteSession")?, input_of(call.input["sessionId"].clone(), "deleteSession")?)?;
+            Ok(Value::Null)
+        },
         "complete" => Ok(json!(server.complete(input_of(call.input["reply"].clone(), "complete")?, input_of(call.input["ctx"].clone(), "complete")?)?)),
         "prepare" => server.prepare(input_of(call.input["ctx"].clone(), "prepare")?),
         "tool" => {

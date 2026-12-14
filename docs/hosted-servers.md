@@ -388,3 +388,14 @@ receives `hosted.AssistantOptions` with a `Runner` that lists
 step-up proof); when
 the server declares `server.secrets`, every string in a tool result is
 passed through the scanner's redaction before it is returned.
+
+### Optional assistant integration
+
+An assistant can set `customRoutes: true` to send unmatched authenticated
+`/v1/assistant/` routes to its normal handler. Host routes retain precedence.
+The original message is available in `ctx.turn.text`. With `structuredCompletion:
+true`, the completion hook returns a JSON-encoded object containing a nonempty
+`reply` string plus server-defined event data (2 MiB total). The host supplies
+`provider` and `tools`. An optional `deleteSession({user,sessionId})` hook runs
+after the host checks ownership and inactivity, before deleting local history.
+Make it idempotent. An error prevents deletion.

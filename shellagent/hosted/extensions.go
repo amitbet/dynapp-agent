@@ -66,10 +66,13 @@ type AssistantToolRunner interface {
 
 // AssistantOptions configures one hosted server's assistant.
 type AssistantOptions struct {
-	Skills   []assistant.Skill
-	Prepare  func(context.Context, assistant.Identity, assistant.Turn) (assistant.Plan, error)
-	Complete func(context.Context, assistant.Identity, assistant.Turn, string) (string, error)
-	Image    func(string) ([]byte, error)
+	Fallback             http.Handler
+	DeleteSession        func(assistant.Identity, string) error
+	StructuredCompletion bool
+	Skills               []assistant.Skill
+	Prepare              func(context.Context, assistant.Identity, assistant.Turn) (assistant.Plan, error)
+	Complete             func(context.Context, assistant.Identity, assistant.Turn, string) (string, error)
+	Image                func(string) ([]byte, error)
 	// DataDir is <install>/data/assistant (created), for sessions.
 	DataDir string
 	// Name is server.assistant.name (the MCP server name); Instructions is

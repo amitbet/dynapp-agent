@@ -325,11 +325,14 @@ func (s *server) startAssistant(pkg *Package, port int) error {
 		return err
 	}
 	var meta struct {
-		Name         string            `json:"name"`
-		Instructions string            `json:"instructions"`
-		Skills       []assistant.Skill `json:"skills"`
-		Complete     bool              `json:"complete"`
-		Prepare      bool              `json:"prepare"`
+		Name                 string            `json:"name"`
+		Instructions         string            `json:"instructions"`
+		Skills               []assistant.Skill `json:"skills"`
+		CustomRoutes         bool
+		StructuredCompletion bool
+		DeleteSession        bool
+		Complete             bool `json:"complete"`
+		Prepare              bool `json:"prepare"`
 	}
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return err
@@ -349,6 +352,23 @@ func (s *server) startAssistant(pkg *Package, port int) error {
 		BaseURL:  func() string { return "http://127.0.0.1:" + strconv.Itoa(port) },
 		Logf:     func(level, message string) { s.log.Add(level, message) },
 	}
+	if meta.CustomRoutes {
+		options.Fallback = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, ok := serverkit.IdentityFrom(r.Context())
+			if !ok || id.Sub == "" {
+				writeJSON(w, 401, map[string]string{"error": "sign in required"})
+				return
+			}
+			s.serveJS(w, r, id)
+		})
+	}
+	if meta.DeleteSession {
+		options.DeleteSession = func(user assistant.Identity, id string) error {
+			_, err := s.call("deleteSession", map[string]any{"user": user, "sessionId": id})
+			return err
+		}
+	}
+	options.StructuredCompletion = meta.StructuredCompletion
 	if meta.Complete {
 		options.Complete = func(ctx context.Context, id assistant.Identity, turn assistant.Turn, reply string) (string, error) {
 			if err := ctx.Err(); err != nil {

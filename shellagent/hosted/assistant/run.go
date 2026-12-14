@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -99,7 +100,7 @@ func (s *Service) submit(sessionID string, user Identity, body messageBody, redi
 	sess.meta.Provider = provider
 	r := s.newRun(provider, user)
 	sess.meta.Skills = skills
-	r.turn = Turn{SessionID: sess.meta.ID, RunID: r.id, Purpose: sess.meta.Purpose, Skills: skills, AnalysisID: sess.meta.AnalysisID, Provider: provider, Context: body.Context, ImageID: body.ImageID}
+	r.turn = Turn{Text: body.Text, SessionID: sess.meta.ID, RunID: r.id, Purpose: sess.meta.Purpose, Skills: skills, AnalysisID: sess.meta.AnalysisID, Provider: provider, Context: body.Context, ImageID: body.ImageID}
 	if sess.meta.Requests == nil {
 		sess.meta.Requests = map[string]string{}
 	}
@@ -179,6 +180,11 @@ func (s *Service) execute(sess *session, r *run, text string, history []turn) {
 	s.finish(sess, r, reply, err)
 }
 
+func stringReply(data map[string]any) string {
+	v, _ := data["reply"].(string)
+	return strings.TrimSpace(v)
+}
+
 func (s *Service) finish(sess *session, r *run, reply string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -196,7 +202,18 @@ func (s *Service) finish(sess *session, r *run, reply string, err error) {
 		s.logf("warn", "assistant: run "+r.id+" failed: "+err.Error())
 		_, _ = s.appendEvent(sess, r.id, EventFailed, map[string]any{"error": err.Error(), "provider": r.provider})
 	default:
-		_, _ = s.appendEvent(sess, r.id, EventCompleted, map[string]any{"reply": reply, "provider": r.provider, "tools": nonNil(r.tools)})
+		data := map[string]any{"reply": reply}
+		if s.opts.StructuredCompletion && s.opts.Complete != nil {
+			var result map[string]any
+			if json.Unmarshal([]byte(reply), &result) != nil || result == nil || len(reply) > 2<<20 || stringReply(result) == "" {
+				_, _ = s.appendEvent(sess, r.id, EventFailed, map[string]any{"error": "invalid server completion"})
+				break
+			}
+			data = result
+		}
+		data["provider"] = r.provider
+		data["tools"] = nonNil(r.tools)
+		_, _ = s.appendEvent(sess, r.id, EventCompleted, data)
 	}
 	if sess.active == r {
 		sess.active = nil

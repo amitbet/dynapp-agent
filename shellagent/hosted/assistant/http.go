@@ -36,6 +36,10 @@ func (s *Service) routes() {
 	m.HandleFunc("GET /v1/assistant/sessions/{id}/events", s.authed(s.handleEvents))
 	m.HandleFunc("DELETE /v1/assistant/sessions/{id}/runs/{runId}", s.authed(s.handleCancel))
 	m.HandleFunc("/v1/assistant/", s.authed(func(w http.ResponseWriter, r *http.Request, _ Identity) {
+		if s.opts.Fallback != nil {
+			s.opts.Fallback.ServeHTTP(w, r)
+			return
+		}
 		writeError(w, http.StatusNotFound, "not found")
 	}))
 	m.HandleFunc("/_mcp/{token}", s.serveMCP)
@@ -178,6 +182,12 @@ func (s *Service) handleDeleteSession(w http.ResponseWriter, r *http.Request, us
 	if sess.active != nil {
 		writeError(w, http.StatusConflict, "stop the current answer before deleting this chat")
 		return
+	}
+	if s.opts.DeleteSession != nil {
+		if err := s.opts.DeleteSession(user, sess.meta.ID); err != nil {
+			writeError(w, 500, "could not remove server session data")
+			return
+		}
 	}
 	if err := os.RemoveAll(sess.dir); err != nil {
 		s.logf("error", "assistant: delete session: "+err.Error())

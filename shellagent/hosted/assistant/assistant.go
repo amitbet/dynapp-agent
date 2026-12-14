@@ -58,10 +58,13 @@ const (
 
 // Options configures a Service.
 type Options struct {
-	Skills   []Skill
-	Prepare  func(context.Context, Identity, Turn) (Plan, error)
-	Complete func(context.Context, Identity, Turn, string) (string, error)
-	Image    func(string) ([]byte, error)
+	Fallback             http.Handler
+	DeleteSession        func(Identity, string) error
+	StructuredCompletion bool
+	Skills               []Skill
+	Prepare              func(context.Context, Identity, Turn) (Plan, error)
+	Complete             func(context.Context, Identity, Turn, string) (string, error)
+	Image                func(string) ([]byte, error)
 	// DataDir holds sessions, events and per-session working directories
 	// (`<install>/data/assistant`). Created if missing.
 	DataDir string

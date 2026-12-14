@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -91,5 +92,34 @@ func TestProviderTurnOptions(t *testing.T) {
 	r.plan.Model = "--other"
 	if s.prepare(r) == nil {
 		t.Fatal("invalid model accepted")
+	}
+}
+
+func TestCustomAssistantLifecycle(t *testing.T) {
+	h := newHarness(t, harnessOpts{provider: "codex"})
+	h.svc.opts.StructuredCompletion = true
+	h.svc.opts.Complete = func(_ context.Context, id Identity, turn Turn, _ string) (string, error) {
+		if turn.Text != "hello" || id.Sub != "alice" {
+			t.Error(turn)
+		}
+		return `{"reply":"done","extra":true,"provider":"forged"}`, nil
+	}
+	h.svc.opts.Fallback = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 201, map[string]any{"custom": true}) })
+	if status, _ := h.do("alice", "POST", "/v1/assistant/custom", nil); status != 201 {
+		t.Fatal(status)
+	}
+	sid := h.newSession("alice", nil)
+	_, out := h.send("alice", sid, "one", "hello")
+	end, _ := h.waitRun("alice", sid, out["runId"].(string))
+	if end.Data["reply"] != "done" || end.Data["extra"] != true || end.Data["provider"] != "codex" {
+		t.Fatal(end)
+	}
+	deleted := make(chan string, 2)
+	h.svc.opts.DeleteSession = func(user Identity, id string) error { deleted <- user.Sub + id; return nil }
+	if code, _ := h.do("bob", "DELETE", "/v1/assistant/sessions/"+sid, nil); code != 404 || len(deleted) != 0 {
+		t.Fatal(code)
+	}
+	if code, _ := h.do("alice", "DELETE", "/v1/assistant/sessions/"+sid, nil); code != 200 || len(deleted) != 1 || <-deleted != "alice"+sid {
+		t.Fatal(code)
 	}
 }

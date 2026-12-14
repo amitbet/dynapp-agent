@@ -80,6 +80,7 @@ type User struct {
 
 // Turn carries agent-provided session metadata and untrusted client context.
 type Turn struct {
+	Text       string          `json:"text"`
 	SessionID  string          `json:"sessionId"`
 	RunID      string          `json:"runId"`
 	Purpose    string          `json:"purpose"`
@@ -163,9 +164,12 @@ type Plan struct {
 	Schema       any
 }
 type Assistant struct {
-	Skills   []Skill
-	Prepare  func(*Context) (*Plan, error)
-	Complete func(string, *Context) (string, error)
+	CustomRoutes         bool
+	StructuredCompletion bool
+	DeleteSession        func(User, string) error
+	Skills               []Skill
+	Prepare              func(*Context) (*Plan, error)
+	Complete             func(string, *Context) (string, error)
 	// Name becomes the MCP server name: tools appear as mcp__<name>__<tool>.
 	Name string
 	// Instructions are appended to the agent's system prompt.
@@ -326,6 +330,15 @@ func run(kind string, input json.RawMessage) (any, error) {
 			tools = append(tools, map[string]any{"name": name, "description": tool.Description, "inputSchema": schema})
 		}
 		meta := map[string]any{"name": assistant.Name, "instructions": assistant.Instructions, "tools": tools}
+		if assistant.CustomRoutes {
+			meta["customRoutes"] = true
+		}
+		if assistant.StructuredCompletion {
+			meta["structuredCompletion"] = true
+		}
+		if assistant.DeleteSession != nil {
+			meta["deleteSession"] = true
+		}
 		if assistant.Complete != nil {
 			meta["complete"] = true
 		}
@@ -336,6 +349,18 @@ func run(kind string, input json.RawMessage) (any, error) {
 			meta["skills"] = assistant.Skills
 		}
 		return meta, nil
+	case "deleteSession":
+		var args struct {
+			User      User
+			SessionID string
+		}
+		if err := json.Unmarshal(input, &args); err != nil {
+			return nil, err
+		}
+		if server.Assistant == nil || server.Assistant.DeleteSession == nil {
+			return nil, errors.New("no delete hook")
+		}
+		return nil, server.Assistant.DeleteSession(args.User, args.SessionID)
 	case "complete":
 		var args struct {
 			Ctx   Context

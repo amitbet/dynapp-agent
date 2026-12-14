@@ -23,6 +23,7 @@ type Skill struct {
 // Turn is built from the authenticated session. Context and imageId are
 // untrusted client data, never host paths or authorized blob references.
 type Turn struct {
+	Text       string          `json:"text"`
 	SessionID  string          `json:"sessionId"`
 	RunID      string          `json:"runId"`
 	Purpose    string          `json:"purpose"`

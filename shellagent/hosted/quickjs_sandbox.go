@@ -118,8 +118,9 @@ const prelude = `(function () {
           if (!tool || typeof tool.run !== "function") continue;
           tools.push({ name: name, description: String(tool.description || ""), inputSchema: tool.inputSchema || { type: "object" } });
         }
-        return { name: String(assistant.name || ""), instructions: String(assistant.instructions || ""), tools: tools, skills:assistant.skills || [], complete:typeof assistant.complete==="function", prepare:typeof assistant.prepare==="function" };
+        return { name: String(assistant.name || ""), instructions: String(assistant.instructions || ""), tools: tools, skills:assistant.skills || [], customRoutes:assistant.customRoutes===true, structuredCompletion:assistant.structuredCompletion===true, deleteSession:typeof assistant.deleteSession==="function", complete:typeof assistant.complete==="function", prepare:typeof assistant.prepare==="function" };
       }
+      case "deleteSession": return server.assistant.deleteSession(input);
       case "complete": return server.assistant.complete(input.reply,input.ctx);
       case "prepare": return server.assistant.prepare(input.ctx);
       case "tool": {
