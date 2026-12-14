@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: AmitBet.DynAppShellAgent
-PackageVersion: 0.1.128
+PackageVersion: 0.1.129
 InstallerType: portable
 Commands:
   - dynapp-shell-agent
@@ -8,19 +8,19 @@ UpgradeBehavior: install
 Installers:
   - Architecture: x64
     Scope: user
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.128/dynapp-shell-agent-0.1.128-windows-amd64.exe
-    InstallerSha256: A05805DC79691F066DAC416C4B01B2AA53D4882E2E4A32E41FFAF85CD1D8F041
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.129/dynapp-shell-agent-0.1.129-windows-amd64.exe
+    InstallerSha256: 0B752DC5422D3CFA9A0C931E25B593F28BD4B3BFB70E5E91C9E38CDAA794D275
   - Architecture: x64
     Scope: machine
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.128/dynapp-shell-agent-0.1.128-windows-amd64.exe
-    InstallerSha256: A05805DC79691F066DAC416C4B01B2AA53D4882E2E4A32E41FFAF85CD1D8F041
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.129/dynapp-shell-agent-0.1.129-windows-amd64.exe
+    InstallerSha256: 0B752DC5422D3CFA9A0C931E25B593F28BD4B3BFB70E5E91C9E38CDAA794D275
   - Architecture: arm64
     Scope: user
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.128/dynapp-shell-agent-0.1.128-windows-arm64.exe
-    InstallerSha256: FA6C47FAF56DD2FCC59F6D6457AE27DCF1B440D34A464C46A8B3AFCD93CD1C83
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.129/dynapp-shell-agent-0.1.129-windows-arm64.exe
+    InstallerSha256: AF089D595C8B41F7E5D8AC2FBBCB90CE08B2D7FE5120DEDACB9696060854FDA4
   - Architecture: arm64
     Scope: machine
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.128/dynapp-shell-agent-0.1.128-windows-arm64.exe
-    InstallerSha256: FA6C47FAF56DD2FCC59F6D6457AE27DCF1B440D34A464C46A8B3AFCD93CD1C83
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.129/dynapp-shell-agent-0.1.129-windows-arm64.exe
+    InstallerSha256: AF089D595C8B41F7E5D8AC2FBBCB90CE08B2D7FE5120DEDACB9696060854FDA4
 ManifestType: installer
 ManifestVersion: 1.6.0
