@@ -241,28 +241,28 @@ func providerEnv(bin string, dirs []string) []string {
 // ---------------------------------------------------------------------------
 // One CLI turn.
 
-func (s *Service) toolNames() []string {
+func (s *Service) toolNames(r *run) []string {
 	var names []string
-	for _, t := range s.opts.Runner.Tools() {
+	for _, t := range s.toolsFor(r) {
 		names = append(names, t.Name)
 	}
 	return names
 }
 
-func (s *Service) claudeArgs(mcpPath, native string) []string {
+func (s *Service) claudeArgs(r *run, mcpPath, native string) []string {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose",
 		"--permission-mode", "dontAsk", "--tools", "", "--restricted", "--setting-sources", "",
 		"--strict-mcp-config", "--mcp-config", mcpPath}
 	var allowed []string
-	for _, n := range s.toolNames() {
+	for _, n := range s.toolNames(r) {
 		allowed = append(allowed, "mcp__"+s.name+"__"+n)
 	}
 	if len(allowed) > 0 {
 		args = append(args, "--allowedTools", strings.Join(allowed, ","))
 	}
 	args = append(args, "--disallowedTools", claudeDisallowed)
-	if s.opts.Instructions != "" {
-		args = append(args, "--append-system-prompt", s.opts.Instructions)
+	if r.instructions != "" {
+		args = append(args, "--append-system-prompt", r.instructions)
 	}
 	if native != "" {
 		args = append(args, "--resume", native)
@@ -275,7 +275,7 @@ func tomlString(v string) string {
 	return string(b)
 }
 
-func (s *Service) codexArgs(ctx context.Context, mcpURL, lastMsgPath, native string) []string {
+func (s *Service) codexArgs(r *run, ctx context.Context, mcpURL, lastMsgPath, native string, extra []string) []string {
 	args := []string{"-a", "never", "exec"}
 	if native != "" {
 		args = append(args, "resume")
@@ -298,7 +298,7 @@ func (s *Service) codexArgs(ctx context.Context, mcpURL, lastMsgPath, native str
 	for _, f := range disable {
 		args = append(args, "--disable", f)
 	}
-	names := s.toolNames()
+	names := s.toolNames(r)
 	quoted := make([]string, len(names))
 	for i, n := range names {
 		quoted[i] = tomlString(n)
@@ -311,9 +311,10 @@ func (s *Service) codexArgs(ctx context.Context, mcpURL, lastMsgPath, native str
 		"-c", pre+"enabled_tools=["+strings.Join(quoted, ",")+"]",
 		"-c", pre+"tool_timeout_sec=120",
 	)
-	if s.opts.Instructions != "" {
-		args = append(args, "-c", "developer_instructions="+tomlString(s.opts.Instructions))
+	if r.instructions != "" {
+		args = append(args, "-c", "developer_instructions="+tomlString(r.instructions))
 	}
+	args = append(args, extra...)
 	args = append(args, "-o", lastMsgPath)
 	if native != "" {
 		args = append(args, native)
@@ -341,6 +342,10 @@ func (s *Service) runCLI(sess *session, r *run, prompt, native string) (string, 
 	defer os.RemoveAll(runDir)
 	mcpURL := strings.TrimRight(s.opts.BaseURL(), "/") + "/_mcp/" + r.token
 	lastMsgPath := filepath.Join(runDir, "last-message.txt")
+	extra, prompt, err := s.turnArgs(r, runDir, prompt)
+	if err != nil {
+		return "", err
+	}
 	var args []string
 	switch r.provider {
 	case ProviderClaude:
@@ -349,9 +354,9 @@ func (s *Service) runCLI(sess *session, r *run, prompt, native string) (string, 
 		if err := os.WriteFile(mcpPath, cfg, 0o600); err != nil {
 			return "", err
 		}
-		args = s.claudeArgs(mcpPath, native)
+		args = append(s.claudeArgs(r, mcpPath, native), extra...)
 	case ProviderCodex:
-		args = s.codexArgs(r.ctx, mcpURL, lastMsgPath, native)
+		args = s.codexArgs(r, r.ctx, mcpURL, lastMsgPath, native, extra)
 	default:
 		return "", fmt.Errorf("unsupported provider %q", r.provider)
 	}
@@ -399,6 +404,9 @@ func (s *Service) runCLI(sess *session, r *run, prompt, native string) (string, 
 	if reply == "" {
 		return "", errors.New(providerLabels[r.provider] + " returned no answer")
 	}
+	if len(r.plan.Schema) > 0 && !json.Valid([]byte(reply)) {
+		return "", errors.New("provider returned invalid structured output")
+	}
 	return reply, nil
 }
 
@@ -433,6 +441,9 @@ func (s *Service) readStream(sess *session, r *run, stdout io.Reader, st *stream
 }
 
 func (s *Service) noteNative(sess *session, r *run, st *streamState, id string) {
+	if r.plan.Ephemeral {
+		return
+	}
 	if id != "" && id != st.native {
 		st.native = id
 		s.setNative(sess, r.provider, id)
@@ -488,6 +499,10 @@ func (s *Service) claudeEvent(sess *session, r *run, kind string, ev map[string]
 			}
 			st.providerErr = result
 			return
+		}
+		if value, ok := ev["structured_output"]; ok && len(r.plan.Schema) > 0 {
+			b, _ := json.Marshal(value)
+			result = string(b)
 		}
 		st.reply = result
 	}

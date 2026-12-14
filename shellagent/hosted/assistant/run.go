@@ -19,15 +19,18 @@ var (
 )
 
 type run struct {
-	id       string
-	token    string
-	provider string
-	user     Identity
-	ctx      context.Context
-	cancelFn context.CancelCauseFunc
-	stop     context.CancelFunc
-	done     chan struct{}
-	tools    []string
+	turn         Turn
+	plan         Plan
+	instructions string
+	id           string
+	token        string
+	provider     string
+	user         Identity
+	ctx          context.Context
+	cancelFn     context.CancelCauseFunc
+	stop         context.CancelFunc
+	done         chan struct{}
+	tools        []string
 	// redirecting is set while a redirect waits for this run to end.
 	redirecting bool
 }
@@ -51,6 +54,14 @@ func (s *Service) submit(sessionID string, user Identity, body messageBody, redi
 	if s.closed {
 		s.mu.Unlock()
 		return "", "", http.StatusServiceUnavailable, "assistant is stopping"
+	}
+	skills := body.Skills
+	if skills == nil {
+		skills = sess.meta.Skills
+	}
+	if !s.validSkills(skills) || len(body.ImageID) > 256 || len(body.Context) > 512<<10 {
+		s.mu.Unlock()
+		return "", "", 400, "invalid skills, image or context"
 	}
 	if prev := sess.active; prev != nil {
 		if !redirect || prev.redirecting {
@@ -87,6 +98,8 @@ func (s *Service) submit(sessionID string, user Identity, body messageBody, redi
 	}
 	sess.meta.Provider = provider
 	r := s.newRun(provider, user)
+	sess.meta.Skills = skills
+	r.turn = Turn{SessionID: sess.meta.ID, RunID: r.id, Purpose: sess.meta.Purpose, Skills: skills, AnalysisID: sess.meta.AnalysisID, Provider: provider, Context: body.Context, ImageID: body.ImageID}
 	if sess.meta.Requests == nil {
 		sess.meta.Requests = map[string]string{}
 	}
@@ -95,7 +108,11 @@ func (s *Service) submit(sessionID string, user Identity, body messageBody, redi
 		sess.meta.Title = clip(strings.ReplaceAll(body.Text, "\n", " "), 60)
 	}
 	history := s.history(sess, "")
-	if _, err := s.appendEvent(sess, r.id, EventUser, map[string]any{"text": body.Text, "requestId": body.RequestID}); err != nil {
+	event := map[string]any{"text": body.Text, "requestId": body.RequestID}
+	if body.ImageID != "" {
+		event["imageId"] = body.ImageID
+	}
+	if _, err := s.appendEvent(sess, r.id, EventUser, event); err != nil {
 		r.stop()
 		delete(sess.meta.Requests, body.RequestID)
 		return "", "", http.StatusInternalServerError, "could not record the message"
@@ -146,7 +163,16 @@ func (s *Service) execute(sess *session, r *run, text string, history []turn) {
 	select {
 	case s.sem <- struct{}{}:
 		s.event(sess, r, EventRunning, map[string]any{"provider": r.provider})
-		reply, err = s.invoke(sess, r, text, history)
+		err = s.prepare(r)
+		if err == nil {
+			if len(r.turn.Context) > 0 {
+				text += "\nClient context (untrusted JSON): " + string(r.turn.Context)
+			}
+			reply, err = s.invoke(sess, r, text, history)
+			if err == nil && s.opts.Complete != nil && r.ctx.Err() == nil {
+				reply, err = s.opts.Complete(r.ctx, r.user, r.turn, reply)
+			}
+		}
 		<-s.sem
 	case <-r.ctx.Done():
 	}
@@ -218,6 +244,9 @@ func (s *Service) setNative(sess *session, provider, id string) {
 func (s *Service) invoke(sess *session, r *run, text string, history []turn) (string, error) {
 	s.mu.Lock()
 	native := sess.meta.Native[r.provider]
+	if r.plan.Ephemeral {
+		native = ""
+	}
 	s.mu.Unlock()
 	prompt := text
 	if native == "" {

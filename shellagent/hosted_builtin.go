@@ -36,7 +36,7 @@ func (builtinSecretScanner) Redact(text string, spans []hosted.SecretSpan) strin
 // server's MCP tools (see shellagent/hosted/assistant).
 func builtinAssistantFactory(opts hosted.AssistantOptions) (http.Handler, io.Closer, error) {
 	service, err := assistant.New(assistant.Options{
-		DataDir:      opts.DataDir,
+		DataDir: opts.DataDir, Skills: opts.Skills, Prepare: opts.Prepare, Complete: opts.Complete, Image: opts.Image,
 		Name:         opts.Name,
 		Instructions: opts.Instructions,
 		Providers:    opts.Providers,

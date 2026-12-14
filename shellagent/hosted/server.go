@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/amitbet/dynapp-agent/serverkit"
+	"github.com/amitbet/dynapp-agent/shellagent/hosted/assistant"
 )
 
 const maxRequestBody = 16 << 20
@@ -53,6 +54,7 @@ type server struct {
 	assistant       http.Handler
 	assistantCloser io.Closer
 	tools           []AssistantTool
+	features        map[string]bool
 
 	requests atomic.Int64
 	errors   atomic.Int64
@@ -188,6 +190,7 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 		return err
 	}
 	host := &hostAPI{spec: pkg.Server, dataDir: dataDir, log: s.log, config: s.config, scanner: s.m.scanner(), client: s.m.opts.NetClient}
+	host.work.ctx, host.work.cancel = context.WithCancel(context.Background())
 	sb, err := newSandbox(pkg.Server, source, host, s.m.opts.CallBudget)
 	if err != nil {
 		host.close()
@@ -232,6 +235,10 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 			s.log.Add("error", "listener stopped: "+err.Error())
 		}
 	}()
+	if pkg.Server.Has(PermJobs) {
+		host.work.wg.Add(1)
+		go host.jobs(s)
+	}
 	s.log.Addf("info", "running on 127.0.0.1:%d (instance %s)", record.Port, kit.InstanceID())
 	s.m.logf("hosted server %s running on 127.0.0.1:%d", s.storeID, record.Port)
 	if s.m.opts.OnRunning != nil {
@@ -245,6 +252,9 @@ func (s *server) bootSandbox(pkg *Package, runInstallHook bool) error {
 	s.mu.Lock()
 	sb := s.sandbox
 	s.mu.Unlock()
+	if sb == nil {
+		return errSandboxStopped
+	}
 	if err := sb.Start(); err != nil {
 		return err
 	}
@@ -253,10 +263,24 @@ func (s *server) bootSandbox(pkg *Package, runInstallHook bool) error {
 		return err
 	}
 	var shape struct {
-		Handle    bool `json:"handle"`
-		Assistant bool `json:"assistant"`
+		Features  map[string]bool `json:"features"`
+		Handle    bool            `json:"handle"`
+		Assistant bool            `json:"assistant"`
 	}
-	_ = json.Unmarshal(raw, &shape)
+	if err := json.Unmarshal(raw, &shape); err != nil {
+		return err
+	}
+	if len(shape.Features) > 64 {
+		return errors.New("at most 64 public features")
+	}
+	for name := range shape.Features {
+		if !configKeyPattern.MatchString(name) {
+			return errors.New("invalid public feature name")
+		}
+	}
+	s.mu.Lock()
+	s.features = shape.Features
+	s.mu.Unlock()
 	if !shape.Handle {
 		return errors.New("the server code must define globalThis.server.handle")
 	}
@@ -301,10 +325,15 @@ func (s *server) startAssistant(pkg *Package, port int) error {
 		return err
 	}
 	var meta struct {
-		Name         string `json:"name"`
-		Instructions string `json:"instructions"`
+		Name         string            `json:"name"`
+		Instructions string            `json:"instructions"`
+		Skills       []assistant.Skill `json:"skills"`
+		Complete     bool              `json:"complete"`
+		Prepare      bool              `json:"prepare"`
 	}
-	_ = json.Unmarshal(raw, &meta)
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return err
+	}
 	if meta.Name == "" {
 		return errors.New("server.assistant.name is required")
 	}
@@ -312,13 +341,43 @@ func (s *server) startAssistant(pkg *Package, port int) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
 	}
-	options := AssistantOptions{
+	options := AssistantOptions{Skills: meta.Skills,
 		DataDir: dataDir, Name: meta.Name, Instructions: meta.Instructions, Providers: pkg.Server.AgentProviders(),
 		Provider: func() string { value, _ := s.config()["agentProvider"].(string); return value },
 		Runner:   &toolRunner{s: s},
 		Redact:   func(text string) string { return s.currentHost().redact(text) },
 		BaseURL:  func() string { return "http://127.0.0.1:" + strconv.Itoa(port) },
 		Logf:     func(level, message string) { s.log.Add(level, message) },
+	}
+	if meta.Complete {
+		options.Complete = func(ctx context.Context, id assistant.Identity, turn assistant.Turn, reply string) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			raw, err := s.call("complete", map[string]any{"ctx": map[string]any{"user": id, "turn": turn}, "reply": reply})
+			var result string
+			if err != nil || json.Unmarshal(raw, &result) != nil || result == "" {
+				return "", errors.New("server rejected assistant result")
+			}
+			return result, nil
+		}
+	}
+	if meta.Prepare {
+		options.Prepare = func(ctx context.Context, id assistant.Identity, turn assistant.Turn) (assistant.Plan, error) {
+			var plan assistant.Plan
+			if err := ctx.Err(); err != nil {
+				return plan, err
+			}
+			reply, err := s.call("prepare", map[string]any{"ctx": map[string]any{"user": id, "turn": turn}})
+			if err != nil {
+				return plan, errors.New("assistant turn preparation failed")
+			}
+			err = json.Unmarshal(reply, &plan)
+			return plan, err
+		}
+	}
+	if pkg.Server.Has(PermBlobs) {
+		options.Image = s.currentHost().readImage
 	}
 	handler, closer, err := factory(options)
 	if err != nil {
@@ -362,6 +421,9 @@ func (s *server) teardown() {
 	s.listener, s.httpServer, s.sandbox, s.host, s.kit = nil, nil, nil, nil, nil
 	s.assistant, s.assistantCloser, s.tools = nil, nil, nil
 	s.mu.Unlock()
+	if host != nil && host.work.cancel != nil {
+		host.work.cancel()
+	}
 	if closer != nil {
 		_ = closer.Close()
 	}
@@ -452,6 +514,7 @@ func (s *server) handler() http.Handler {
 func (s *server) serveHealth(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	pkg, kit, assistant := s.pkg, s.kit, s.assistant != nil
+	features := s.features
 	version := s.record.Version
 	scanner := s.host != nil && s.host.scanner != nil
 	s.mu.Unlock()
@@ -463,6 +526,14 @@ func (s *server) serveHealth(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "name": pkg.Name, "version": version, "instanceId": kit.InstanceID(), "runtime": pkg.Server.Runtime,
 		"features": map[string]bool{"dynappServer": true, "hosted": true, "assistant": assistant, "secretScan": scanner && pkg.Server.Has(PermSecrets),
 			"wasmRuntime": true},
+	}
+	flags := health["features"].(map[string]bool)
+	flags["backgroundJobs"] = pkg.Server.Has(PermJobs)
+	flags["assistantSubmit"] = assistant && pkg.Server.Has(PermSubmit)
+	for key, value := range features {
+		if _, reserved := flags[key]; !reserved {
+			flags[key] = value
+		}
 	}
 	if s.m.opts.AgentVersion != "" {
 		health["agentVersion"] = s.m.opts.AgentVersion
@@ -579,6 +650,9 @@ func (s *server) serveJS(w http.ResponseWriter, r *http.Request, identity server
 		default:
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "the server failed", "requestId": requestID})
 		}
+		return
+	}
+	if s.submitResponse(w, r, identity, raw) {
 		return
 	}
 	if err := writeJSResponse(w, raw); err != nil {
@@ -741,7 +815,7 @@ func (t *toolRunner) Call(ctx context.Context, user AssistantIdentity, name stri
 	raw, err := t.s.call("tool", map[string]any{"name": name, "args": decoded,
 		// Assistant tool calls run later than the request that started them,
 		// so they never carry step-up proof: authTime is null, amr empty.
-		"ctx": map[string]any{"user": map[string]any{"sub": user.Sub, "email": user.Email, "name": user.Name, "role": user.Role,
+		"ctx": map[string]any{"turn": assistant.TurnFrom(ctx), "user": map[string]any{"sub": user.Sub, "email": user.Email, "name": user.Name, "role": user.Role,
 			"authTime": nil, "amr": []string{}}}})
 	if err != nil {
 		return nil, err
@@ -774,4 +848,38 @@ func redactStrings(value any, redact func(string) string) any {
 		return typed
 	}
 	return value
+}
+
+// submitResponse delegates only an authenticated POST to the existing
+// session message handler. The guest never selects a user, URL or method.
+func (s *server) submitResponse(w http.ResponseWriter, r *http.Request, id serverkit.Identity, raw json.RawMessage) bool {
+	var response struct {
+		Submit json.RawMessage `json:"submit"`
+	}
+	if json.Unmarshal(raw, &response) != nil || len(response.Submit) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	handler, pkg := s.assistant, s.pkg
+	s.mu.Unlock()
+	if r.Method != "POST" || handler == nil || pkg == nil || !pkg.Server.Has(PermSubmit) || !pkg.Server.Has(PermAgent) {
+		writeJSON(w, 403, map[string]string{"error": "assistant submission not permitted"})
+		return true
+	}
+	var sub struct {
+		SessionID string
+		Message   json.RawMessage
+	}
+	if json.Unmarshal(response.Submit, &sub) != nil || len(sub.SessionID) != 32 || len(sub.Message) == 0 {
+		writeJSON(w, 400, map[string]string{"error": "invalid submission"})
+		return true
+	}
+	if _, err := hex.DecodeString(sub.SessionID); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid session id"})
+		return true
+	}
+	ctx := WithAssistantIdentity(r.Context(), AssistantIdentity{Sub: id.Sub, Email: id.Email, Name: id.Name, Role: id.Role})
+	req, _ := http.NewRequestWithContext(ctx, "POST", "/v1/assistant/sessions/"+sub.SessionID+"/messages", strings.NewReader(string(sub.Message)))
+	handler.ServeHTTP(w, req)
+	return true
 }

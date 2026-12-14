@@ -73,3 +73,18 @@ func TestDispatchLikeTheAgent(t *testing.T) {
 		t.Fatalf("host error %v", err)
 	}
 }
+
+func TestJobAndTurnDispatch(t *testing.T) {
+	Serve(&Server{OnJob: func(ctx *HookContext) (int64, error) { return ctx.Now, nil }, Assistant: &Assistant{
+		Prepare:  func(ctx *Context) (*Plan, error) { return &Plan{Model: ctx.Turn.Purpose}, nil },
+		Complete: func(reply string, ctx *Context) (string, error) { return ctx.Turn.SessionID + reply, nil },
+	}})
+	defer Serve(nil)
+	ctx := map[string]any{"now": 123, "turn": map[string]any{"purpose": "model1", "sessionId": "session"}}
+	for kind, want := range map[string]string{"hook": `"afterMs":123`, "prepare": `"Model":"model1"`, "complete": `"sessionreply"`} {
+		got := Dispatch(kind, map[string]any{"ctx": ctx, "name": "onJob", "reply": "reply"})
+		if !strings.Contains(string(got), want) {
+			t.Fatal(string(got))
+		}
+	}
+}

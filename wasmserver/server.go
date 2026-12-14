@@ -78,8 +78,19 @@ type User struct {
 	AMR      []string `json:"amr"`
 }
 
-// Context accompanies a request or tool call.
+// Turn carries agent-provided session metadata and untrusted client context.
+type Turn struct {
+	SessionID  string          `json:"sessionId"`
+	RunID      string          `json:"runId"`
+	Purpose    string          `json:"purpose"`
+	Skills     []string        `json:"skills"`
+	AnalysisID string          `json:"analysisId"`
+	Provider   string          `json:"provider"`
+	Context    json.RawMessage `json:"context"`
+	ImageID    string          `json:"imageId"`
+}
 type Context struct {
+	Turn      *Turn  `json:"turn,omitempty"`
 	User      *User  `json:"user"`
 	API       string `json:"api"`
 	RequestID string `json:"requestId"`
@@ -87,12 +98,18 @@ type Context struct {
 
 // HookContext accompanies OnInstall and OnStart. It has no user.
 type HookContext struct {
+	Now     int64  `json:"now"`
 	StoreID string `json:"storeId"`
 }
 
 // Response is what Handle returns. Set one of JSON, Body or BodyBase64; the
 // agent picks a Content-Type when Headers has none.
+type Submission struct {
+	SessionID string `json:"sessionId"`
+	Message   any    `json:"message"`
+}
 type Response struct {
+	Submit     *Submission       `json:"submit,omitempty"`
 	Status     int               `json:"status,omitempty"`
 	Headers    map[string]string `json:"headers,omitempty"`
 	JSON       any               `json:"json,omitempty"`
@@ -117,6 +134,9 @@ type Handler func(req *Request, ctx *Context) (*Response, error)
 
 // Server is the hosted server's code.
 type Server struct {
+	Features map[string]bool
+	// OnJob returns milliseconds until the next batch, or zero to stop.
+	OnJob func(*HookContext) (int64, error)
 	// Handle answers every authenticated request. Required.
 	Handle Handler
 	// OnInstall runs once, the first time the installed server starts.
@@ -128,7 +148,24 @@ type Server struct {
 }
 
 // Assistant describes the MCP tools a coding agent may use.
+type Skill struct {
+	ID           string   `json:"id"`
+	Description  string   `json:"description"`
+	Instructions string   `json:"instructions"`
+	Tools        []string `json:"tools"`
+}
+type Plan struct {
+	Ephemeral    bool
+	Instructions string
+	Model        string
+	Effort       string
+	Images       []string
+	Schema       any
+}
 type Assistant struct {
+	Skills   []Skill
+	Prepare  func(*Context) (*Plan, error)
+	Complete func(string, *Context) (string, error)
 	// Name becomes the MCP server name: tools appear as mcp__<name>__<tool>.
 	Name string
 	// Instructions are appended to the agent's system prompt.
@@ -219,7 +256,11 @@ func run(kind string, input json.RawMessage) (any, error) {
 	}
 	switch kind {
 	case "check":
-		return map[string]bool{"handle": server.Handle != nil, "assistant": server.Assistant != nil}, nil
+		shape := map[string]any{"handle": server.Handle != nil, "assistant": server.Assistant != nil}
+		if len(server.Features) > 0 {
+			shape["features"] = server.Features
+		}
+		return shape, nil
 	case "handle":
 		if server.Handle == nil {
 			return nil, &Error{Code: "NoHandler", Message: "Server.Handle is nil"}
@@ -251,6 +292,11 @@ func run(kind string, input json.RawMessage) (any, error) {
 		switch args.Name {
 		case "onInstall":
 			hook = server.OnInstall
+		case "onJob":
+			if server.OnJob != nil {
+				after, err := server.OnJob(&args.Ctx)
+				return map[string]int64{"afterMs": after}, err
+			}
 		case "onStart":
 			hook = server.OnStart
 		}
@@ -279,7 +325,40 @@ func run(kind string, input json.RawMessage) (any, error) {
 			}
 			tools = append(tools, map[string]any{"name": name, "description": tool.Description, "inputSchema": schema})
 		}
-		return map[string]any{"name": assistant.Name, "instructions": assistant.Instructions, "tools": tools}, nil
+		meta := map[string]any{"name": assistant.Name, "instructions": assistant.Instructions, "tools": tools}
+		if assistant.Complete != nil {
+			meta["complete"] = true
+		}
+		if assistant.Prepare != nil {
+			meta["prepare"] = true
+		}
+		if len(assistant.Skills) > 0 {
+			meta["skills"] = assistant.Skills
+		}
+		return meta, nil
+	case "complete":
+		var args struct {
+			Ctx   Context
+			Reply string
+		}
+		if err := json.Unmarshal(input, &args); err != nil {
+			return nil, err
+		}
+		if server.Assistant == nil || server.Assistant.Complete == nil {
+			return nil, errors.New("no assistant completion hook")
+		}
+		return server.Assistant.Complete(args.Reply, &args.Ctx)
+	case "prepare":
+		var args struct {
+			Ctx Context `json:"ctx"`
+		}
+		if err := json.Unmarshal(input, &args); err != nil {
+			return nil, err
+		}
+		if server.Assistant == nil || server.Assistant.Prepare == nil {
+			return nil, errors.New("no assistant prepare hook")
+		}
+		return server.Assistant.Prepare(&args.Ctx)
 	case "tool":
 		var args struct {
 			Name string          `json:"name"`

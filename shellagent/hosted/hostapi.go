@@ -68,12 +68,14 @@ type hostAPI struct {
 	conn   *sql.Conn
 	dbErr  error
 
+	work      backgroundWork
 	blobMu    sync.Mutex
 	blobUsage int64
 	blobKnown bool
 }
 
 func (h *hostAPI) close() {
+	h.stopWork()
 	if h.conn != nil {
 		_ = h.conn.Close()
 	}
@@ -124,6 +126,8 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 		return h.cryptoOp(ctx, op, payload)
 	}
 	switch op {
+	case "net.download", "net.downloadStatus", "blobs.read", "blobs.zip":
+		return h.workOp(op, payload)
 	case "db.exec", "db.query":
 		if !h.spec.Has(PermStore) {
 			return nil, denied(PermStore)
@@ -473,6 +477,7 @@ func (h *hostAPI) blobPut(key, encoded, mime string) (any, error) {
 	if usage-existing+int64(len(data)) > quota {
 		return nil, &hostError{Code: "QuotaExceeded", Message: fmt.Sprintf("blob storage quota of %d MB is full", quota>>20)}
 	}
+	h.invalidateZip(key)
 	if err := writeFileAtomic(dataPath, data, 0o600); err != nil {
 		return nil, &hostError{Code: "StorageError", Message: err.Error()}
 	}
@@ -488,6 +493,11 @@ func (h *hostAPI) blobGet(key string) (any, error) {
 	dataPath, metaPath, err := h.blobPaths(key)
 	if err != nil {
 		return nil, err
+	}
+	h.blobMu.Lock()
+	defer h.blobMu.Unlock()
+	if fi, e := os.Stat(dataPath); e == nil && fi.Size() > maxBlobBytes {
+		return nil, invalid("use blobs.read for large files")
 	}
 	data, err := os.ReadFile(dataPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -517,6 +527,7 @@ func (h *hostAPI) blobDelete(key string) (any, error) {
 	defer h.blobMu.Unlock()
 	usage := h.usageLocked()
 	if info, err := os.Stat(dataPath); err == nil {
+		h.invalidateZip(key)
 		if err := os.Remove(dataPath); err != nil {
 			return nil, &hostError{Code: "StorageError", Message: err.Error()}
 		}
@@ -657,4 +668,22 @@ func parseURLForLog(raw string) string {
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
 	return parsed.String()
+}
+
+func (h *hostAPI) readImage(key string) ([]byte, error) {
+	if !h.spec.Has(PermBlobs) {
+		return nil, denied(PermBlobs)
+	}
+	path, _, err := h.blobPaths(key)
+	if err != nil {
+		return nil, err
+	}
+	h.blobMu.Lock()
+	defer h.blobMu.Unlock()
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, (16<<20)+1))
 }

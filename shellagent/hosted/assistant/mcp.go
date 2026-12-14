@@ -150,7 +150,7 @@ func (s *Service) dispatch(ctx context.Context, run *run, req rpcRequest) rpcRes
 		resp.Result = map[string]any{}
 	case "tools/list":
 		tools := []map[string]any{}
-		for _, t := range s.opts.Runner.Tools() {
+		for _, t := range s.toolsFor(run) {
 			schema := t.InputSchema
 			if len(schema) == 0 || string(schema) == "null" {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
@@ -168,7 +168,7 @@ func (s *Service) dispatch(ctx context.Context, run *run, req rpcRequest) rpcRes
 			return resp
 		}
 		known := false
-		for _, t := range s.opts.Runner.Tools() {
+		for _, t := range s.toolsFor(run) {
 			if t.Name == p.Name {
 				known = true
 			}
@@ -181,12 +181,13 @@ func (s *Service) dispatch(ctx context.Context, run *run, req rpcRequest) rpcRes
 		if len(args) == 0 || string(args) == "null" {
 			args = json.RawMessage("{}")
 		}
-		result, err := s.opts.Runner.Call(ctx, run.user, p.Name, args)
+		result, err := s.opts.Runner.Call(context.WithValue(ctx, turnKey{}, run.turn), run.user, p.Name, args)
 		if err != nil {
 			s.logf("warn", "assistant: tool "+p.Name+" failed: "+err.Error())
 			resp.Result = map[string]any{"content": []map[string]any{{"type": "text", "text": s.redact("Error: " + err.Error())}}, "isError": true}
 			return resp
 		}
+		result = s.toolResult(run, result)
 		text := string(result)
 		if len(result) == 0 {
 			text = "null"

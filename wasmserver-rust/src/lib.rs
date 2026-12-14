@@ -89,6 +89,7 @@ pub struct User {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Context {
+    pub turn: Option<Value>,
     pub user: Option<User>,
     pub api: String,
     pub request_id: String,
@@ -105,6 +106,7 @@ impl Context {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct HookContext {
+    pub now: i64,
     pub store_id: String,
 }
 
@@ -113,6 +115,8 @@ pub struct HookContext {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Response {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submit: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -210,6 +214,12 @@ pub trait Server {
     /// Answers every authenticated request.
     fn handle(&mut self, req: Request, ctx: Context) -> Result<Response, Error>;
 
+    fn features(&self) -> Value { json!({}) }
+    fn on_job(&mut self, _ctx: HookContext) -> Result<u64, Error> { Ok(0) }
+    fn skills(&self) -> Vec<Value> { vec![] }
+    fn complete(&mut self, reply: String, _ctx: Context) -> Result<String, Error> { Ok(reply) }
+    fn prepare(&mut self, _ctx: Context) -> Result<Value, Error> { Ok(json!({})) }
+
     /// Runs once, the first time the installed server starts.
     fn on_install(&mut self, _ctx: HookContext) -> Result<(), Error> {
         Ok(())
@@ -281,7 +291,12 @@ fn run(server: &mut dyn Server, input: &[u8]) -> Result<Value, Error> {
     }
     let call: Call = serde_json::from_slice(input).map_err(|e| Error::coded("Internal", format!("invalid call: {e}")))?;
     match call.kind.as_str() {
-        "check" => Ok(json!({ "handle": true, "assistant": server.assistant().is_some() })),
+        "check" => {
+            let mut shape = json!({ "handle": true, "assistant": server.assistant().is_some() });
+            let features = server.features();
+            if features != json!({}) { shape["features"] = features; }
+            Ok(shape)
+        },
         "handle" => {
             #[derive(Deserialize)]
             struct Args {
@@ -304,15 +319,24 @@ fn run(server: &mut dyn Server, input: &[u8]) -> Result<Value, Error> {
             let args: Args = input_of(call.input, "hook")?;
             match args.name.as_str() {
                 "onInstall" => server.on_install(args.ctx)?,
+                "onJob" => return Ok(json!({"afterMs":server.on_job(args.ctx)?})),
                 "onStart" => server.on_start(args.ctx)?,
                 _ => {}
             }
             Ok(Value::Null)
         }
         "assistant" => Ok(match server.assistant() {
-            Some(assistant) => serde_json::to_value(assistant)?,
+            Some(assistant) => {
+                let mut meta = serde_json::to_value(assistant)?;
+                meta["skills"] = json!(server.skills());
+                meta["prepare"] = json!(true);
+                meta["complete"] = json!(true);
+                meta
+            },
             None => Value::Null,
         }),
+        "complete" => Ok(json!(server.complete(input_of(call.input["reply"].clone(), "complete")?, input_of(call.input["ctx"].clone(), "complete")?)?)),
+        "prepare" => server.prepare(input_of(call.input["ctx"].clone(), "prepare")?),
         "tool" => {
             #[derive(Deserialize)]
             struct Args {

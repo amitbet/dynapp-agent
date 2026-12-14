@@ -52,6 +52,7 @@ const prelude = `(function () {
       query: (sql, params) => call("db.query", { sql: String(sql), params: params === undefined ? null : params }),
     },
     blobs: {
+      read: options=>call("blobs.read",options), zip: options=>call("blobs.zip",options),
       put: (key, base64, mime) => call("blobs.put", { key: String(key), base64: String(base64), mime: mime === undefined ? "" : String(mime) }),
       get: (key) => call("blobs.get", { key: String(key) }),
       delete: (key) => { call("blobs.delete", { key: String(key) }); },
@@ -66,7 +67,7 @@ const prelude = `(function () {
     now: () => Date.now(),
     uuid: () => call("uuid", {}),
     randomBase64: (n) => call("randomBase64", { n: n }),
-    net: { request: (options) => call("net.request", options || {}) },
+    net: { download: options=>call("net.download",options), downloadStatus: ()=>call("net.downloadStatus",{}), request: (options) => call("net.request", options || {}) },
     crypto: {
       sha256: (data) => call("crypto.sha256", { data: String(data) }),
       hmacSha256: (key, data) => call("crypto.hmacSha256", { key: String(key), data: String(data) }),
@@ -99,7 +100,7 @@ const prelude = `(function () {
     if (!server || typeof server !== "object") throw coded("globalThis.server is not defined", "NoServer");
     switch (kind) {
       case "check":
-        return { handle: typeof server.handle === "function", assistant: !!(server.assistant && typeof server.assistant === "object") };
+        return { features:server.features, handle: typeof server.handle === "function", assistant: !!(server.assistant && typeof server.assistant === "object") };
       case "handle":
         if (typeof server.handle !== "function") throw coded("server.handle is not a function", "NoHandler");
         return server.handle(input.req, input.ctx);
@@ -117,8 +118,10 @@ const prelude = `(function () {
           if (!tool || typeof tool.run !== "function") continue;
           tools.push({ name: name, description: String(tool.description || ""), inputSchema: tool.inputSchema || { type: "object" } });
         }
-        return { name: String(assistant.name || ""), instructions: String(assistant.instructions || ""), tools: tools };
+        return { name: String(assistant.name || ""), instructions: String(assistant.instructions || ""), tools: tools, skills:assistant.skills || [], complete:typeof assistant.complete==="function", prepare:typeof assistant.prepare==="function" };
       }
+      case "complete": return server.assistant.complete(input.reply,input.ctx);
+      case "prepare": return server.assistant.prepare(input.ctx);
       case "tool": {
         const assistant = server.assistant;
         const list = assistant && assistant.tools;

@@ -58,6 +58,10 @@ const (
 
 // Options configures a Service.
 type Options struct {
+	Skills   []Skill
+	Prepare  func(context.Context, Identity, Turn) (Plan, error)
+	Complete func(context.Context, Identity, Turn, string) (string, error)
+	Image    func(string) ([]byte, error)
 	// DataDir holds sessions, events and per-session working directories
 	// (`<install>/data/assistant`). Created if missing.
 	DataDir string
@@ -113,6 +117,13 @@ var nameSanitizer = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
 // New creates the service, loads persisted sessions and marks runs that were
 // interrupted by a restart as failed.
 func New(opts Options) (*Service, error) {
+	seen := map[string]bool{}
+	for _, sk := range opts.Skills {
+		if !modelID.MatchString(sk.ID) || seen[sk.ID] {
+			return nil, errors.New("invalid or duplicate skill")
+		}
+		seen[sk.ID] = true
+	}
 	if opts.DataDir == "" {
 		return nil, errors.New("assistant: DataDir is required")
 	}

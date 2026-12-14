@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/amitbet/dynapp-agent/internal/download"
 )
 
 // httpAllowlistFor returns the connect patterns for a request. Paired sockets
@@ -268,24 +270,8 @@ func (s *Server) handleHTTPRPCBody(ctx context.Context, request message, binaryB
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return nil, err
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(target), ".download-*")
+	written, err := download.Save(response.Body, target, maximumBytes, nil)
 	if err != nil {
-		return nil, err
-	}
-	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
-	written, err := io.Copy(temporary, io.LimitReader(response.Body, maximumBytes+1))
-	closeErr := temporary.Close()
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if written > maximumBytes {
-		return nil, errors.New("HTTP download exceeds its size limit")
-	}
-	if err := os.Rename(temporaryPath, target); err != nil {
 		return nil, err
 	}
 	return map[string]any{"status": response.StatusCode, "url": response.Request.URL.String(), "headers": headers, "bytes": written, "path": target}, nil

@@ -253,3 +253,50 @@ func UUID() (string, error) {
 	err := Call("uuid", map[string]any{}, &id)
 	return id, err
 }
+
+// DownloadStatus describes the one background transfer for this install.
+type DownloadStatus struct {
+	State string `json:"state"`
+	Key   string `json:"key"`
+	Bytes int64  `json:"bytes"`
+	Error string `json:"error,omitempty"`
+}
+
+// Download starts an asynchronous HTTPS GET to a private blob. Zero selects
+// the lower of 2 GiB and the declared quota. Requires jobs, net and blobs.
+func (netAPI) Download(url, key string, maxBytes int64) (DownloadStatus, error) {
+	var result DownloadStatus
+	err := Call("net.download", map[string]any{"url": url, "key": key, "maxBytes": maxBytes}, &result)
+	return result, err
+}
+func (netAPI) DownloadStatus() (DownloadStatus, error) {
+	var result DownloadStatus
+	err := Call("net.downloadStatus", struct{}{}, &result)
+	return result, err
+}
+
+// Read returns a byte range (up to 1 MiB) and the full blob size.
+func (blobsAPI) Read(key string, offset int64, length int) ([]byte, int64, error) {
+	var result struct {
+		Data []byte `json:"base64"`
+		Size int64
+	}
+	err := Call("blobs.read", map[string]any{"key": key, "offset": offset, "length": length}, &result)
+	return result.Data, result.Size, err
+}
+
+type ZipBatch struct {
+	Entries []struct {
+		Name string
+		Data []byte `json:"base64"`
+	}
+	Next  int
+	Total int
+}
+
+// Zip reads entries by index. Names are untrusted metadata, never paths.
+func (blobsAPI) Zip(key string, offset, length int) (ZipBatch, error) {
+	var result ZipBatch
+	err := Call("blobs.zip", map[string]any{"key": key, "offset": offset, "length": length}, &result)
+	return result, err
+}

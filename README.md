@@ -593,11 +593,19 @@ discovery registry with source `"hosted"`.
 Installs live in `<stateDir>/hosted-servers/<owner>/<app>/` (`install.json`,
 `code/`, `data/`, `config.json`, `logs/server.log`). Enabled installs start
 with the agent and stop with it. Servers update to Dyner's latest revision
-on their own unless their auto-update setting is off. Management is RPC service `hostedServers`
+on their own unless their auto-update setting is off or the revision
+expands permissions. Expanded permissions require a manual update. Management is RPC service `hostedServers`
 (`list`, `install`, `update`, `uninstall`, `start`, `stop`, `restart`,
 `setEnabled`, `setAutoUpdate`, `logs`, `getConfig`, `setConfig`, `status`), gated by the
 very-high permission `servers.manage` and never available to shared (scoped)
 sockets.
+
+With `server.jobs`, short background batches can schedule their next run.
+HTTPS downloads share the app download writer and use private blob storage,
+the server's destination list and its quota. Assistant skills scope tools.
+Servers can resolve user-owned images, request structured answers and
+validate results. An additional `server.agent.submit` grant lets authenticated
+POST handlers queue a turn for the caller.
 
 Every server gets `host.crypto` without a permission: SHA-256, HMAC-SHA256,
 PBKDF2-SHA256 (100 000–2 000 000 iterations), AES-256-GCM, P-256 ECIES

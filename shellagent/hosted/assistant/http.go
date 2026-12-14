@@ -93,7 +93,7 @@ func (s *Service) owned(w http.ResponseWriter, r *http.Request, user Identity) *
 }
 
 func (s *Service) handleProviders(w http.ResponseWriter, r *http.Request, _ Identity) {
-	writeJSON(w, http.StatusOK, map[string]any{"providers": s.providerList(r.Context()), "skills": []any{}})
+	writeJSON(w, http.StatusOK, map[string]any{"providers": s.providerList(r.Context()), "skills": append([]Skill{}, s.opts.Skills...)})
 }
 
 func (s *Service) handleListSessions(w http.ResponseWriter, r *http.Request, user Identity) {
@@ -125,6 +125,13 @@ type createBody struct {
 func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request, user Identity) {
 	var body createBody
 	if !readBody(w, r, &body) {
+		return
+	}
+	if body.Skills == nil && len(s.opts.Skills) > 0 {
+		body.Skills = []string{body.Purpose}
+	}
+	if !s.validSkills(body.Skills) {
+		writeError(w, 400, "invalid skills")
 		return
 	}
 	provider := body.Provider
@@ -182,9 +189,12 @@ func (s *Service) handleDeleteSession(w http.ResponseWriter, r *http.Request, us
 }
 
 type messageBody struct {
-	RequestID string `json:"requestId"`
-	Text      string `json:"text"`
-	Provider  string `json:"provider"`
+	Context   json.RawMessage `json:"context"`
+	ImageID   string          `json:"imageId"`
+	Skills    []string        `json:"skills"`
+	RequestID string          `json:"requestId"`
+	Text      string          `json:"text"`
+	Provider  string          `json:"provider"`
 }
 
 func (s *Service) handleMessage(redirect bool) authedHandler {

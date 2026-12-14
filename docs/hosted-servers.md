@@ -118,6 +118,39 @@ throws `PermissionDenied`):
 | `host.net.request({url, method, headers, body, bodyBase64, timeoutMs})` | `server.net` | URL and every redirect must match `connect`; 16 MiB response; ≤ 60 s |
 | `host.crypto.*` (below) | – | Go standard library; binary values are standard base64 |
 
+### Background work and large datasets
+
+With `server.jobs`, the host calls `server.onJob({storeId, now})` at startup
+even when there are no clients. Return `{afterMs: delay}` to run again, or
+null/zero to stop. Positive delays are clamped to 100 ms through 24 hours.
+An error retries after one minute. Go uses `OnJob(*HookContext) (int64, error)`.
+The hook shares the server instance, watchdog and permissions with requests.
+Keep batches short. Save a cursor and due date in SQLite in the same transaction
+as each batch. An interrupted batch must be safe to retry. For a multi-week
+refresh, check the due date once a day. Keep the old dataset available until
+a complete replacement is ready. SQLite storage is separate from blob quota.
+
+- `host.net.download({url,key,maxBytes?})` starts one asynchronous HTTPS GET
+  per install. Requires `server.jobs`, `server.net` and `server.blobs`.
+  All hops must match `connect`. The ceiling is the smaller of 2 GiB and
+  blob quota, with a 30-minute deadline. The agent stages the download on
+  disk and checks quota again before replacing the blob. Allow disk space
+  for the staging file. Shutdown cancels the transfer.
+- `host.net.downloadStatus()` returns `{key,state,bytes,error?}` for the last
+  transfer. State is empty after restart, then running, done or failed.
+- `host.blobs.read({key,offset,length})` returns `{size,base64}` for up to
+  1 MiB from a zero-based byte offset. Use this for files over 64 MiB.
+- `host.blobs.zip({key,offset,length})` reads by zero-based entry index and
+  returns `{entries:[{name,base64}],next,total}`. Request 1–256 entries.
+  Each batch contains at most 2 MiB uncompressed. The index has a 64 MiB
+  read budget. Skip an oversized entry explicitly by advancing its index.
+  The host never extracts paths. Treat names and data as untrusted.
+  Both read operations require only `server.blobs`.
+
+Automatic updates pause when a revision adds permissions, raises blob quota,
+or adds allowed destinations or providers. Review the new manifest and
+update manually. The authenticated management API remains the authority.
+
 ### `host.crypto`
 
 Always available. Every binary argument and result is standard base64
@@ -205,11 +238,13 @@ its own heap and asks the host to copy. One `dynapp_call()` handles one
 agent call:
 
 - input: `{"kind": K, "input": I}` with `K` one of `check`, `handle`,
-  `hook`, `assistant`, `tool`:
-  - `check`, `I = {}` → `{"handle": bool, "assistant": bool}`
+  `hook`, `assistant`, `prepare`, `complete`, `tool`:
+  - `check`, `I = {}` → `{"handle": bool, "assistant": bool, "features"?: object}`
   - `handle`, `I = {req, ctx}` (as for JS) → the response object
   - `hook`, `I = {name: "onInstall"|"onStart", ctx: {storeId}}` → `null`
-  - `assistant`, `I = {}` → `{name, instructions, tools: [{name, description, inputSchema}]}` or `null`
+  - `hook`, `I = {name:"onJob",ctx:{storeId,now}}` returns `{afterMs}` or `null`
+  - `prepare`, `I = {ctx}` returns a provider plan, and `complete`, `I = {reply,ctx}` returns a string (section 5)
+  - `assistant`, `I = {}` → `{name, instructions, tools, skills?, prepare?:bool, complete?:bool}` or `null`
   - `tool`, `I = {name, args, ctx}` → any JSON value
 - reply: `{"ok": true, "result": R}` or
   `{"ok": false, "error": {"message", "code"?, "stack"?}}`. An error reply
@@ -223,7 +258,7 @@ answered `{"result": R}` or `{"error": {"code", "message"}}`:
 `blobs.get` / `blobs.delete` `{key}`, `blobs.usage` `{}`; `secrets.scan`
 `{text}`, `secrets.redact` `{text, spans?}`; `config.get` `{}`; `log`
 `{level, message}`; `uuid` `{}`; `randomBase64` `{n}`; `net.request` (the
-JS options object); `crypto.sha256` `{data}`, `crypto.hmacSha256` `{key,
+JS options object), `net.download`, `net.downloadStatus`, `blobs.read`, `blobs.zip` (see background work above); `crypto.sha256` `{data}`, `crypto.hmacSha256` `{key,
 data}`, `crypto.pbkdf2` `{password, salt, iterations, length}`,
 `crypto.aesGcmEncrypt` `{key, plaintext, aad?}`, `crypto.aesGcmDecrypt`
 `{key, iv, ciphertext, aad?}`, `crypto.sealKeyPair` `{}`, `crypto.seal`
@@ -251,7 +286,8 @@ Both SDKs run handlers natively for unit tests (`wasmserver.TestHost` /
 On `127.0.0.1:<port>`:
 
 - `/.well-known/dynapp-server` and `/challenge`: serverkit, no auth.
-- `GET /health`: `{ok, name, version, instanceId, runtime, agentVersion, features:{dynappServer, hosted, assistant, secretScan, wasmRuntime}}`.
+- `GET /health`: `{ok, name, version, instanceId, runtime, agentVersion, features:{dynappServer, hosted, assistant, secretScan, wasmRuntime, backgroundJobs, assistantSubmit}}`.
+  Optional static `server.features` holds at most 64 public booleans. Host keys take priority.
 - `/_mcp/*`: only when `server.agent` is declared and an assistant runtime
   is plugged in; loopback peers only, the assistant checks its per-run token.
 - `/v1/assistant/*` (with `server.agent`): authenticated, then the assistant
@@ -272,6 +308,43 @@ Check both (for example `authTime` within the last 5 minutes and `amr`
 including `"google"`) before acting on fresh proof. The response is `{status?, headers?, json? | body? |
 bodyBase64?}`. A JS exception answers 500 (details in the server log), a
 timeout 504.
+
+### Assistant skills and turns
+
+Declare `assistant.skills` as an array of `{id,description,instructions,tools}`.
+The providers route lists skills. A session accepts `purpose`, `skills` and
+`analysisId`. When skills are declared, omitting the list selects the purpose
+as a single skill. Messages and redirects can replace the selection. The
+host validates IDs, combines instructions, and enforces the union of tool
+names on provider configuration, MCP discovery and calls. With no declared
+skills, existing servers keep their full tool list. Skills are user choices,
+so enforce access to records in each tool.
+
+A message may include `context` (up to 512 KiB of JSON) and `imageId`.
+The host includes context as untrusted prompt data. Hooks and tools receive
+`ctx.user` and `ctx.turn`, with `sessionId,runId,purpose,skills,analysisId,
+provider,context,imageId`. Assistant turns carry no fresh sign-in proof.
+
+- Optional `assistant.prepare(ctx)` returns an object with optional
+  `instructions,model,effort,schema,images,ephemeral`. Resolve imageId and
+  analysisId against the user's data before returning any private blob keys.
+  Never forward raw client keys. Image access needs `server.blobs`. The
+  host accepts up to four JPEG, PNG or WebP files of at most 16 MiB each.
+  Codex gets temporary files and Claude receives stream JSON. Ephemeral
+  turns disable provider session persistence and use hosted history.
+  Deleting a hosted session removes local hosted history. It does not purge
+  the provider's own persistent records.
+- The host forwards schema to the provider and checks JSON syntax.
+  Optional `assistant.complete(reply,ctx)` must return a nonempty string.
+  Validate the domain schema and commit results here. An error fails the run.
+- A tool may return `{"$result":value,"$events":[{"name":"proposal","data":{}}]}`.
+  Only the result is sent to the model. Up to 16 events in a 256 KiB envelope
+  are appended as `server.<name>` to that run's normal event log.
+- With `server.agent.submit` in addition to `server.agent`, a signed-in POST
+  handler may return `{submit:{sessionId,message:{requestId,text,context?,imageId?}}}`.
+  The host delegates to the existing message endpoint as the original caller
+  after the sandbox returns. Ownership, idempotency, cancellation and run
+  limits apply. Jobs cannot impersonate users or launch assistant turns.
 
 ## RPC: `hostedServers`
 

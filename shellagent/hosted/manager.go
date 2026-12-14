@@ -386,6 +386,9 @@ func (m *Manager) Install(ctx context.Context, storeID string) (Entry, error) {
 // Update installs the latest revision over an existing install, keeping
 // data/, config.json, the port and the enabled flag.
 func (m *Manager) Update(ctx context.Context, storeID string) (Entry, error) {
+	return m.update(ctx, storeID, false)
+}
+func (m *Manager) update(ctx context.Context, storeID string, automatic bool) (Entry, error) {
 	s, err := m.get(storeID)
 	if err != nil {
 		return Entry{}, err
@@ -395,6 +398,10 @@ func (m *Manager) Update(ctx context.Context, storeID string) (Entry, error) {
 		return s.entry(), err
 	}
 	s.opMu.Lock()
+	if automatic && !s.packageSpec().Server.covers(release.Package.Server) {
+		s.opMu.Unlock()
+		return s.entry(), errors.New("new permissions require a manual update")
+	}
 	wasRunning := s.isActive()
 	s.opMu.Unlock()
 	s.stop(StatusStopped, "")
@@ -574,7 +581,7 @@ func (m *Manager) AutoUpdateAll(ctx context.Context) []string {
 		if latest == "" || latest == installed {
 			continue
 		}
-		if _, err := m.Update(ctx, s.storeID); err != nil {
+		if _, err := m.update(ctx, s.storeID, true); err != nil {
 			s.log.Addf("error", "automatic update failed: %v", err)
 			m.logf("hosted server %s: automatic update failed: %v", s.storeID, err)
 			continue

@@ -7,6 +7,7 @@ import (
 	"math"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -19,6 +20,8 @@ const (
 	PermBlobs   = "server.blobs"
 	PermSecrets = "server.secrets"
 	PermAgent   = "server.agent"
+	PermJobs    = "server.jobs"
+	PermSubmit  = "server.agent.submit"
 	PermNet     = "server.net"
 )
 
@@ -260,6 +263,9 @@ func ParseSpec(block any) (*Spec, error) {
 			spec.Config = append(spec.Config, field)
 		}
 	}
+	if spec.Has(PermSubmit) && !spec.Has(PermAgent) {
+		return nil, errors.New("server.agent.submit requires server.agent")
+	}
 	return spec, nil
 }
 
@@ -289,7 +295,7 @@ func parsePermission(item any) (Permission, error) {
 	}
 	p := Permission{Permission: strings.TrimSpace(stringOf(object["permission"])), Reason: strings.TrimSpace(stringOf(object["reason"]))}
 	switch p.Permission {
-	case PermStore, PermBlobs, PermSecrets, PermAgent, PermNet:
+	case PermStore, PermBlobs, PermSecrets, PermAgent, PermNet, PermJobs, PermSubmit:
 	default:
 		return Permission{}, fmt.Errorf("server.permissions has an unknown permission %q", p.Permission)
 	}
@@ -476,4 +482,26 @@ func wholeNumber(value any) (int64, bool) {
 		return parsed, err == nil
 	}
 	return 0, false
+}
+
+// covers conservatively requires manual review for new grants, destinations,
+// providers or storage increases. Removing access may update automatically.
+func (s *Spec) covers(next *Spec) bool {
+	for _, p := range next.Permissions {
+		old := s.permission(p.Permission)
+		if old == nil || p.QuotaMB > old.QuotaMB {
+			return false
+		}
+		for _, v := range p.Providers {
+			if !slices.Contains(old.Providers, v) {
+				return false
+			}
+		}
+		for _, v := range p.Connect {
+			if !slices.Contains(old.Connect, v) {
+				return false
+			}
+		}
+	}
+	return true
 }

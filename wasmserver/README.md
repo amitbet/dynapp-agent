@@ -51,3 +51,24 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o content/server.wasm .
 Unit-test handlers natively: set `wasmserver.TestHost` to fake host calls
 and call `wasmserver.Dispatch(kind, input)`. [example](example/main.go) is a
 complete server that the agent's tests build and run.
+
+## Background work and assistant turns
+
+Declare `server.jobs` and set `Server.OnJob` to run a short batch at startup.
+Return a delay in milliseconds, or zero to finish. Save progress and the
+next due date in DB. Restarting the agent calls the hook again. For a large
+HTTPS source also declare `server.net` with allowed destinations and
+`server.blobs`. Use `Net.Download(url, key, maxBytes)`, check
+`Net.DownloadStatus()` on later calls, then use `Blobs.Read` or `Blobs.Zip`.
+Commit a batch and its cursor in the same transaction before returning.
+
+With `server.agent`, declare `Assistant.Skills` and use `Assistant.Prepare`
+to select a model, effort, schema and private image keys. Resolve each
+client reference against `ctx.User.Sub` first. `ctx.Turn` also accompanies
+tool calls and `Assistant.Complete`, where the server can validate and store
+the reply. For POST-triggered analysis, declare `server.agent.submit` and
+return a response with `Submit: &wasmserver.Submission{SessionID: id,
+Message: map[string]any{"requestId": key, "text": prompt}}`. The agent
+checks session ownership and returns the queued run. See the
+[hosted contract](https://github.com/amitbet/dynapp/blob/main/docs/hosted-servers.md)
+for wire formats and limits.
