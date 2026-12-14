@@ -81,6 +81,7 @@ type Entry struct {
 	Port       int    `json:"port"`
 	Status     string `json:"status"`
 	Enabled    bool   `json:"enabled"`
+	AutoUpdate bool   `json:"autoUpdate"`
 	StartedAt  int64  `json:"startedAt"`
 	LastError  string `json:"lastError"`
 	Provides   []API  `json:"provides"`
@@ -107,17 +108,20 @@ type Running struct {
 
 // installRecord is install.json.
 type installRecord struct {
-	StoreID            string         `json:"storeId"`
-	RevisionID         string         `json:"revisionId"`
-	Version            string         `json:"version"`
-	Manifest           map[string]any `json:"manifest"`
-	Enabled            bool           `json:"enabled"`
-	InstalledAt        int64          `json:"installedAt"`
-	UpdatedAt          int64          `json:"updatedAt"`
-	Port               int            `json:"port"`
-	InstanceID         string         `json:"instanceId,omitempty"`
-	EntrySHA256        string         `json:"entrySha256,omitempty"`
-	InstallHookPending bool           `json:"installHookPending,omitempty"`
+	StoreID    string         `json:"storeId"`
+	RevisionID string         `json:"revisionId"`
+	Version    string         `json:"version"`
+	Manifest   map[string]any `json:"manifest"`
+	Enabled    bool           `json:"enabled"`
+	// AutoUpdate is nil on installs made before the setting existed; nil
+	// means on, so they update automatically like new installs.
+	AutoUpdate         *bool  `json:"autoUpdate,omitempty"`
+	InstalledAt        int64  `json:"installedAt"`
+	UpdatedAt          int64  `json:"updatedAt"`
+	Port               int    `json:"port"`
+	InstanceID         string `json:"instanceId,omitempty"`
+	EntrySHA256        string `json:"entrySha256,omitempty"`
+	InstallHookPending bool   `json:"installHookPending,omitempty"`
 }
 
 // Manager owns every hosted server on this machine.
@@ -511,6 +515,76 @@ func (m *Manager) SetEnabled(storeID string, enabled bool) (Entry, error) {
 		s.stop(StatusStopped, "")
 	}
 	return s.entry(), err
+}
+
+// SetAutoUpdate persists whether storeID installs new published revisions
+// on its own.
+func (m *Manager) SetAutoUpdate(storeID string, enabled bool) (Entry, error) {
+	s, err := m.get(storeID)
+	if err != nil {
+		return Entry{}, err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.Lock()
+	previous := s.record.AutoUpdate
+	s.record.AutoUpdate = &enabled
+	record := s.record
+	s.mu.Unlock()
+	if err := writeInstallRecord(filepath.Join(s.dir, "install.json"), record); err != nil {
+		s.mu.Lock()
+		s.record.AutoUpdate = previous
+		s.mu.Unlock()
+		return s.entry(), err
+	}
+	return s.entry(), nil
+}
+
+// AutoUpdateAll updates every server whose auto-update setting is on and
+// whose installed revision is no longer Dyner's latest. It returns the store
+// ids it updated. One server's failure is logged and does not stop the rest.
+func (m *Manager) AutoUpdateAll(ctx context.Context) []string {
+	m.mu.Lock()
+	servers := make([]*server, 0, len(m.servers))
+	if !m.closed {
+		for _, s := range m.servers {
+			servers = append(servers, s)
+		}
+	}
+	m.mu.Unlock()
+	sort.Slice(servers, func(i, j int) bool { return servers[i].storeID < servers[j].storeID })
+	var updated []string
+	for _, s := range servers {
+		if ctx.Err() != nil {
+			break
+		}
+		s.mu.Lock()
+		auto, installed, status := autoUpdateOn(s.record), s.record.RevisionID, s.status
+		s.mu.Unlock()
+		if !auto || status == StatusInstalling {
+			continue
+		}
+		latest, err := m.latestRevisionID(ctx, s.storeID)
+		if err != nil {
+			m.logf("hosted server %s: auto-update check failed: %v", s.storeID, err)
+			continue
+		}
+		if latest == "" || latest == installed {
+			continue
+		}
+		if _, err := m.Update(ctx, s.storeID); err != nil {
+			s.log.Addf("error", "automatic update failed: %v", err)
+			m.logf("hosted server %s: automatic update failed: %v", s.storeID, err)
+			continue
+		}
+		s.log.Add("info", "updated automatically")
+		updated = append(updated, s.storeID)
+	}
+	return updated
+}
+
+func autoUpdateOn(record installRecord) bool {
+	return record.AutoUpdate == nil || *record.AutoUpdate
 }
 
 // Logs returns log entries after seq.

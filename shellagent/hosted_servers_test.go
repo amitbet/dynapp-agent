@@ -16,7 +16,7 @@ import (
 )
 
 func TestHostedServersPermissionGating(t *testing.T) {
-	for _, method := range []string{"list", "install", "update", "uninstall", "start", "stop", "restart", "setEnabled", "logs", "getConfig", "setConfig", "status"} {
+	for _, method := range []string{"list", "install", "update", "uninstall", "start", "stop", "restart", "setEnabled", "setAutoUpdate", "logs", "getConfig", "setConfig", "status"} {
 		request := message{Type: "rpc", Service: "hostedServers", Method: method, Args: []any{map[string]any{"storeId": "acme/notes-server"}}}
 		if required := rpcCapability(request); required != "servers.manage" {
 			t.Fatalf("%s requires %q", method, required)

@@ -56,7 +56,7 @@ sha256 is stored in `install.json`.
 
 ```
 <stateDir>/hosted-servers/<owner>/<app>/
-  install.json   {storeId, revisionId, version, manifest, enabled, installedAt, updatedAt, port, instanceId, entrySha256}
+  install.json   {storeId, revisionId, version, manifest, enabled, autoUpdate?, installedAt, updatedAt, port, instanceId, entrySha256}
   code/<entry>
   data/          dynapp-server-key.pem, db.sqlite, blobs/, assistant/
   config.json    {values:{…}} (0600)
@@ -65,7 +65,12 @@ sha256 is stored in `install.json`.
 
 - The port is picked once from 9100–9199 and kept across updates, restarts
   and an uninstall with `keepData`.
-- `update` keeps `data/`, `config.json`, the port and the enabled flag.
+- `update` keeps `data/`, `config.json`, the port, the enabled flag and the
+  auto-update setting.
+- Auto-update is on by default (a missing `autoUpdate` counts as on). The
+  agent checks Dyner a few minutes after it starts and then every 6 hours,
+  and runs `update` for each server whose installed revision is no longer the
+  latest. `setAutoUpdate` turns it off per server.
 - `uninstall` removes `code/` and `install.json`; `keepData: false` removes
   the whole directory.
 - `onInstall(ctx)` runs once after an install or update, `onStart(ctx)` on
@@ -185,13 +190,14 @@ sockets cannot call it. Calls run off the socket's read loop.
 | `uninstall` | `{storeId, keepData?: true}` | `{ok:true}` |
 | `start` / `stop` / `restart` | `{storeId}` | entry |
 | `setEnabled` | `{storeId, enabled}` | entry |
+| `setAutoUpdate` | `{storeId, enabled}` | entry |
 | `logs` | `{storeId, after?, limit?: 200}` | `{entries:[{seq,time,level,message}], next}` |
 | `getConfig` | `{storeId}` | `{schema, values (no secrets), secretsSet}` |
 | `setConfig` | `{storeId, values}` (`null` resets a key) | same; a running server restarts |
 | `status` | `{storeId}` | entry + `{memoryBytes, requests, errors, assistant:{active}}` |
 
 `entry = {storeId, name, version, revisionId, instanceId, port, status,
-enabled, startedAt, lastError, provides, icon}`. Log sequence numbers start
+enabled, autoUpdate, startedAt, lastError, provides, icon}`. Log sequence numbers start
 again after an agent restart; a cursor beyond the newest entry starts over.
 
 ## Extension points

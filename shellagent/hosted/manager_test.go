@@ -647,3 +647,49 @@ func TestPortAllocation(t *testing.T) {
 		t.Fatal("an install keeps its port")
 	}
 }
+
+func TestManagerAutoUpdate(t *testing.T) {
+	dyner := newFakeDyner(t, notesManifest(), notesSource)
+	stateDir := t.TempDir()
+	m := newTestManager(t, dyner, stateDir, nil)
+	entry, err := m.Install(context.Background(), "acme/notes-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !entry.AutoUpdate {
+		t.Fatal("a new install must update automatically by default")
+	}
+	// Nothing newer: no update.
+	if updated := m.AutoUpdateAll(context.Background()); len(updated) != 0 {
+		t.Fatalf("updated %v with no new revision", updated)
+	}
+	dyner.mu.Lock()
+	dyner.revision = 2
+	dyner.mu.Unlock()
+	if updated := m.AutoUpdateAll(context.Background()); len(updated) != 1 || updated[0] != "acme/notes-server" {
+		t.Fatalf("updated %v", updated)
+	}
+	if list := m.List(); list[0].RevisionID != "rev_2" || list[0].Status != StatusRunning {
+		t.Fatalf("%+v", list[0])
+	}
+
+	// Turned off, a newer revision is left alone and the choice persists.
+	entry, err = m.SetAutoUpdate("acme/notes-server", false)
+	if err != nil || entry.AutoUpdate {
+		t.Fatalf("%+v %v", entry, err)
+	}
+	dyner.mu.Lock()
+	dyner.revision = 3
+	dyner.mu.Unlock()
+	if updated := m.AutoUpdateAll(context.Background()); len(updated) != 0 {
+		t.Fatalf("updated %v with auto-update off", updated)
+	}
+	record, err := readInstallRecord(filepath.Join(stateDir, "hosted-servers", "acme", "notes-server", "install.json"))
+	if err != nil || record.AutoUpdate == nil || *record.AutoUpdate || record.RevisionID != "rev_2" {
+		t.Fatalf("%+v %v", record, err)
+	}
+	// Installs from before the setting (no field) count as on.
+	if !autoUpdateOn(installRecord{}) {
+		t.Fatal("a missing autoUpdate must mean on")
+	}
+}

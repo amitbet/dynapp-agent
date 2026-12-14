@@ -57,6 +57,36 @@ func contentURL(base, storeID, revisionID, file string) string {
 		url.PathEscape(revisionID) + "/" + strings.Join(escaped, "/")
 }
 
+// latestRevisionID reads only the app details and returns the id of the
+// revision fetchRelease would install.
+func (m *Manager) latestRevisionID(ctx context.Context, storeID string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	owner, app, _ := strings.Cut(storeID, "/")
+	body, err := m.download(ctx, m.dynerBase()+"/api/v1/apps/"+url.PathEscape(owner)+"/"+url.PathEscape(app), maxAppDetailBytes)
+	if err != nil {
+		return "", fmt.Errorf("could not load %s from Dyner: %w", storeID, err)
+	}
+	var detail struct {
+		LatestRevision *struct {
+			ID string `json:"id"`
+		} `json:"latestRevision"`
+		Revisions []struct {
+			ID string `json:"id"`
+		} `json:"revisions"`
+	}
+	if err := json.Unmarshal(body, &detail); err != nil {
+		return "", errors.New("Dyner returned invalid app details")
+	}
+	if detail.LatestRevision != nil {
+		return detail.LatestRevision.ID, nil
+	}
+	if len(detail.Revisions) > 0 {
+		return detail.Revisions[0].ID, nil
+	}
+	return "", nil
+}
+
 // fetchRelease reads GET <dyner>/api/v1/apps/<owner>/<app>, validates the
 // latest revision's server block and downloads its entry file: from the
 // revision's runnable archive (verified against runnable_sha256) when there

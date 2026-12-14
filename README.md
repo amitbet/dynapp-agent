@@ -588,9 +588,10 @@ discovery registry with source `"hosted"`.
 
 Installs live in `<stateDir>/hosted-servers/<owner>/<app>/` (`install.json`,
 `code/`, `data/`, `config.json`, `logs/server.log`). Enabled installs start
-with the agent and stop with it. Management is RPC service `hostedServers`
+with the agent and stop with it. Servers update to Dyner's latest revision
+on their own unless their auto-update setting is off. Management is RPC service `hostedServers`
 (`list`, `install`, `update`, `uninstall`, `start`, `stop`, `restart`,
-`setEnabled`, `logs`, `getConfig`, `setConfig`, `status`), gated by the
+`setEnabled`, `setAutoUpdate`, `logs`, `getConfig`, `setConfig`, `status`), gated by the
 very-high permission `servers.manage` and never available to shared (scoped)
 sockets.
 

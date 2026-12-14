@@ -92,7 +92,7 @@ func (s *server) entry() Entry {
 
 func (s *server) entryLocked() Entry {
 	entry := Entry{StoreID: s.storeID, Version: s.record.Version, RevisionID: s.record.RevisionID, InstanceID: s.record.InstanceID,
-		Port: s.record.Port, Status: s.status, Enabled: s.record.Enabled, StartedAt: s.startedAt, LastError: s.lastError, Provides: []API{}}
+		Port: s.record.Port, Status: s.status, Enabled: s.record.Enabled, AutoUpdate: autoUpdateOn(s.record), StartedAt: s.startedAt, LastError: s.lastError, Provides: []API{}}
 	if s.pkg != nil {
 		entry.Name = s.pkg.Name
 		entry.Provides = append(entry.Provides, s.pkg.Server.Provides...)

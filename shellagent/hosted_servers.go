@@ -20,6 +20,11 @@ const (
 	hostedServersPermission = "servers.manage"
 	hostedRefreshInterval   = 60 * time.Second
 	hostedRPCTimeout        = 3 * time.Minute
+	// Servers with auto-update on are checked a few minutes after start
+	// (not at once, so a restart loop never hammers Dyner) and then every
+	// few hours.
+	hostedAutoUpdateDelay    = 3 * time.Minute
+	hostedAutoUpdateInterval = 6 * time.Hour
 )
 
 // hostedServers returns the manager, creating it on first use.
@@ -82,6 +87,21 @@ func (s *Server) startHostedServers() {
 	s.hostedMu.Lock()
 	s.hostedCancel = cancel
 	s.hostedMu.Unlock()
+	go func() {
+		timer := time.NewTimer(hostedAutoUpdateDelay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				if updated := manager.AutoUpdateAll(ctx); len(updated) > 0 {
+					log.Printf("hosted servers updated automatically: %s", strings.Join(updated, ", "))
+				}
+				timer.Reset(hostedAutoUpdateInterval)
+			}
+		}
+	}()
 	go func() {
 		ticker := time.NewTicker(hostedRefreshInterval)
 		defer ticker.Stop()
@@ -169,6 +189,12 @@ func (s *Server) handleHostedServersRPC(ctx context.Context, request message) (a
 			return nil, errors.New("enabled must be true or false")
 		}
 		return manager.SetEnabled(storeID, enabled)
+	case "setAutoUpdate":
+		enabled, ok := options["enabled"].(bool)
+		if !ok {
+			return nil, errors.New("enabled must be true or false")
+		}
+		return manager.SetAutoUpdate(storeID, enabled)
 	case "logs":
 		after := integer64(options["after"])
 		limit := int(integer64(options["limit"]))
