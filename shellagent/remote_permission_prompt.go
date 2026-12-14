@@ -153,7 +153,7 @@ func (s *Server) handleRemotePermissionRPC(ctx context.Context, request message)
 	if !pending.wasResolved() {
 		return map[string]any{"status": "pending"}, nil
 	}
-	outcome, _ := pending.Outcome()
+	outcome, dontAsk := pending.Outcome()
 	decision := ""
 	switch {
 	case outcome == decisionAllow && len(granted) > 0:
@@ -166,6 +166,9 @@ func (s *Server) handleRemotePermissionRPC(ctx context.Context, request message)
 	body := map[string]any{"origin": app.Origin, "decision": decision}
 	if decision == "allow" {
 		body["capabilities"] = intersectStrings(granted, asked)
+	} else if dontAsk {
+		// The prompt's "Don't ask again": Dyner stops filing this request.
+		body["dontAsk"] = true
 	}
 	var decided struct {
 		Status  string   `json:"status"`

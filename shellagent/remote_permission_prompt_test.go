@@ -78,6 +78,17 @@ func TestNativeRemotePermissionAsksInTheAppWindowAndDecidesInDyner(t *testing.T)
 	if stored, _ := agent.nativeApp(app.StoreID); stringSliceHas(stored.Capabilities, "servers.connect") {
 		t.Fatalf("remote decision leaked into the local grant: %#v", stored)
 	}
+	mu.Unlock()
+
+	// Don't Allow with "Don't ask again" tells Dyner not to file it again.
+	writeNative(t, page, map[string]any{"type": "rpc", "id": "r2", "service": "permissionRequest", "method": "remote", "args": []any{map[string]any{"requestId": "rpr_0123456789"}}})
+	again := readNative(t, control)
+	writeNative(t, control, map[string]any{"type": "native-host-permission-decision", "requestId": again["requestId"], "decision": "deny", "dontAsk": true, "capabilities": nil})
+	readNativeUntil(t, page, func(frame map[string]any) bool { return frame["id"] == "r2" })
+	mu.Lock()
+	if decided["decision"] != "deny" || decided["dontAsk"] != true {
+		t.Fatalf("deny decision = %#v", decided)
+	}
 }
 
 func TestRemotePermissionRPCIsForNativeAppsOnly(t *testing.T) {
