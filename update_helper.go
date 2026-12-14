@@ -78,6 +78,7 @@ func cleanupStaleUpdateArtifacts(updateDir, executable string) {
 		executable + ".prepared-*",
 		executable + ".new-*",
 		executable + ".old-*",
+		executable + ".failed-*",
 	}
 	for _, pattern := range patterns {
 		matches, err := filepath.Glob(pattern)
@@ -88,6 +89,52 @@ func cleanupStaleUpdateArtifacts(updateDir, executable string) {
 			_ = os.Remove(match)
 		}
 	}
+}
+
+// updatedAgentStartTimeout bounds how long a per-user agent that replaced
+// itself waits for the new binary to answer before restoring itself. Startup
+// includes a Dyner registration call, so it is generous.
+var updatedAgentStartTimeout = 90 * time.Second
+
+// waitForUpdatedAgent waits until an agent answers at address. It fails when
+// the new process exits first or the timeout passes.
+func waitForUpdatedAgent(exited <-chan error, address string, timeout time.Duration, healthy func(string) bool) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if healthy(address) {
+			return nil
+		}
+		select {
+		case err := <-exited:
+			// An agent that exits because another one already serves the
+			// address still leaves a working agent behind.
+			if healthy(address) {
+				return nil
+			}
+			return fmt.Errorf("the updated agent exited: %v", err)
+		case <-deadline.C:
+			return fmt.Errorf("the updated agent did not answer on %s within %s", address, timeout)
+		case <-tick.C:
+		}
+	}
+}
+
+// restorePreviousExecutable puts the backup made by replaceExecutable back in
+// place, keeping the failed binary aside until the next cleanup.
+func restorePreviousExecutable(backup, executable string) error {
+	failed := executable + fmt.Sprintf(".failed-%d", os.Getpid())
+	if err := os.Rename(executable, failed); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("move failed agent aside: %w", err)
+	}
+	if err := os.Rename(backup, executable); err != nil {
+		_ = os.Rename(failed, executable)
+		return fmt.Errorf("restore previous agent: %w", err)
+	}
+	_ = os.Remove(failed)
+	return nil
 }
 
 func prepareReplacement(downloadedPath, executable string) (string, error) {

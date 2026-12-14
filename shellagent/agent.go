@@ -64,6 +64,9 @@ type Server struct {
 	// package supplies the callback that restarts the process after a verified
 	// binary has been staged.
 	SelfUpdate SelfUpdateConfig
+	// RetryBind makes ListenAndServe wait out a port that is unavailable
+	// instead of failing (see bind_retry.go). The per-user agent sets it.
+	RetryBind bool
 	// Config is optional for a local-only agent. When enrolled with relay
 	// enabled it starts the account-configured hosted connection as well.
 	Config Config
@@ -98,6 +101,7 @@ type Server struct {
 	packaged           *packagedInstall // set by startSelfUpdater when apt owns the binary
 	cliUpdateCancel    context.CancelFunc
 	lanClose           func() error
+	bindStop           chan struct{} // closed by Shutdown to end bind retries
 	bridgeCounter      atomic.Uint64
 	activeBridges      atomic.Int64
 	updateMu           sync.RWMutex
@@ -359,6 +363,15 @@ func (s *Server) ListenAndServe() error {
 		cliUpdateCtx, s.cliUpdateCancel = context.WithCancel(context.Background())
 	}
 	s.mu.Unlock()
+	// Bind before starting background work, so a port that cannot be had
+	// fails (or, with RetryBind, waits) before anything else runs.
+	listener, err := s.listenTCP(address)
+	if err != nil {
+		if cliUpdateCtx != nil {
+			s.cliUpdateCancel()
+		}
+		return err
+	}
 	go s.refreshInstalledApps(context.Background())
 	if cliUpdateCtx != nil {
 		s.startCLIUpdater(cliUpdateCtx)
@@ -367,12 +380,18 @@ func (s *Server) ListenAndServe() error {
 	// shared loopback cannot protect; an explicit LAN listener still runs.
 	if config.LANEnabled && config.ListenerMode != ListenerOff && !(loopbackSharedAcrossApps && config.ListenerMode == ListenerLocal) {
 		closeLAN, err := s.startLAN(config)
-		if err != nil {
+		if err != nil && !s.RetryBind {
+			_ = listener.Close()
 			return err
 		}
-		s.mu.Lock()
-		s.lanClose = closeLAN
-		s.mu.Unlock()
+		if err != nil {
+			log.Printf("DynApp Shell agent: cannot start the LAN listener on %s yet (%v); serving loopback and retrying", config.LANAddress, err)
+			go s.retryLANStart()
+		} else {
+			s.mu.Lock()
+			s.lanClose = closeLAN
+			s.mu.Unlock()
+		}
 	}
 	if config.relayTicketConfig().DeviceCredential != "" {
 		if err := s.ensureListenerRegistration(context.Background()); err != nil {
@@ -396,7 +415,7 @@ func (s *Server) ListenAndServe() error {
 	if managedNodeAvailable(s.StateDir) {
 		prependPathDir(managedNodeBinDir(s.StateDir))
 	}
-	return httpServer.ListenAndServe()
+	return httpServer.Serve(listener)
 }
 
 func (s *Server) startRelay() {
@@ -597,6 +616,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	chromiumRepairCancel := s.chromiumRepairCancel
 	lanClose := s.lanClose
 	s.mu.Unlock()
+	s.stopBindRetries()
 	if relayCancel != nil {
 		relayCancel()
 	}

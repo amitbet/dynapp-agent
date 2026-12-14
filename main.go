@@ -418,7 +418,10 @@ func main() {
 	if err != nil {
 		log.Printf("DynApp Shell agent: could not read Dyner account: %v", err)
 	}
-	p := &program{server: &shellagent.Server{Address: *address, StateDir: *stateDir, Config: config, AccountToken: accountToken}}
+	// The per-user agent (--background) is started once at sign-in and has no
+	// service manager to restart it, so it waits for a busy port instead of
+	// exiting.
+	p := &program{server: &shellagent.Server{Address: *address, StateDir: *stateDir, Config: config, AccountToken: accountToken, RetryBind: *background}}
 	selfUpdate := shellagent.DefaultSelfUpdateConfig()
 	if *noSelfUpdate || !selfUpdateSupported {
 		selfUpdate.Enabled = false

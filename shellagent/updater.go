@@ -663,6 +663,12 @@ func (s *Server) recordUpdateAttempt(version string) {
 	_ = os.WriteFile(path, data, 0o600)
 }
 
+// RecordUpdateAttempt marks version as attempted, so the updater backs off
+// from it. The command package calls it after rolling back a failed update.
+func (s *Server) RecordUpdateAttempt(version string) {
+	s.recordUpdateAttempt(version)
+}
+
 // recentUpdateAttempt reports an unfinished attempt at this version inside
 // the backoff window. A running agent of that version clears it at startup.
 func (s *Server) recentUpdateAttempt(version string) (updateAttempt, bool) {

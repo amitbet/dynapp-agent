@@ -74,28 +74,60 @@ func (p *program) replaceInPlaceAndRestart(downloadedPath, executable, version s
 		osExit(1)
 		return nil
 	}
-	if err := startDetached(executable, os.Args[1:]); err != nil {
-		log.Printf("DynApp Shell agent: starting %s failed (%v); restoring the previous agent", version, err)
-		if restoreErr := os.Rename(backup, executable); restoreErr == nil {
-			_ = startDetached(executable, os.Args[1:])
-		}
-		osExit(1)
-		return err
+	// Nothing restarts a per-user agent, so this process stays until the new
+	// one answers, and puts itself back if it does not.
+	address := p.server.Address
+	if address == "" {
+		address = defaultAgentAddress
 	}
-	osExit(0)
-	return nil
+	command, err := startDetachedCommand(executable, os.Args[1:])
+	if err == nil {
+		exited := make(chan error, 1)
+		go func() { exited <- command.Wait() }()
+		healthy := func(address string) bool { return agentHealthy(context.Background(), address) }
+		if err = waitForUpdatedAgent(exited, address, updatedAgentStartTimeout, healthy); err == nil {
+			osExit(0)
+			return nil
+		}
+		_ = command.Process.Kill()
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+		}
+		// Native app windows the new agent started run from the same file.
+		stopProcessesAt(executable)
+	}
+	log.Printf("DynApp Shell agent: %s did not start (%v); restoring the previous agent", version, err)
+	// The new binary may have cleared the attempt record before it failed;
+	// keep the next hourly check from installing the same release again.
+	p.server.RecordUpdateAttempt(version)
+	if restoreErr := restorePreviousExecutable(backup, executable); restoreErr != nil {
+		log.Printf("DynApp Shell agent: %v", restoreErr)
+	} else if startErr := startDetached(executable, os.Args[1:]); startErr != nil {
+		log.Printf("DynApp Shell agent: starting the previous agent failed: %v", startErr)
+	}
+	osExit(1)
+	return err
 }
 
 // startDetached starts the installed agent with no console and no ties to
 // this process.
 func startDetached(executable string, args []string) error {
+	command, err := startDetachedCommand(executable, args)
+	if err != nil {
+		return err
+	}
+	return command.Process.Release()
+}
+
+func startDetachedCommand(executable string, args []string) (*exec.Cmd, error) {
 	command := exec.Command(executable, args...)
 	command.Dir = filepath.Dir(executable)
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS}
 	if err := command.Start(); err != nil {
-		return err
+		return nil, err
 	}
-	return command.Process.Release()
+	return command, nil
 }
 
 // restartIntoInstalled is for package-managed Linux installs; Windows agents
