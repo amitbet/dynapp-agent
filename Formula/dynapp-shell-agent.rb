@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.131"
+  version "0.1.134"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.131/dynapp-shell-agent-0.1.131-darwin-arm64"
-      sha256 "bdceb098c7e5e38e07e5730afd4b4441d1dfc327928901ae5f266a8570f0b71e"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.134/dynapp-shell-agent-0.1.134-darwin-arm64"
+      sha256 "e0cdf5c0151e81b1c24f89d0ef27a32fac738a23d61218615c206a4723673b54"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.131/dynapp-shell-agent-0.1.131-darwin-amd64"
-      sha256 "8ee17f0cb946ca808becb479eb71eb488b40ff9e2c969cd338be44aaa70e485a"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.134/dynapp-shell-agent-0.1.134-darwin-amd64"
+      sha256 "94ef7487874b0446fee9ad0425923fed1e66b4b03325ff97dae791628334dce0"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.131/dynapp-shell-agent-0.1.131-linux-arm64"
-      sha256 "ff045dd78f7aede9dfe72991bf858a45473a54cd2037f49eb6bee5a86e2cb363"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.134/dynapp-shell-agent-0.1.134-linux-arm64"
+      sha256 "c35b19ac9f5c598a84dd4044223b4cf528f8765fb6ec2ecdbddf36964b4d1464"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.131/dynapp-shell-agent-0.1.131-linux-amd64"
-      sha256 "17f9c45f55c0112354d4b20824f37ae4960e44d94572d9cf01d2a58725e73692"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.134/dynapp-shell-agent-0.1.134-linux-amd64"
+      sha256 "287d210923c67fddbeb3d8c34790446cb42f44d6e780741b1847278283fc1b6c"
     end
   end
 
