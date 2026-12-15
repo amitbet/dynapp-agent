@@ -44,6 +44,7 @@ func (s *Server) registerSettingsHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("/api/settings/remote-environments/tailscale", s.handleSettingsTailscale)
 	mux.HandleFunc("/api/settings/remote-environments/rename", s.handleSettingsRename)
 	mux.HandleFunc("/api/settings/remote-environments/remove", s.handleSettingsRemove)
+	mux.HandleFunc("/api/settings/network/firewall", s.handleSettingsFirewallFix)
 	mux.HandleFunc("/api/v1/", s.handleSettingsDynerProxy)
 }
 
@@ -298,7 +299,40 @@ func (s *Server) settingsRemotePayload(ctx context.Context) (map[string]any, err
 		"listenerRegistration": listenerRegistration, "hostedRegistration": hostedRegistration,
 		"pairingLinks": []any{},
 		"network":      networkSettingsStatus(profiles, profilesErr, config.resolvedListenerMode()),
+		"networkPath":  s.networkPathStatus(ctx, portFromStatus(server)),
 	}, nil
+}
+
+func portFromStatus(status map[string]any) int {
+	if port, ok := status["port"].(int); ok && port > 0 {
+		return port
+	}
+	return 9011
+}
+
+// handleSettingsFirewallFix shows the administrator prompt on this machine
+// and, once approved, lets inbound UDP reach the LAN listener.
+func (s *Server) handleSettingsFirewallFix(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSettingsLoopback(w, r) || r.Method != http.MethodPost {
+		return
+	}
+	server, err := s.lanStatus()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	port := portFromStatus(server)
+	if err := s.fixLANFirewall(r.Context(), port); err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, errFirewallFixCancelled) {
+			status = http.StatusConflict
+		} else if errors.Is(err, errFirewallUnsupported) {
+			status = http.StatusNotImplemented
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, s.networkPathStatus(r.Context(), port))
 }
 
 func (s *Server) handleSettingsSetServer(w http.ResponseWriter, r *http.Request) {

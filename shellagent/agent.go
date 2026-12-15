@@ -59,7 +59,9 @@ type Server struct {
 	relayAccessRefresh func(context.Context, Config) (RelayConnection, error)
 	// networkCategory caches the OS network trust level for the settings page.
 	networkCategory networkCategoryCache
-	StateDir        string
+	// networkPath caches the firewall and route checks for the LAN listener.
+	networkPath networkPathCache
+	StateDir    string
 	// SelfUpdate controls the optional GitHub release poller. The command
 	// package supplies the callback that restarts the process after a verified
 	// binary has been staged.

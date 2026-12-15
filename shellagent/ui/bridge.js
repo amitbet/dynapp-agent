@@ -73,6 +73,9 @@ window.dynappRemoteEnvironmentManagement = {
   setTailscaleEnabled: () => api("/api/settings/remote-environments/tailscale", { method: "POST", body: {} }),
   rename: (id, name) => api("/api/settings/remote-environments/rename", { method: "POST", body: { id, name } }),
   remove: (id) => api("/api/settings/remote-environments/remove", { method: "POST", body: { id } }),
+  // Shows the administrator prompt on this computer, then allows the LAN
+  // listener through the firewall. Resolves to the new networkPath status.
+  fixFirewall: () => api("/api/settings/network/firewall", { method: "POST", body: {} }),
 };
 
 function mountAccount(root) {
