@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.136"
+  version "0.1.137"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.136/dynapp-shell-agent-0.1.136-darwin-arm64"
-      sha256 "e0f2c7098d6cdf732367c04f757ad3fcfb87c83f3c93f9c90ef75270ad73bc4c"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.137/dynapp-shell-agent-0.1.137-darwin-arm64"
+      sha256 "4ada8128530230094e76103b7c2980c38454d0b147cd1f50a3769cf2d0549009"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.136/dynapp-shell-agent-0.1.136-darwin-amd64"
-      sha256 "1dc7ac8bc3431b5818b576c56a40743f218ac1e817e92b75d35695a8b7459195"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.137/dynapp-shell-agent-0.1.137-darwin-amd64"
+      sha256 "0b37c3a14ec45739e2e0de4554aba96dd7e60f233222c67cc9cf187504dec857"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.136/dynapp-shell-agent-0.1.136-linux-arm64"
-      sha256 "caa9e66b1b84ab35281b37b29e333e6d1084ec1acfd1cc5b8e8ee02eadcd15c4"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.137/dynapp-shell-agent-0.1.137-linux-arm64"
+      sha256 "d9fbedaa0baad67cea2bff71447dfd1e96f8528f3ec56a2f347ed403ea6b8354"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.136/dynapp-shell-agent-0.1.136-linux-amd64"
-      sha256 "794c8c157c964e9cead6bc3696c0b702b7157f90b3440490ee81e6ff10629e73"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.137/dynapp-shell-agent-0.1.137-linux-amd64"
+      sha256 "7e5f9fcbc6772d5813aa9b2a37ca8881e18d10e3a8b91debc88d522ba614e71a"
     end
   end
 
