@@ -217,11 +217,34 @@ dedicated TCP/RDP streams, and large file streams directly.
 The LAN listener starts QUIC packets at 1200 bytes, the protocol minimum, and
 lets path MTU discovery grow them. Larger first packets do not fit 1280-byte
 MTU links such as Tailscale once IP and UDP headers are added, which made
-direct connections over those links time out. The listener uses UDP on the
-agent port (9011 by default); a host firewall must allow it inbound. On a
-machine that is itself on a subnet a Tailscale peer advertises, accepting that
-route (`--accept-routes`) sends replies to LAN clients through the tunnel;
-turn it off there (`tailscale set --accept-routes=false`).
+direct connections over those links time out.
+
+A LAN listener on `0.0.0.0` binds one UDP socket per local IPv4 address,
+rescanned every 15 seconds, rather than one wildcard socket. A wildcard socket
+lets the OS pick each reply's source and route; when a VPN route covers the
+machine's own subnet (a Tailscale peer advertises the home network and this
+machine accepts routes), replies to LAN browsers leave through the tunnel
+from the tunnel address, and browsers, which use connected UDP sockets, drop
+them. A socket bound to the LAN address replies from that address, and
+Windows' strong host model sends it out the interface that owns it. On macOS
+and Linux the reply can still follow the VPN route.
+
+The listener uses UDP on the agent port (9011 by default), so a host firewall
+must allow it inbound. The agent settings page checks both problems while the
+listener is in LAN mode (`networkPath` in `/api/settings/remote-environments`):
+
+- **Firewall (Windows):** inbound rules for the agent executable or its UDP
+  port. Dismissing Windows' "allow this app?" prompt creates a Block rule,
+  and Block beats Allow. **Allow through the firewall**
+  (`POST /api/settings/network/firewall`) shows the UAC prompt on that
+  machine, disables the agent's inbound UDP Block rules, and adds one Allow
+  rule, `DynApp agent LAN`, for the agent's UDP port from `LocalSubnet` and
+  `100.64.0.0/10` on every profile.
+- **Routes (Windows, macOS, Linux):** for each private local subnet, the
+  interface the OS would route a neighbour through (`Find-NetRoute`,
+  `route -n get`, `ip route get`). Another interface, usually Tailscale, is
+  reported with `tailscale set --accept-routes=false` as the fix when this
+  machine is on that network.
 
 An `http.request` asked for `binaryReply` with `acceptEncoding: ["gzip"]` gets
 large text, JSON, XML, JavaScript and SVG bodies gzipped (feature
