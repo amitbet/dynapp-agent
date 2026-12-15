@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	webtransport "github.com/quic-go/webtransport-go"
 	"nhooyr.io/websocket"
@@ -136,6 +137,7 @@ func (s *Server) startLAN(config Config) (func() error, error) {
 	}}
 	webtransport.ConfigureHTTP3Server(server.H3)
 	server.H3.AdditionalSettings[legacyWebTransportMaxSessions] = 1
+	server.H3.QUICConfig = lanQUICConfig(server.H3.QUICConfig)
 	mux.HandleFunc(RemotePath, func(w http.ResponseWriter, r *http.Request) {
 		session, err := server.Upgrade(w, r)
 		if err != nil {
@@ -308,3 +310,20 @@ func (s *Server) LANCertificateHash() (map[string]string, error) {
 	}
 	return map[string]string{"algorithm": "sha-256", "value": certificate.Hash}, nil
 }
+
+// lanQUICConfig starts QUIC packets at the protocol minimum of 1200 bytes.
+// quic-go's default of 1280 does not fit a 1280-byte MTU link such as a
+// Tailscale tunnel once the IP and UDP headers are added, so every reply is
+// dropped and the browser falls back to the relay. Path MTU discovery still
+// grows packets on links that allow more.
+func lanQUICConfig(config *quic.Config) *quic.Config {
+	if config == nil {
+		config = &quic.Config{}
+	} else {
+		config = config.Clone()
+	}
+	config.InitialPacketSize = lanQUICInitialPacketSize
+	return config
+}
+
+const lanQUICInitialPacketSize = 1200

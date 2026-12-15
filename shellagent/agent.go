@@ -720,6 +720,10 @@ type message struct {
 	// result header as JSON and the response body as raw bytes, instead of a
 	// JSON string or base64. Clients that omit it keep the JSON reply.
 	BinaryReply bool `json:"binaryReply,omitempty"`
+	// AcceptEncoding lists body encodings the client can decode for a
+	// binaryReply ("gzip"). The agent compresses large compressible bodies
+	// and names the encoding in the result's bodyEncoding.
+	AcceptEncoding []string `json:"acceptEncoding,omitempty"`
 	// Session asks for a resumable session or resumes one (hello only).
 	Session      json.RawMessage `json:"session,omitempty"`
 	Method       string          `json:"method,omitempty"`
@@ -1342,6 +1346,7 @@ func protocolFeatures(version int, carriers ...carrierCapabilities) map[string]b
 	return map[string]bool{
 		"httpBinaryBody":      true,
 		"httpBinaryReply":     true,
+		"httpReplyGzip":       true,
 		"servers":             true,
 		"hostedServers":       true,
 		"multiplexedChannels": true,

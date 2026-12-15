@@ -2,6 +2,7 @@ package shellagent
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -247,6 +248,11 @@ func (s *Server) handleHTTPRPCBody(ctx context.Context, request message, binaryB
 			// rebuilds text or base64 from them.
 			delete(result, "text")
 			result["binary"] = binary
+			if encoded, ok := gzipReplyBody(data, response.Header, request.AcceptEncoding); ok {
+				result["bodyEncoding"] = "gzip"
+				result["bodyBytes"] = len(data)
+				data = encoded
+			}
 			result[httpReplyBodyKey] = httpReplyBody(data)
 			return result, nil
 		}
@@ -282,3 +288,69 @@ func (s *Server) handleHTTPRPCBody(ctx context.Context, request message, binaryB
 const httpReplyBodyKey = "\x00body"
 
 type httpReplyBody []byte
+
+// gzipReplyMinimum is the smallest body worth compressing: below it the
+// gzip header and the client's decompression cost more than they save.
+const gzipReplyMinimum = 1024
+
+// gzipReplyBody compresses an http.request reply body for the hop between
+// the agent and the browser, where it crosses the LAN, WebRTC or the relay.
+// It applies only when the client accepts gzip, the body is large enough,
+// the upstream did not already encode it and its type is not a compressed
+// format, and it keeps the original when compression saves under a tenth.
+func gzipReplyBody(data []byte, headers http.Header, accepted []string) ([]byte, bool) {
+	if len(data) < gzipReplyMinimum || !acceptsEncoding(accepted, "gzip") {
+		return nil, false
+	}
+	if encoding := strings.TrimSpace(headers.Get("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return nil, false
+	}
+	if !compressibleContentType(headers.Get("Content-Type")) {
+		return nil, false
+	}
+	var out bytes.Buffer
+	writer, err := gzip.NewWriterLevel(&out, gzip.DefaultCompression)
+	if err != nil {
+		return nil, false
+	}
+	if _, err := writer.Write(data); err != nil {
+		return nil, false
+	}
+	if err := writer.Close(); err != nil {
+		return nil, false
+	}
+	if out.Len() > len(data)-len(data)/10 {
+		return nil, false
+	}
+	return out.Bytes(), true
+}
+
+func acceptsEncoding(accepted []string, encoding string) bool {
+	for _, value := range accepted {
+		if strings.EqualFold(strings.TrimSpace(value), encoding) {
+			return true
+		}
+	}
+	return false
+}
+
+// compressibleContentType reports whether a body of this type is worth
+// compressing: text, JSON, XML, JavaScript and SVG are; images, audio, video,
+// archives and fonts already are compressed. An unknown type is tried, since
+// gzipReplyBody keeps the original when compression does not help.
+func compressibleContentType(contentType string) bool {
+	value := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+	switch {
+	case value == "":
+		return true
+	case strings.HasPrefix(value, "text/"), strings.HasSuffix(value, "+json"), strings.HasSuffix(value, "+xml"):
+		return true
+	case value == "application/json", value == "application/xml", value == "application/javascript",
+		value == "application/x-ndjson", value == "image/svg+xml", value == "application/octet-stream":
+		return true
+	case strings.HasPrefix(value, "image/"), strings.HasPrefix(value, "audio/"), strings.HasPrefix(value, "video/"),
+		strings.HasPrefix(value, "font/"), strings.Contains(value, "zip"), strings.Contains(value, "compressed"):
+		return false
+	}
+	return true
+}

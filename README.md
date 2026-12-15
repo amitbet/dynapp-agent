@@ -214,6 +214,21 @@ access. Once enrolled, it also polls Dyner for short-lived browser ICE offers.
 Successful off-LAN WebRTC sessions carry control, unordered UDP datagrams,
 dedicated TCP/RDP streams, and large file streams directly.
 
+The LAN listener starts QUIC packets at 1200 bytes, the protocol minimum, and
+lets path MTU discovery grow them. Larger first packets do not fit 1280-byte
+MTU links such as Tailscale once IP and UDP headers are added, which made
+direct connections over those links time out. The listener uses UDP on the
+agent port (9011 by default); a host firewall must allow it inbound. On a
+machine that is itself on a subnet a Tailscale peer advertises, accepting that
+route (`--accept-routes`) sends replies to LAN clients through the tunnel;
+turn it off there (`tailscale set --accept-routes=false`).
+
+An `http.request` asked for `binaryReply` with `acceptEncoding: ["gzip"]` gets
+large text, JSON, XML, JavaScript and SVG bodies gzipped (feature
+`httpReplyGzip`), with `bodyEncoding: "gzip"` and the decoded size in
+`bodyBytes`. Bodies under 1 KiB, already-encoded upstream responses,
+compressed types and bodies that shrink by less than a tenth are sent as is.
+
 The WSS relay is the fallback, and it is opened on demand rather than held
 open: enabling relay only permits it. A browser that cannot reach this machine
 directly posts to `/api/v1/remote-environments/:environment/relay-requests`,

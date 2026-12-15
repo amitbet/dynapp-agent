@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	webtransport "github.com/quic-go/webtransport-go"
 	"nhooyr.io/websocket"
 )
@@ -485,5 +486,17 @@ func TestSortLanHostsPrefersDynerLANOverTailscale(t *testing.T) {
 	hosts = sortLanHosts([]string{"100.67.83.79", "192.168.1.22"}, "")
 	if hosts[0] != "192.168.1.22" {
 		t.Fatalf("private LAN should beat Tailscale CGNAT = %#v", hosts)
+	}
+}
+
+func TestLANQUICConfigFitsTailscaleMTU(t *testing.T) {
+	// 1280-byte MTU links (Tailscale) carry at most 1252 bytes of UDP payload.
+	if got := lanQUICConfig(nil).InitialPacketSize; got == 0 || got > 1252 {
+		t.Fatalf("InitialPacketSize = %d", got)
+	}
+	base := &quic.Config{EnableDatagrams: true}
+	got := lanQUICConfig(base)
+	if !got.EnableDatagrams || base.InitialPacketSize != 0 {
+		t.Fatalf("config not cloned: %#v", got)
 	}
 }
