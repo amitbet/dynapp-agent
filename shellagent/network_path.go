@@ -32,7 +32,7 @@ import (
 var errFirewallUnsupported = errors.New("firewall rules are not inspected on this platform")
 var errFirewallFixCancelled = errors.New("the administrator prompt was cancelled")
 
-const networkPathCacheTTL = 30 * time.Second
+const networkPathCacheTTL = time.Minute
 
 // lanFirewallRuleName is the rule the one-click fix creates.
 const lanFirewallRuleName = "DynApp agent LAN"
@@ -80,9 +80,14 @@ var (
 )
 
 type networkPathCache struct {
-	mu        sync.Mutex
-	at        time.Time
-	port      int
+	mu         sync.Mutex
+	at         time.Time
+	port       int
+	refreshing bool
+	result     networkPathResult
+}
+
+type networkPathResult struct {
 	firewall  *firewallSnapshot
 	fwErr     error
 	conflicts []routeConflict
@@ -95,19 +100,48 @@ func (c *networkPathCache) invalidate() {
 	c.mu.Unlock()
 }
 
-func (c *networkPathCache) get(ctx context.Context, port int) (*firewallSnapshot, error, []routeConflict, error) {
+// get returns the last result at once and refreshes a stale one in the
+// background: reading Windows Firewall rules takes several seconds, which
+// the settings page should not wait for. Only the first read (or a read for
+// another port, or after invalidate) waits.
+func (c *networkPathCache) get(ctx context.Context, port int) networkPathResult {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.at.IsZero() && c.port == port && time.Since(c.at) < networkPathCacheTTL {
-		return c.firewall, c.fwErr, c.conflicts, c.routeErr
+	fresh := !c.at.IsZero() && c.port == port && time.Since(c.at) < networkPathCacheTTL
+	usable := !c.at.IsZero() && c.port == port
+	if fresh || (usable && c.refreshing) {
+		result := c.result
+		c.mu.Unlock()
+		return result
 	}
-	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if usable {
+		c.refreshing = true
+		result := c.result
+		c.mu.Unlock()
+		go func() {
+			next := readNetworkPath(context.Background(), port)
+			c.store(port, next)
+		}()
+		return result
+	}
+	c.mu.Unlock()
+	next := readNetworkPath(ctx, port)
+	c.store(port, next)
+	return next
+}
+
+func (c *networkPathCache) store(port int, result networkPathResult) {
+	c.mu.Lock()
+	c.result, c.port, c.at, c.refreshing = result, port, time.Now(), false
+	c.mu.Unlock()
+}
+
+func readNetworkPath(ctx context.Context, port int) networkPathResult {
+	readCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	exe := agentExecutablePath()
-	c.firewall, c.fwErr = readFirewallSnapshot(readCtx, exe, port)
-	c.conflicts, c.routeErr = detectRouteConflicts(readCtx)
-	c.port, c.at = port, time.Now()
-	return c.firewall, c.fwErr, c.conflicts, c.routeErr
+	var result networkPathResult
+	result.firewall, result.fwErr = readFirewallSnapshot(readCtx, agentExecutablePath(), port)
+	result.conflicts, result.routeErr = detectRouteConflicts(readCtx)
+	return result
 }
 
 func agentExecutablePath() string {
@@ -125,7 +159,8 @@ func agentExecutablePath() string {
 // listener accepts LAN connections, but is reported in every mode so the page
 // can warn before the user switches.
 func (s *Server) networkPathStatus(ctx context.Context, port int) map[string]any {
-	snapshot, fwErr, conflicts, routeErr := s.networkPath.get(ctx, port)
+	result := s.networkPath.get(ctx, port)
+	snapshot, fwErr, conflicts, routeErr := result.firewall, result.fwErr, result.conflicts, result.routeErr
 	firewall := map[string]any{"supported": false}
 	if fwErr == nil && snapshot != nil {
 		state, blocking := firewallVerdict(*snapshot, agentExecutablePath(), port)

@@ -5,6 +5,7 @@ import (
 	"net"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestFirewallVerdict(t *testing.T) {
@@ -104,4 +105,45 @@ func TestNetworkPathStatusReportsFixableFirewall(t *testing.T) {
 	if len(conflicts) != 1 || !conflicts[0].Tailscale || conflicts[0].Via != "utun7" {
 		t.Fatalf("conflicts = %+v", conflicts)
 	}
+}
+
+func TestNetworkPathCacheServesStaleWhileRefreshing(t *testing.T) {
+	oldRead, oldList := readFirewallSnapshot, listLocalInterfaces
+	t.Cleanup(func() { readFirewallSnapshot, listLocalInterfaces = oldRead, oldList })
+	listLocalInterfaces = func() ([]localInterface, error) { return nil, nil }
+	calls := make(chan struct{}, 4)
+	release := make(chan struct{})
+	state := "first"
+	readFirewallSnapshot = func(context.Context, string, int) (*firewallSnapshot, error) {
+		calls <- struct{}{}
+		if state == "second" {
+			<-release
+		}
+		return &firewallSnapshot{Enabled: true, Rules: []firewallRule{{Name: state, Action: "Block", Enabled: true}}}, nil
+	}
+	var cache networkPathCache
+	if got := cache.get(context.Background(), 9011).firewall.Rules[0].Name; got != "first" {
+		t.Fatalf("first read = %s", got)
+	}
+	<-calls
+	cache.mu.Lock()
+	cache.at = cache.at.Add(-2 * networkPathCacheTTL)
+	cache.mu.Unlock()
+	state = "second"
+	if got := cache.get(context.Background(), 9011).firewall.Rules[0].Name; got != "first" {
+		t.Fatalf("stale read should return the old result at once, got %s", got)
+	}
+	<-calls
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cache.mu.Lock()
+		name := cache.result.firewall.Rules[0].Name
+		cache.mu.Unlock()
+		if name == "second" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("background refresh did not store the new result")
 }
