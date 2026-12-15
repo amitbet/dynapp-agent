@@ -145,16 +145,11 @@ func (s *Server) startLAN(config Config) (func() error, error) {
 		}
 		go s.serveLANSession(session, config, r.Header.Get("Origin"))
 	})
-	udpAddress, err := net.ResolveUDPAddr("udp", config.LANAddress)
+	sockets, err := openLANSockets(config.LANAddress, func(conn net.PacketConn) { _ = server.Serve(conn) })
 	if err != nil {
 		return nil, err
 	}
-	packet, err := net.ListenUDP("udp", udpAddress)
-	if err != nil {
-		return nil, err
-	}
-	go func() { _ = server.Serve(packet) }()
-	return func() error { _ = packet.Close(); return server.Close() }, nil
+	return func() error { sockets.close(); return server.Close() }, nil
 }
 
 func (s *Server) serveLANSession(session *webtransport.Session, config Config, requestOrigin string) {
