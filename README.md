@@ -139,7 +139,8 @@ and network details:
 | `shellagent/assoc` | File associations and hosted-app open |
 | `shellagent/desktop` | Tray, hotkeys, screen capture, native drop targets, file-promise, Chromium PWA |
 | `shellagent/apphost` | Node runtime, source snapshots, runnable zips |
-| `shellagent/hosted` | Hosted DynApp servers: install store, QuickJS and Wasm sandboxes, host APIs, loopback HTTP |
+| `shellagent/hosted` | Hosted DynApp servers: install store, QuickJS and Wasm sandboxes, host APIs, loopback and public HTTP, media tools |
+| `shellagent/imaging` | Image decode, orientation, resize and encode (pure Go, optional TurboJPEG) |
 | `wasmserver/`, `wasmserver-rust/` | SDKs for hosted servers written in Go and Rust (Wasm ABI v1) |
 | `internal/agentutil` | Shared argument and path helpers |
 
@@ -653,6 +654,15 @@ JavaScript budget. Request handlers see `ctx.user.authTime` and
 `ctx.user.amr` when the caller's identity token carries Dyner's step-up
 `auth_time`/`amr` claims (`serverkit.Identity.AuthTime`/`AMR` for Go
 servers).
+
+From 0.1.138 a server can also open a public HTTP listener for clients it
+authenticates itself (`server.http`, optionally on the LAN, with
+WebSockets), serve static web assets from zip archives (`server.assets`),
+read owner-chosen folders (`server.files`), run host ffprobe/ffmpeg
+including progressive and HLS transcodes (`server.media`), resize images
+on the host (`image.resize`, with an optional bundled TurboJPEG), and
+return file, blob, asset or transcode bodies that the agent streams with
+Range support.
 
 See [docs/hosted-servers.md](docs/hosted-servers.md) for the sandbox API,
 the sealed-value format, limits, the HTTP surface and the extension points for secret scanning and the

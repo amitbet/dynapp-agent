@@ -78,3 +78,26 @@ its blob. Use `encoded, err := wasmserver.Blobs.GetBase64(key)` and return
 `&wasmserver.Response{Status: 200, BodyBase64: encoded}` with the appropriate
 headers. Handle errors and a nil result (missing blob) first. This uses the
 existing server.blobs permission and keeps the encoded bytes intact.
+
+## Public HTTP, media folders and streamed bodies (agent 0.1.138+)
+
+See section 4c of the hosted contract for the manifest (`server.http`,
+`server.assets`, `server.files`, `server.media`) and limits.
+
+- `ctx.Public` is true on the public listener; `ctx.User` is nil there
+  unless the client sent a DynApp token. `req.QueryAll`, `req.RemoteAddr`,
+  `req.Scheme` and `req.Host` are set, and `authorization`/`cookie` headers
+  pass through so the server can authenticate its own clients.
+- `FS.Roots/List/Stat/Read` read the owner's folders (`server.files`).
+- `Media.Probe/ExtractImage/ExtractSubtitle/StopTranscode` run host
+  ffprobe/ffmpeg (`server.media`); code `Unavailable` without them.
+- `Image.Info/Resize` decode and scale on the host.
+- Return `&wasmserver.Response{File: &wasmserver.FileBody{Path: p}}` (or
+  `Blob`, `Asset`, `Transcode`) and the agent streams the body with Range.
+  `Transcode` takes typed fields only; the agent builds the ffmpeg command.
+- Set `Server.WebSocket` for paths in `server.http.websocket`; reply
+  `&WSReply{Accept: true}` to an `open` event, and call `WS.Send/Close/List`
+  from any call.
+
+[testdata/mediaguest](testdata/mediaguest/main.go) uses these helpers; the
+agent's tests build and run it.

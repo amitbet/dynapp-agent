@@ -281,6 +281,11 @@ Secret spans are UTF-16 code-unit offsets in both runtimes.
 Both SDKs run handlers natively for unit tests (`wasmserver.TestHost` /
 `host::set_test_host`).
 
+Both also cover the public-HTTP and media surface below: Go `FS`, `Media`,
+`Image`, `WS`, `Response.File/Blob/Asset/Transcode`, `Server.WebSocket`;
+Rust `host::fs`, `host::media`, `host::image`, `host::ws`,
+`Response::file/blob/asset/transcode`, `Server::websocket`.
+
 ## HTTP surface
 
 On `127.0.0.1:<port>`:
@@ -294,7 +299,11 @@ On `127.0.0.1:<port>`:
   handler with the user in `hosted.AssistantIdentityFrom(ctx)`; 501 without
   an assistant runtime.
 - Everything else: serverkit `Middleware` (server-scoped token, `api` among
-  `provides`), then `server.handle(req, ctx)`.
+  `provides`), then `server.assets` mounts, then `server.handle(req, ctx)`.
+
+A server with `server.http` also gets a public listener with the same
+well-known, health and MCP routes and no serverkit authentication for the
+rest (see "Public HTTP, media folders and host-streamed bodies").
 
 `req = {method, path, query, headers, body, bodyBase64}` (headers lower-case
 without `authorization`/`cookie`; `audio/*`, `image/*`, `video/*`,
@@ -419,3 +428,50 @@ The hostedServers management RPCs require servers.manage on an owned device. bac
 Archives are private, unencrypted ZIP files under StateDir/hosted-snapshots/owner/app/<sha256>.zip. They include SQLite, committed blobs and assistant sessions and events. They exclude code, logs, configuration, provider resume handles, in-flight downloads and machine identity. Keep them protected and remove old archives when no longer needed. Uninstalling a server leaves its backups in place.
 
 To migrate, install the same server version on the destination, transfer the archive privately into its matching snapshots directory, verify the digest against the source, then restore by ID. Only restore trusted archives. The destination keeps its own signing key, configuration and grants. Select or share that instance separately. Snapshot restore replaces data in full and does not merge concurrent changes.
+
+## Public HTTP, media folders and host-streamed bodies (0.1.138+)
+
+The wire contract is section 4c of the DynApp repository's
+[`docs/hosted-servers.md`](https://github.com/amitbet/dynapp/blob/main/docs/hosted-servers.md).
+Everything is generic: any server that speaks a third-party protocol or
+serves large files can use it. Capability names for `server.requires`:
+`http.public`, `fs.read`, `media.tools`, `media.transcode`, `body.stream`,
+`ws`. `runtimeInfo` also reports `mediaTools` and `imageDecoder`.
+
+Where it lives in `shellagent/hosted`:
+
+| Piece | File |
+| --- | --- |
+| `server.http`, `server.assets`, `server.files`/`server.media` permissions, `paths` config | `manifest_public.go` |
+| Public listener (preferred port, stable fallback `publicPort`, per-address LAN sockets from `Options.LANAddresses`), optional DynApp bearer, public request fields | `public.go`, `server.go` (`serveCall`, `jsRequest`) |
+| Assets: download/extract with the entry, digests in `install.json`, serving from the zip (stored entries by section, deflated ones by a restartable inflater) | `fetch_assets.go`, `assets.go` |
+| `fs.*` with root confinement and symlink resolution | `fsops.go` |
+| `image.info` / `image.resize` | `image_ops.go` → `shellagent/imaging` |
+| `media.*`, ffmpeg/ffprobe discovery | `media_tools.go` |
+| Transcode validation, argument builder, HLS/progressive jobs | `transcode.go` |
+| `file`/`blob`/`asset`/`transcode` response bodies | `stream.go` |
+| WebSockets (`ws` call kind, `ws.*` ops) | `websocket.go` |
+
+Like other host calls, media and image work pauses the call watchdog, so it
+does not count against the 10 s budget; the 3-minute wall clock still
+applies. The agent passes LAN addresses only while its own LAN listener is
+on (`ListenerMode` `lan`); otherwise the public listener is loopback-only.
+
+### Image resizing and TurboJPEG
+
+`shellagent/imaging` is a reusable package (`imaging.Resize`,
+`imaging.Info`). The pure-Go path always works: it checks the pixel limit
+from the header, decodes JPEG/PNG/GIF/WebP/BMP, scales with CatmullRom
+before applying EXIF orientation, composites alpha over white for JPEG,
+and falls back from WebP output to JPEG. For JPEG sources it uses
+libjpeg-turbo through purego (no cgo) when `libturbojpeg.dylib`,
+`libturbojpeg.so` or `turbojpeg.dll` sits beside the agent executable; it
+never loads one from `PATH` or the working directory. It picks the
+smallest DCT scale at least as large as the target, then does the final
+resize and encodes with `tjCompress2`. CMYK/YCCK, any warning other than
+"Invalid SOS parameters for sequential JPEG", a working set over 192 MiB,
+or any other failure fall back to Go. A 12 MP JPEG to 480×360 takes about
+277 ms in Go and 12.5 ms with TurboJPEG on an Apple-silicon Mac
+(`go test -bench . ./shellagent/imaging`; the TurboJPEG tests and
+benchmark use a Homebrew or `DYNAPP_TURBOJPEG` copy and skip without one).
+Release packages do not bundle the library yet.

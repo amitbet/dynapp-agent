@@ -50,3 +50,14 @@ cp target/wasm32-wasip1/release/<crate>.wasm content/server.wasm
 Unit-test natively with `host::set_test_host` and `dispatch_with`.
 [examples/items.rs](examples/items.rs) is a complete server that the
 agent's tests build and run.
+
+## Public HTTP, media folders and streamed bodies (agent 0.1.138+)
+
+See section 4c of the hosted contract for the manifest and limits.
+`Context.public`, `Request.query_all`, `remote_addr`, `scheme` and `host`
+describe public requests (`ctx.user` is `None` without a DynApp token).
+`host::fs`, `host::media`, `host::image` and `host::ws` wrap the host ops.
+Return `Response::file(path)`, `Response::blob(key)`,
+`Response::asset(archive, path)` or `Response::transcode(TranscodeBody {..})`
+to let the agent stream the body. Implement `Server::websocket` and return
+`true` from `websocket_enabled` to handle WebSocket events.
