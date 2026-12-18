@@ -289,7 +289,10 @@ func run(kind string, input json.RawMessage) (any, error) {
 	}
 	switch kind {
 	case "check":
-		shape := map[string]any{"handle": server.Handle != nil, "assistant": server.Assistant != nil, "websocket": server.WebSocket != nil}
+		shape := map[string]any{"handle": server.Handle != nil, "assistant": server.Assistant != nil}
+		if server.WebSocket != nil {
+			shape["websocket"] = true
+		}
 		if len(server.Features) > 0 {
 			shape["features"] = server.Features
 		}
