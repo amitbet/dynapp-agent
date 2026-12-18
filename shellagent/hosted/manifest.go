@@ -23,6 +23,12 @@ const (
 	PermJobs    = "server.jobs"
 	PermSubmit  = "server.agent.submit"
 	PermNet     = "server.net"
+	// PermHTTP opens a public, self-authenticated listener (server.http).
+	PermHTTP = "server.http"
+	// PermFiles grants read-only access to owner-chosen folders.
+	PermFiles = "server.files"
+	// PermMedia runs host ffprobe/ffmpeg on files under server.files roots.
+	PermMedia = "server.media"
 )
 
 const (
@@ -50,6 +56,11 @@ type Permission struct {
 	QuotaMB    int      `json:"quotaMB,omitempty"`
 	Providers  []string `json:"providers,omitempty"`
 	Connect    []string `json:"connect,omitempty"`
+	// ConfigKey (server.files) names the `paths` config entry that lists
+	// the owner-approved folders.
+	ConfigKey string `json:"configKey,omitempty"`
+	// Transcode (server.media) also allows transcode responses.
+	Transcode bool `json:"transcode,omitempty"`
 }
 
 // ConfigField is one entry of server.config.
@@ -75,6 +86,10 @@ type Spec struct {
 	Apps        []string      `json:"apps"`
 	Permissions []Permission  `json:"permissions"`
 	Config      []ConfigField `json:"config"`
+	// HTTP is the public listener (server.http); nil without one.
+	HTTP *HTTPSpec `json:"http,omitempty"`
+	// Assets are zip archives served straight from disk.
+	Assets []AssetSpec `json:"assets,omitempty"`
 }
 
 // Has reports whether the server declares permission.
@@ -269,6 +284,9 @@ func ParseSpec(block any) (*Spec, error) {
 	if spec.Has(PermSubmit) && !spec.Has(PermAgent) {
 		return nil, errors.New("server.agent.submit requires server.agent")
 	}
+	if err := spec.parsePublic(raw); err != nil {
+		return nil, err
+	}
 	if err := spec.requirements(raw); err != nil {
 		return nil, err
 	}
@@ -301,7 +319,7 @@ func parsePermission(item any) (Permission, error) {
 	}
 	p := Permission{Permission: strings.TrimSpace(stringOf(object["permission"])), Reason: strings.TrimSpace(stringOf(object["reason"]))}
 	switch p.Permission {
-	case PermStore, PermBlobs, PermSecrets, PermAgent, PermNet, PermJobs, PermSubmit:
+	case PermStore, PermBlobs, PermSecrets, PermAgent, PermNet, PermJobs, PermSubmit, PermHTTP, PermFiles, PermMedia:
 	default:
 		return Permission{}, fmt.Errorf("server.permissions has an unknown permission %q", p.Permission)
 	}
@@ -354,6 +372,23 @@ func parsePermission(item any) (Permission, error) {
 		}
 		p.Connect = entries
 	}
+	if value, present := object["configKey"]; present && value != nil || p.Permission == PermFiles {
+		key, _ := value.(string)
+		if p.Permission != PermFiles {
+			return Permission{}, errors.New("configKey is allowed only on server.files")
+		}
+		if !configKeyPattern.MatchString(key) {
+			return Permission{}, errors.New("server.files must name its paths config entry in configKey")
+		}
+		p.ConfigKey = key
+	}
+	if value, present := object["transcode"]; present && value != nil {
+		flag, ok := value.(bool)
+		if p.Permission != PermMedia || !ok {
+			return Permission{}, errors.New("transcode is allowed only on server.media and must be true or false")
+		}
+		p.Transcode = flag
+	}
 	return p, nil
 }
 
@@ -378,7 +413,7 @@ func parseConfigField(item any) (ConfigField, error) {
 		return ConfigField{}, fmt.Errorf("server.config %s help is longer than 400 characters", field.Key)
 	}
 	switch field.Type {
-	case "string", "number", "boolean", "secret":
+	case "string", "number", "boolean", "secret", "paths":
 		if value, present := object["values"]; present && value != nil {
 			return ConfigField{}, fmt.Errorf("server.config %s: values is allowed only on enum fields", field.Key)
 		}
@@ -463,6 +498,8 @@ func (field ConfigField) normalize(value any) (any, error) {
 			}
 		}
 		return nil, errors.New("must be one of the listed values")
+	case "paths":
+		return normalizePaths(value)
 	}
 	return nil, errors.New("unknown type")
 }
@@ -508,6 +545,9 @@ func (s *Spec) covers(next *Spec) bool {
 				return false
 			}
 		}
+		if p.Transcode && !old.Transcode || p.ConfigKey != old.ConfigKey {
+			return false
+		}
 	}
-	return true
+	return s.coversPublic(next)
 }

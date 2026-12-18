@@ -66,6 +66,8 @@ func effectiveConfig(schema []ConfigField, stored map[string]any) map[string]any
 				result[field.Key] = float64(0)
 			case "enum":
 				result[field.Key] = field.Values[0]
+			case "paths":
+				result[field.Key] = []string{}
 			}
 		}
 	}
