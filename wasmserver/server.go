@@ -38,6 +38,15 @@ type Request struct {
 	Headers    map[string]string `json:"headers"`
 	Body       *string           `json:"body"`
 	BodyBase64 *string           `json:"bodyBase64"`
+	// QueryAll holds every value of repeated query parameters (public
+	// HTTP servers only; Query keeps the first value).
+	QueryAll map[string][]string `json:"queryAll,omitempty"`
+	// RemoteAddr is the client's address (public HTTP servers only).
+	RemoteAddr string `json:"remoteAddr,omitempty"`
+	// Scheme and Host describe how the client reached the server, for
+	// building absolute URLs (public HTTP servers only).
+	Scheme string `json:"scheme,omitempty"`
+	Host   string `json:"host,omitempty"`
 }
 
 // Bytes returns the request body, decoding BodyBase64 when needed.
@@ -91,9 +100,14 @@ type Turn struct {
 	ImageID    string          `json:"imageId"`
 }
 type Context struct {
-	Turn      *Turn  `json:"turn,omitempty"`
-	User      *User  `json:"user"`
-	API       string `json:"api"`
+	Turn *Turn `json:"turn,omitempty"`
+	// User is nil on a public (server.http with auth "self") request that
+	// carries no DynApp token.
+	User *User  `json:"user"`
+	API  string `json:"api"`
+	// Public is true for requests that arrived on a self-authenticated
+	// public listener (server.http).
+	Public    bool   `json:"public,omitempty"`
 	RequestID string `json:"requestId"`
 }
 
@@ -117,6 +131,13 @@ type Response struct {
 	JSON       any               `json:"json,omitempty"`
 	Body       *string           `json:"body,omitempty"`
 	BodyBase64 *string           `json:"bodyBase64,omitempty"`
+	// File, Blob, Asset and Transcode ask the host to stream the body
+	// itself (with Range support where it applies) instead of passing it
+	// through the sandbox. Set at most one, and no JSON/Body/BodyBase64.
+	File      *FileBody      `json:"file,omitempty"`
+	Blob      *BlobBody      `json:"blob,omitempty"`
+	Asset     *AssetBody     `json:"asset,omitempty"`
+	Transcode *TranscodeBody `json:"transcode,omitempty"`
 }
 
 // JSON returns a JSON response.
@@ -147,6 +168,9 @@ type Server struct {
 	OnStart func(ctx *HookContext) error
 	// Assistant is required when app.json declares server.agent.
 	Assistant *Assistant
+	// WebSocket handles connections on the paths listed in app.json
+	// server.http.websocket. Optional.
+	WebSocket func(event *WSEvent) (*WSReply, error)
 }
 
 // Assistant describes the MCP tools a coding agent may use.
@@ -265,7 +289,7 @@ func run(kind string, input json.RawMessage) (any, error) {
 	}
 	switch kind {
 	case "check":
-		shape := map[string]any{"handle": server.Handle != nil, "assistant": server.Assistant != nil}
+		shape := map[string]any{"handle": server.Handle != nil, "assistant": server.Assistant != nil, "websocket": server.WebSocket != nil}
 		if len(server.Features) > 0 {
 			shape["features"] = server.Features
 		}
@@ -289,6 +313,22 @@ func run(kind string, input json.RawMessage) (any, error) {
 			return nil, &Error{Code: "NoResponse", Message: "Handle returned no response"}
 		}
 		return response, nil
+	case "ws":
+		if server.WebSocket == nil {
+			return nil, &Error{Code: "NoHandler", Message: "Server.WebSocket is nil"}
+		}
+		var event WSEvent
+		if err := json.Unmarshal(input, &event); err != nil {
+			return nil, &Error{Code: "Internal", Message: "invalid ws input: " + err.Error()}
+		}
+		reply, err := server.WebSocket(&event)
+		if err != nil {
+			return nil, err
+		}
+		if reply == nil {
+			reply = &WSReply{Accept: event.Event == "open"}
+		}
+		return reply, nil
 	case "hook":
 		var args struct {
 			Name string      `json:"name"`

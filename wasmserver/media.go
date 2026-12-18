@@ -1,0 +1,259 @@
+package wasmserver
+
+import "encoding/base64"
+
+// Host-streamed responses, public HTTP, WebSockets, read-only media folders
+// and media tools. See docs/hosted-servers.md section 4c in the DynApp repo.
+
+// FileBody streams a file under one of the server's media roots
+// (server.files). The host answers Range, If-Modified-Since and HEAD.
+type FileBody struct {
+	Path        string `json:"path"`
+	ContentType string `json:"contentType,omitempty"`
+	// Download, when set, sends Content-Disposition: attachment with this name.
+	Download string `json:"download,omitempty"`
+}
+
+// BlobBody streams a server.blobs object with Range support.
+type BlobBody struct {
+	Key         string `json:"key"`
+	ContentType string `json:"contentType,omitempty"`
+}
+
+// AssetBody streams a file from the package's server.assets archives, for
+// example {Archive: "web.zip", Path: "index.html"}.
+type AssetBody struct {
+	Archive string `json:"archive"`
+	Path    string `json:"path"`
+}
+
+// TranscodeBody asks the host to run ffmpeg (server.media with
+// "transcode": true) on a file under a media root and stream the result.
+// Output "progressive" streams one file; "hls" serves one segment of a
+// host-managed HLS job keyed by JobID.
+type TranscodeBody struct {
+	JobID         string  `json:"jobId"`
+	Path          string  `json:"path"`
+	Output        string  `json:"output"`    // "progressive" | "hls"
+	Container     string  `json:"container"` // mp4, mkv, webm, ts, mp3, aac, flac, ogg, opus
+	StartSeconds  float64 `json:"startSeconds,omitempty"`
+	VideoCodec    string  `json:"videoCodec,omitempty"` // copy, h264, hevc, vp9, av1; empty = no video
+	AudioCodec    string  `json:"audioCodec,omitempty"` // copy, aac, mp3, opus, flac, ac3; empty = no audio
+	VideoBitrate  int64   `json:"videoBitrate,omitempty"`
+	AudioBitrate  int64   `json:"audioBitrate,omitempty"`
+	AudioChannels int     `json:"audioChannels,omitempty"`
+	MaxWidth      int     `json:"maxWidth,omitempty"`
+	MaxHeight     int     `json:"maxHeight,omitempty"`
+	MaxFramerate  float64 `json:"maxFramerate,omitempty"`
+	VideoStream   *int    `json:"videoStream,omitempty"` // absolute ffprobe stream index
+	AudioStream   *int    `json:"audioStream,omitempty"`
+	// BurnSubtitle burns this subtitle stream index into the video.
+	BurnSubtitle *int `json:"burnSubtitle,omitempty"`
+	// HLS only.
+	SegmentSeconds float64 `json:"segmentSeconds,omitempty"`
+	SegmentIndex   int     `json:"segmentIndex,omitempty"`
+	SegmentFormat  string  `json:"segmentFormat,omitempty"` // ts | mp4 (fMP4); "init" segment is SegmentIndex -1 for mp4
+}
+
+// WSEvent is one WebSocket event: "open" (Req is set; reply Accept to
+// keep the connection), "message" (Text) or "close".
+type WSEvent struct {
+	Event  string   `json:"event"`
+	ConnID string   `json:"connId"`
+	Req    *Request `json:"req,omitempty"`
+	Text   string   `json:"text,omitempty"`
+}
+
+// WSReply answers a WSEvent. Send is delivered to that connection.
+type WSReply struct {
+	Accept bool     `json:"accept,omitempty"`
+	Send   []string `json:"send,omitempty"`
+}
+
+type wsAPI struct{}
+
+// WS sends to open WebSocket connections from any call (request, job or ws).
+var WS wsAPI
+
+// Send writes one text frame to a connection.
+func (wsAPI) Send(connID, text string) error {
+	return Call("ws.send", map[string]any{"connId": connID, "text": text}, nil)
+}
+
+// Close closes a connection.
+func (wsAPI) Close(connID string, code int) error {
+	return Call("ws.close", map[string]any{"connId": connID, "code": code}, nil)
+}
+
+// List returns the open connection ids.
+func (wsAPI) List() ([]string, error) {
+	var ids []string
+	err := Call("ws.list", map[string]any{}, &ids)
+	return ids, err
+}
+
+// FileInfo describes a file or directory under a media root.
+type FileInfo struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	IsDir   bool   `json:"isDir"`
+	Size    int64  `json:"size"`
+	MtimeMs int64  `json:"mtimeMs"`
+	CtimeMs int64  `json:"ctimeMs"`
+}
+
+// Root is one owner-approved, read-only folder.
+type Root struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+}
+
+type fsAPI struct{}
+
+// FS reads owner-approved media folders (server.files). Paths are absolute
+// host paths; anything outside a root fails with code "PermissionDenied".
+var FS fsAPI
+
+// Roots lists the approved folders.
+func (fsAPI) Roots() ([]Root, error) {
+	var roots []Root
+	err := Call("fs.roots", map[string]any{}, &roots)
+	return roots, err
+}
+
+// List lists a directory.
+func (fsAPI) List(path string) ([]FileInfo, error) {
+	var out struct {
+		Entries []FileInfo `json:"entries"`
+	}
+	err := Call("fs.list", map[string]any{"path": path}, &out)
+	return out.Entries, err
+}
+
+// Stat returns nil when the path does not exist.
+func (fsAPI) Stat(path string) (*FileInfo, error) {
+	var info *FileInfo
+	err := Call("fs.stat", map[string]any{"path": path}, &info)
+	return info, err
+}
+
+// Read reads up to 1 MiB from offset and returns the data and file size.
+func (fsAPI) Read(path string, offset int64, length int) ([]byte, int64, error) {
+	var out struct {
+		Size   int64  `json:"size"`
+		Base64 string `json:"base64"`
+	}
+	if err := Call("fs.read", map[string]any{"path": path, "offset": offset, "length": length}, &out); err != nil {
+		return nil, 0, err
+	}
+	data, err := decodeB64(out.Base64)
+	return data, out.Size, err
+}
+
+type mediaAPI struct{}
+
+// Media runs host media tools on files under a media root (server.media).
+var Media mediaAPI
+
+// Probe returns ffprobe's JSON (-show_format -show_streams -show_chapters)
+// as raw JSON. Code "Unavailable" when ffprobe is not installed.
+func (mediaAPI) Probe(path string) ([]byte, error) {
+	var raw rawJSON
+	err := Call("media.probe", map[string]any{"path": path}, &raw)
+	return raw, err
+}
+
+// ExtractImage grabs a JPEG frame at atSeconds (or an attached picture when
+// stream >= 0), scaled to maxWidth.
+func (mediaAPI) ExtractImage(path string, atSeconds float64, stream int, maxWidth int) ([]byte, error) {
+	var out struct {
+		Base64 string `json:"base64"`
+	}
+	if err := Call("media.extractImage", map[string]any{"path": path, "atSeconds": atSeconds, "stream": stream, "maxWidth": maxWidth}, &out); err != nil {
+		return nil, err
+	}
+	return decodeB64(out.Base64)
+}
+
+// ExtractSubtitle converts a subtitle stream (or an external subtitle file
+// when stream < 0) to format "vtt", "srt" or "ass".
+func (mediaAPI) ExtractSubtitle(path string, stream int, format string) ([]byte, error) {
+	var out struct {
+		Base64 string `json:"base64"`
+	}
+	if err := Call("media.extractSubtitle", map[string]any{"path": path, "stream": stream, "format": format}, &out); err != nil {
+		return nil, err
+	}
+	return decodeB64(out.Base64)
+}
+
+// StopTranscode ends a host transcode job.
+func (mediaAPI) StopTranscode(jobID string) error {
+	return Call("media.stopTranscode", map[string]any{"jobId": jobID}, nil)
+}
+
+// ImageSource names an image by media path, blob key or inline bytes.
+type ImageSource struct {
+	Path   string `json:"path,omitempty"`
+	Blob   string `json:"blob,omitempty"`
+	Base64 string `json:"base64,omitempty"`
+}
+
+// ImageResult is a resized image.
+type ImageResult struct {
+	Data   []byte
+	Width  int
+	Height int
+	Mime   string
+}
+
+type imageAPI struct{}
+
+// Image decodes, resizes and encodes images on the host (no permission
+// beyond access to the source).
+var Image imageAPI
+
+// Resize scales to fit within maxWidth x maxHeight (0 = unbounded) and
+// encodes format "jpeg", "png" or "webp" (webp may fall back to jpeg).
+func (imageAPI) Resize(src ImageSource, maxWidth, maxHeight, quality int, format string) (*ImageResult, error) {
+	var out struct {
+		Base64 string `json:"base64"`
+		Width  int    `json:"width"`
+		Height int    `json:"height"`
+		Mime   string `json:"mime"`
+	}
+	if err := Call("image.resize", map[string]any{"source": src, "maxWidth": maxWidth, "maxHeight": maxHeight, "quality": quality, "format": format}, &out); err != nil {
+		return nil, err
+	}
+	data, err := decodeB64(out.Base64)
+	if err != nil {
+		return nil, err
+	}
+	return &ImageResult{Data: data, Width: out.Width, Height: out.Height, Mime: out.Mime}, nil
+}
+
+// Info returns an image's size without decoding pixels on the guest.
+func (imageAPI) Info(src ImageSource) (width, height int, mime string, err error) {
+	var out struct {
+		Width  int    `json:"width"`
+		Height int    `json:"height"`
+		Mime   string `json:"mime"`
+	}
+	err = Call("image.info", map[string]any{"source": src}, &out)
+	return out.Width, out.Height, out.Mime, err
+}
+
+type rawJSON []byte
+
+func (r *rawJSON) UnmarshalJSON(data []byte) error {
+	*r = append((*r)[:0], data...)
+	return nil
+}
+
+func decodeB64(s string) ([]byte, error) {
+	data, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, &Error{Code: "Internal", Message: "invalid base64 from host: " + err.Error()}
+	}
+	return data, nil
+}
