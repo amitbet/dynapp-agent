@@ -1,0 +1,201 @@
+// Package imaging decodes, orients, scales and encodes images for agent
+// features (hosted servers' image.resize, thumbnails). It always works in
+// pure Go; for JPEG sources it uses TurboJPEG's scaled DCT decode and its
+// encoder when an application-owned libturbojpeg sits beside the agent
+// executable, falling back to Go on any failure.
+package imaging
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	_ "image/gif" // decoders
+	"image/jpeg"
+	"image/png"
+
+	_ "golang.org/x/image/bmp"
+	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
+)
+
+const (
+	// DefaultMaxPixels bounds the decoded source (checked from the header
+	// before decoding).
+	DefaultMaxPixels = 40_000_000
+	// MaxInputBytes bounds the encoded source.
+	MaxInputBytes = 128 << 20
+	maxDimension  = 16384
+)
+
+var (
+	// ErrUnsupported means the data is not a supported image.
+	ErrUnsupported = errors.New("not a supported image")
+	// ErrTooLarge means the source exceeds the byte or pixel limit.
+	ErrTooLarge = errors.New("the image is too large")
+	// ErrInvalid means the options are out of range.
+	ErrInvalid = errors.New("invalid image options")
+)
+
+// Options describe a resize. A zero bound is unbounded; images are never
+// enlarged.
+type Options struct {
+	MaxWidth, MaxHeight int
+	// Quality is the JPEG quality, 1 to 100 (0 = 85).
+	Quality int
+	// Format is "jpeg" (default), "png" or "webp". There is no pure-Go WebP
+	// encoder, so "webp" produces JPEG; Result.Mime says which.
+	Format string
+	// MaxPixels overrides DefaultMaxPixels.
+	MaxPixels int64
+}
+
+// Result is an encoded image.
+type Result struct {
+	Data          []byte
+	Width, Height int
+	Mime          string
+	// Decoder is "turbojpeg" or "go".
+	Decoder string
+}
+
+var mimes = map[string]string{"jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp"}
+
+// Info returns the displayed size (after EXIF orientation) and MIME type
+// without decoding pixels.
+func Info(data []byte) (width, height int, mime string, err error) {
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return 0, 0, "", fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+	width, height = config.Width, config.Height
+	if format == "jpeg" && swapsAxes(JPEGOrientation(data)) {
+		width, height = height, width
+	}
+	return width, height, mimes[format], nil
+}
+
+// Native reports the JPEG fast path in use: "turbojpeg" or "go".
+func Native() string {
+	if defaultTurboJPEG() != nil {
+		return "turbojpeg"
+	}
+	return "go"
+}
+
+// Resize decodes data, applies EXIF orientation, scales it to fit the
+// bounds and encodes it.
+func Resize(ctx context.Context, data []byte, options Options) (*Result, error) {
+	if options.Quality == 0 {
+		options.Quality = 85
+	}
+	if options.MaxPixels <= 0 {
+		options.MaxPixels = DefaultMaxPixels
+	}
+	switch {
+	case options.MaxWidth < 0 || options.MaxWidth > maxDimension || options.MaxHeight < 0 || options.MaxHeight > maxDimension:
+		return nil, fmt.Errorf("%w: bounds must be 0 to %d", ErrInvalid, maxDimension)
+	case options.Quality < 1 || options.Quality > 100:
+		return nil, fmt.Errorf("%w: quality must be 1 to 100", ErrInvalid)
+	case options.Format != "" && options.Format != "jpeg" && options.Format != "png" && options.Format != "webp":
+		return nil, fmt.Errorf(`%w: format must be "jpeg", "png" or "webp"`, ErrInvalid)
+	}
+	if len(data) > MaxInputBytes {
+		return nil, ErrTooLarge
+	}
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+	if config.Width < 1 || config.Height < 1 || int64(config.Width) > options.MaxPixels/int64(config.Height) {
+		return nil, ErrTooLarge
+	}
+	orientation := 1
+	if format == "jpeg" {
+		orientation = JPEGOrientation(data)
+	}
+	outputJPEG := options.Format != "png"
+	if format == "jpeg" {
+		if lib := defaultTurboJPEG(); lib != nil {
+			if result, err := lib.resize(ctx, data, orientation, options, outputJPEG); err == nil {
+				return result, nil
+			}
+		}
+	}
+	return resizeGo(ctx, data, orientation, options, outputJPEG)
+}
+
+// resizeGo is the always-available pure-Go path.
+func resizeGo(ctx context.Context, data []byte, orientation int, options Options, outputJPEG bool) (*Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	source, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+	scaled := fit(source, orientation, options.MaxWidth, options.MaxHeight, outputJPEG)
+	oriented := Orient(scaled, orientation)
+	encoded, mime, err := encodeGo(oriented, options.Quality, outputJPEG)
+	if err != nil {
+		return nil, err
+	}
+	bounds := oriented.Bounds()
+	return &Result{Data: encoded, Width: bounds.Dx(), Height: bounds.Dy(), Mime: mime, Decoder: "go"}, nil
+}
+
+func encodeGo(img image.Image, quality int, outputJPEG bool) ([]byte, string, error) {
+	var out bytes.Buffer
+	if outputJPEG {
+		if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: quality}); err != nil {
+			return nil, "", err
+		}
+		return out.Bytes(), "image/jpeg", nil
+	}
+	if err := png.Encode(&out, img); err != nil {
+		return nil, "", err
+	}
+	return out.Bytes(), "image/png", nil
+}
+
+func swapsAxes(orientation int) bool { return orientation >= 5 && orientation <= 8 }
+
+// FitWithin scales width x height down (never up) to fit the bounds; a
+// zero bound is unbounded.
+func FitWithin(width, height, maxWidth, maxHeight int) (int, int) {
+	scale := 1.0
+	if maxWidth > 0 && width > maxWidth {
+		scale = float64(maxWidth) / float64(width)
+	}
+	if maxHeight > 0 && float64(height)*scale > float64(maxHeight) {
+		scale = float64(maxHeight) / float64(height)
+	}
+	if scale >= 1 {
+		return width, height
+	}
+	return max(1, int(float64(width)*scale+0.5)), max(1, int(float64(height)*scale+0.5))
+}
+
+// fit scales src (still in stored orientation) so that, once oriented, it
+// fits maxWidth x maxHeight. Scaling before rotating keeps the transform
+// cheap. For JPEG output, transparency is composited over white.
+func fit(src image.Image, orientation, maxWidth, maxHeight int, opaque bool) *image.NRGBA {
+	if swapsAxes(orientation) {
+		maxWidth, maxHeight = maxHeight, maxWidth
+	}
+	bounds := src.Bounds()
+	width, height := FitWithin(bounds.Dx(), bounds.Dy(), maxWidth, maxHeight)
+	target := image.NewNRGBA(image.Rect(0, 0, width, height))
+	op := draw.Src
+	if opaque {
+		draw.Draw(target, target.Bounds(), image.White, image.Point{}, draw.Src)
+		op = draw.Over
+	}
+	if width == bounds.Dx() && height == bounds.Dy() {
+		draw.Draw(target, target.Bounds(), src, bounds.Min, op)
+	} else {
+		draw.CatmullRom.Scale(target, target.Bounds(), src, bounds, op, nil)
+	}
+	return target
+}

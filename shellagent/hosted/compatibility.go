@@ -1,6 +1,8 @@
 package hosted
 
 import (
+	"github.com/amitbet/dynapp-agent/shellagent/imaging"
+
 	"fmt"
 	"regexp"
 	"slices"
@@ -57,6 +59,9 @@ type RuntimeInfo struct {
 	// MediaTools reports whether ffmpeg and ffprobe were found. media.*
 	// ops fail with code Unavailable without them.
 	MediaTools bool `json:"mediaTools"`
+	// ImageDecoder is "turbojpeg" when libturbojpeg ships beside the agent
+	// (fast JPEG image.resize), else "go".
+	ImageDecoder string `json:"imageDecoder"`
 }
 
 // Runtime support is distinct from permissions granted to an individual install.
@@ -71,7 +76,7 @@ func (m *Manager) RuntimeInfo() RuntimeInfo {
 		names = append(names, PermSecrets)
 	}
 	slices.Sort(names)
-	return RuntimeInfo{AgentVersion: m.opts.AgentVersion, Capabilities: names, MediaTools: mediaToolsFound(nil)}
+	return RuntimeInfo{AgentVersion: m.opts.AgentVersion, Capabilities: names, MediaTools: mediaToolsFound(nil), ImageDecoder: imaging.Native()}
 }
 func versionParts(v string) []int {
 	var result []int

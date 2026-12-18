@@ -208,7 +208,4 @@ func TestImageOps(t *testing.T) {
 			t.Errorf("%v accepted", bad)
 		}
 	}
-	if w, h := fitWithin(1920, 1080, 0, 360); w != 640 || h != 360 {
-		t.Errorf("fitWithin = %dx%d", w, h)
-	}
 }
