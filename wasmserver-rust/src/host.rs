@@ -201,3 +201,164 @@ pub fn log(level: &str, message: &str) {
 pub fn uuid() -> Result<String, Error> {
     call("uuid", &json!({}))
 }
+
+/// Read-only access to the owner's folders (`server.files`). Paths are
+/// absolute host paths; anything outside a root fails with code
+/// `PermissionDenied`.
+pub mod fs {
+    use super::*;
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub struct FileInfo {
+        pub name: String,
+        pub path: String,
+        pub is_dir: bool,
+        pub size: i64,
+        pub mtime_ms: i64,
+        pub ctime_ms: i64,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(default)]
+    pub struct Root {
+        pub path: String,
+        pub name: String,
+    }
+
+    pub fn roots() -> Result<Vec<Root>, Error> {
+        let roots: Option<Vec<Root>> = call("fs.roots", &json!({}))?;
+        Ok(roots.unwrap_or_default())
+    }
+
+    /// Lists a folder (at most 10 000 entries, hidden files included).
+    pub fn list(path: &str) -> Result<Vec<FileInfo>, Error> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Out {
+            entries: Vec<FileInfo>,
+        }
+        let out: Option<Out> = call("fs.list", &json!({ "path": path }))?;
+        Ok(out.unwrap_or_default().entries)
+    }
+
+    /// `None` when the path does not exist.
+    pub fn stat(path: &str) -> Result<Option<FileInfo>, Error> {
+        call("fs.stat", &json!({ "path": path }))
+    }
+
+    /// Reads up to 1 MiB from `offset`; returns the data and the file size.
+    pub fn read(path: &str, offset: i64, length: usize) -> Result<(Vec<u8>, i64), Error> {
+        #[derive(Deserialize)]
+        struct Out {
+            size: i64,
+            base64: String,
+        }
+        let out: Out = call("fs.read", &json!({ "path": path, "offset": offset, "length": length }))?;
+        let data = base64::decode(&out.base64).ok_or_else(|| Error::coded("Internal", "invalid base64 from host"))?;
+        Ok((data, out.size))
+    }
+}
+
+fn decode_base64_field(value: Value) -> Result<Vec<u8>, Error> {
+    let text = value.get("base64").and_then(Value::as_str).unwrap_or_default();
+    base64::decode(text).ok_or_else(|| Error::coded("Internal", "invalid base64 from host"))
+}
+
+/// Host ffprobe/ffmpeg on files under a media root (`server.media`). Code
+/// `Unavailable` when the tools are not installed.
+pub mod media {
+    use super::*;
+
+    /// ffprobe JSON (`-show_format -show_streams -show_chapters`).
+    pub fn probe(path: &str) -> Result<Value, Error> {
+        call("media.probe", &json!({ "path": path }))
+    }
+
+    /// A JPEG frame at `at_seconds`, or the attached picture `stream` when
+    /// it is >= 0, scaled to `max_width` (0 = original).
+    pub fn extract_image(path: &str, at_seconds: f64, stream: i64, max_width: i64) -> Result<Vec<u8>, Error> {
+        decode_base64_field(call("media.extractImage", &json!({ "path": path, "atSeconds": at_seconds, "stream": stream, "maxWidth": max_width }))?)
+    }
+
+    /// Converts subtitle `stream` (or the external file at `path` when
+    /// `stream` < 0) to "vtt", "srt" or "ass".
+    pub fn extract_subtitle(path: &str, stream: i64, format: &str) -> Result<Vec<u8>, Error> {
+        decode_base64_field(call("media.extractSubtitle", &json!({ "path": path, "stream": stream, "format": format }))?)
+    }
+
+    /// Ends a transcode job.
+    pub fn stop_transcode(job_id: &str) -> Result<(), Error> {
+        call::<Value>("media.stopTranscode", &json!({ "jobId": job_id })).map(|_| ())
+    }
+}
+
+/// Host image decoding and scaling (no permission beyond the source's).
+pub mod image {
+    use super::*;
+
+    /// A media path (`server.files`), blob key (`server.blobs`) or bytes.
+    #[derive(Debug, Clone, Default, Serialize)]
+    pub struct Source {
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub path: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub blob: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub base64: String,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(default)]
+    pub struct Info {
+        pub width: i64,
+        pub height: i64,
+        pub mime: String,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct Resized {
+        pub data: Vec<u8>,
+        pub width: i64,
+        pub height: i64,
+        pub mime: String,
+    }
+
+    /// The displayed size (after EXIF orientation) and MIME type.
+    pub fn info(source: &Source) -> Result<Info, Error> {
+        call("image.info", &json!({ "source": source }))
+    }
+
+    /// Scales to fit (0 = unbounded, never enlarged) and encodes "jpeg",
+    /// "png" or "webp" (webp may come back as JPEG; see `mime`).
+    pub fn resize(source: &Source, max_width: i64, max_height: i64, quality: i64, format: &str) -> Result<Resized, Error> {
+        let out: Value = call("image.resize", &json!({ "source": source, "maxWidth": max_width, "maxHeight": max_height, "quality": quality, "format": format }))?;
+        Ok(Resized {
+            width: out.get("width").and_then(Value::as_i64).unwrap_or_default(),
+            height: out.get("height").and_then(Value::as_i64).unwrap_or_default(),
+            mime: out.get("mime").and_then(Value::as_str).unwrap_or_default().to_string(),
+            data: decode_base64_field(out)?,
+        })
+    }
+}
+
+/// Open WebSocket connections on the public listener (`server.http`).
+/// Usable from any call, including jobs.
+pub mod ws {
+    use super::*;
+
+    pub fn send(conn_id: &str, text: &str) -> Result<(), Error> {
+        call::<Value>("ws.send", &json!({ "connId": conn_id, "text": text })).map(|_| ())
+    }
+
+    /// `code` is 1000 or 3000–4999 (0 = 1000).
+    pub fn close(conn_id: &str, code: u16) -> Result<(), Error> {
+        let args = if code == 0 { json!({ "connId": conn_id }) } else { json!({ "connId": conn_id, "code": code }) };
+        call::<Value>("ws.close", &args).map(|_| ())
+    }
+
+    pub fn list() -> Result<Vec<String>, Error> {
+        let ids: Option<Vec<String>> = call("ws.list", &json!({}))?;
+        Ok(ids.unwrap_or_default())
+    }
+}

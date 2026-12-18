@@ -51,6 +51,13 @@ pub struct Request {
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
     pub body_base64: Option<String>,
+    /// Every value of repeated query keys (public HTTP servers only).
+    pub query_all: HashMap<String, Vec<String>>,
+    /// The client's address (public HTTP servers only).
+    pub remote_addr: String,
+    /// How the client reached the server, for absolute URLs (public only).
+    pub scheme: String,
+    pub host: String,
 }
 
 impl Request {
@@ -90,9 +97,12 @@ pub struct User {
 #[serde(default, rename_all = "camelCase")]
 pub struct Context {
     pub turn: Option<Value>,
+    /// `None` on a public request without a DynApp token.
     pub user: Option<User>,
     pub api: String,
     pub request_id: String,
+    /// True for requests on the public listener (`server.http`).
+    pub public: bool,
 }
 
 impl Context {
@@ -127,6 +137,138 @@ pub struct Response {
     pub body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
+    /// Host-streamed bodies: set at most one, and none of json/body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<AssetBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcode: Option<TranscodeBody>,
+}
+
+/// Streams a file under a `server.files` root (Range, HEAD, ETag).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileBody {
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub content_type: String,
+    /// Sends `Content-Disposition: attachment` with this file name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub download: String,
+}
+
+/// Streams a `server.blobs` object with Range support.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobBody {
+    pub key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub content_type: String,
+}
+
+/// Streams a file from a `server.assets` archive.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AssetBody {
+    pub archive: String,
+    pub path: String,
+}
+
+/// Runs host ffmpeg (`server.media` with `"transcode": true`). The host
+/// builds every ffmpeg argument from these validated fields.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscodeBody {
+    pub job_id: String,
+    pub path: String,
+    /// "progressive" or "hls".
+    pub output: String,
+    /// mp4, mkv, webm, ts, mp3, aac, flac, ogg or opus.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub container: String,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub start_seconds: f64,
+    /// copy, h264, hevc, vp9 or av1; empty = no video.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub video_codec: String,
+    /// copy, aac, mp3, opus, flac or ac3; empty = no audio.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub audio_codec: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub video_bitrate: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub audio_bitrate: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub audio_channels: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub max_width: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub max_height: i64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub max_framerate: f64,
+    /// Absolute ffprobe stream indexes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_stream: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_stream: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_subtitle: Option<i64>,
+    /// HLS only.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub segment_seconds: f64,
+    /// -1 is the fMP4 init segment.
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub segment_index: i64,
+    /// "ts" or "mp4".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub segment_format: String,
+}
+
+fn is_zero_i64(value: &i64) -> bool { *value == 0 }
+fn is_zero_f64(value: &f64) -> bool { *value == 0.0 }
+
+/// One WebSocket event: "open" (`req` is set; accept to keep it),
+/// "message" (`text`) or "close".
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WsEvent {
+    pub event: String,
+    pub conn_id: String,
+    pub req: Option<Request>,
+    pub text: String,
+    pub ctx: Option<Context>,
+}
+
+/// Answers a [`WsEvent`]; `send` goes to that connection.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WsReply {
+    pub accept: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub send: Vec<String>,
+}
+
+impl Response {
+    /// Streams a file under a media root.
+    pub fn file(path: impl Into<String>) -> Response {
+        Response { file: Some(FileBody { path: path.into(), ..Default::default() }), ..Default::default() }
+    }
+
+    /// Streams a blob.
+    pub fn blob(key: impl Into<String>) -> Response {
+        Response { blob: Some(BlobBody { key: key.into(), ..Default::default() }), ..Default::default() }
+    }
+
+    /// Streams a file from an assets archive.
+    pub fn asset(archive: impl Into<String>, path: impl Into<String>) -> Response {
+        Response { asset: Some(AssetBody { archive: archive.into(), path: path.into() }), ..Default::default() }
+    }
+
+    /// Streams a host transcode.
+    pub fn transcode(body: TranscodeBody) -> Response {
+        Response { transcode: Some(body), ..Default::default() }
+    }
 }
 
 impl Response {
@@ -233,6 +375,18 @@ pub trait Server {
         Ok(())
     }
 
+    /// Whether [`Server::websocket`] is implemented (paths in app.json
+    /// `server.http.websocket`).
+    fn websocket_enabled(&self) -> bool {
+        false
+    }
+
+    /// Handles WebSocket events. `Ok(None)` accepts an open and does
+    /// nothing for other events.
+    fn websocket(&mut self, _event: WsEvent) -> Result<Option<WsReply>, Error> {
+        Err(Error::coded("NoHandler", "this server does not handle WebSockets"))
+    }
+
     /// The assistant, required when app.json declares `server.agent`.
     fn assistant(&self) -> Option<Assistant> {
         None
@@ -298,8 +452,15 @@ fn run(server: &mut dyn Server, input: &[u8]) -> Result<Value, Error> {
             let mut shape = json!({ "handle": true, "assistant": server.assistant().is_some() });
             let features = server.features();
             if features != json!({}) { shape["features"] = features; }
+            if server.websocket_enabled() { shape["websocket"] = json!(true); }
             Ok(shape)
         },
+        "ws" => {
+            let event: WsEvent = input_of(call.input, "ws")?;
+            let open = event.event == "open";
+            let reply = server.websocket(event)?.unwrap_or(WsReply { accept: open, send: vec![] });
+            Ok(serde_json::to_value(reply)?)
+        }
         "handle" => {
             #[derive(Deserialize)]
             struct Args {
