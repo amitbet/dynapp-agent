@@ -55,6 +55,10 @@ type server struct {
 	assistantCloser io.Closer
 	tools           []AssistantTool
 	features        map[string]bool
+	// public is the server.http listener; wsHandler reports whether the
+	// code handles WebSocket events.
+	public    *publicListener
+	wsHandler bool
 
 	requests atomic.Int64
 	errors   atomic.Int64
@@ -94,7 +98,7 @@ func (s *server) entry() Entry {
 
 func (s *server) entryLocked() Entry {
 	entry := Entry{StoreID: s.storeID, Version: s.record.Version, RevisionID: s.record.RevisionID, InstanceID: s.record.InstanceID,
-		Port: s.record.Port, Status: s.status, Enabled: s.record.Enabled, AutoUpdate: autoUpdateOn(s.record), StartedAt: s.startedAt, LastError: s.lastError, Provides: []API{}}
+		Port: s.record.Port, PublicPort: s.publicPortLocked(), Status: s.status, Enabled: s.record.Enabled, AutoUpdate: autoUpdateOn(s.record), StartedAt: s.startedAt, LastError: s.lastError, Provides: []API{}}
 	if s.pkg != nil {
 		entry.Name = s.pkg.Name
 		entry.Provides = append(entry.Provides, s.pkg.Server.Provides...)
@@ -108,6 +112,15 @@ func (s *server) entryLocked() Entry {
 		entry.Name = s.storeID
 	}
 	return entry
+}
+
+// publicPortLocked is the port the server.http listener uses (0 when it
+// is not running).
+func (s *server) publicPortLocked() int {
+	if s.public == nil {
+		return 0
+	}
+	return s.public.port
 }
 
 func (s *server) statusInfo() StatusInfo {
@@ -202,6 +215,18 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 	}
 	host := &hostAPI{spec: pkg.Server, dataDir: dataDir, log: s.log, config: s.config, scanner: s.m.scanner(), client: s.m.opts.NetClient}
 	host.work.ctx, host.work.cancel = context.WithCancel(context.Background())
+	if len(pkg.Server.Assets) > 0 {
+		if host.assets, err = openAssets(filepath.Join(s.dir, "code"), pkg.Server.Assets); err != nil {
+			host.close()
+			return err
+		}
+	}
+	if pkg.Server.MediaTranscode() {
+		host.media = newMediaJobs(filepath.Join(dataDir, "transcode"), s.log)
+	}
+	if pkg.Server.HTTP != nil {
+		host.ws = newWSHub()
+	}
 	sb, err := newSandbox(pkg.Server, source, host, s.m.opts.CallBudget)
 	if err != nil {
 		host.close()
@@ -246,6 +271,11 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 			s.log.Add("error", "listener stopped: "+err.Error())
 		}
 	}()
+	if pkg.Server.HTTP != nil {
+		if err := s.startPublic(pkg); err != nil {
+			return err
+		}
+	}
 	if pkg.Server.Has(PermJobs) {
 		host.work.wg.Add(1)
 		go host.jobs(s, source)
@@ -277,6 +307,7 @@ func (s *server) bootSandbox(pkg *Package, runInstallHook bool) error {
 		Features  map[string]bool `json:"features"`
 		Handle    bool            `json:"handle"`
 		Assistant bool            `json:"assistant"`
+		WebSocket bool            `json:"websocket"`
 	}
 	if err := json.Unmarshal(raw, &shape); err != nil {
 		return err
@@ -291,6 +322,7 @@ func (s *server) bootSandbox(pkg *Package, runInstallHook bool) error {
 	}
 	s.mu.Lock()
 	s.features = shape.Features
+	s.wsHandler = shape.WebSocket
 	s.mu.Unlock()
 	if !shape.Handle {
 		return errors.New("the server code must define globalThis.server.handle")
@@ -451,8 +483,8 @@ func (s *server) stopLocked(status, lastError string) {
 
 func (s *server) teardown() {
 	s.mu.Lock()
-	httpServer, sb, host, closer := s.httpServer, s.sandbox, s.host, s.assistantCloser
-	s.listener, s.httpServer, s.sandbox, s.host, s.kit = nil, nil, nil, nil, nil
+	httpServer, sb, host, closer, public := s.httpServer, s.sandbox, s.host, s.assistantCloser, s.public
+	s.listener, s.httpServer, s.sandbox, s.host, s.kit, s.public = nil, nil, nil, nil, nil, nil
 	s.assistant, s.assistantCloser, s.tools = nil, nil, nil
 	s.mu.Unlock()
 	if host != nil && host.work.cancel != nil {
@@ -461,6 +493,10 @@ func (s *server) teardown() {
 	if closer != nil {
 		_ = closer.Close()
 	}
+	if host != nil {
+		host.ws.closeAll()
+	}
+	public.close()
 	if httpServer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = httpServer.Shutdown(ctx)
@@ -600,8 +636,11 @@ func loopbackPeer(r *http.Request) bool {
 func (s *server) serveAuthenticated(w http.ResponseWriter, r *http.Request) {
 	identity, _ := serverkit.IdentityFrom(r.Context())
 	s.mu.Lock()
-	pkg, assistant := s.pkg, s.assistant
+	pkg, assistant, host := s.pkg, s.assistant, s.host
 	s.mu.Unlock()
+	if host != nil && host.assets.serveMount(w, r) {
+		return
+	}
 	if pkg != nil && pkg.Server.Has(PermAgent) && (r.URL.Path == "/v1/assistant" || strings.HasPrefix(r.URL.Path, "/v1/assistant/")) {
 		if assistant == nil {
 			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "the assistant is not available on this machine"})
@@ -643,14 +682,18 @@ func jsUser(identity serverkit.Identity) map[string]any {
 }
 
 func (s *server) serveJS(w http.ResponseWriter, r *http.Request, identity serverkit.Identity) {
-	s.requests.Add(1)
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
-	if err != nil {
-		s.errors.Add(1)
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body is larger than 16 MiB"})
-		return
+	s.serveCall(w, r, &identity, false)
+}
+
+// jsRequest is the request object passed to handle. Public requests keep
+// the authorization and cookie headers and add queryAll, remoteAddr, scheme
+// and host.
+func jsRequest(r *http.Request, body []byte, public bool) map[string]any {
+	headers := headerMap(r.Header)
+	if public {
+		headers = publicHeaderMap(r.Header)
 	}
-	request := map[string]any{"method": r.Method, "path": r.URL.Path, "query": queryMap(r.URL.Query()), "headers": headerMap(r.Header),
+	request := map[string]any{"method": r.Method, "path": r.URL.Path, "query": queryMap(r.URL.Query()), "headers": headers,
 		"body": nil, "bodyBase64": nil}
 	if len(body) > 0 {
 		if binaryMedia(r.Header.Get("Content-Type")) || !utf8.Valid(body) {
@@ -659,12 +702,48 @@ func (s *server) serveJS(w http.ResponseWriter, r *http.Request, identity server
 			request["body"] = string(body)
 		}
 	}
-	requestID := randomID()
-	ctx := map[string]any{
-		"user":      jsUser(identity),
-		"api":       identity.API,
-		"requestId": requestID,
+	if public {
+		all := map[string][]string{}
+		for key, values := range r.URL.Query() {
+			all[key] = values
+		}
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		request["queryAll"], request["remoteAddr"], request["scheme"], request["host"] = all, r.RemoteAddr, scheme, r.Host
 	}
+	return request
+}
+
+func (s *server) publicRequest(r *http.Request, body []byte) map[string]any {
+	return jsRequest(r, body, true)
+}
+
+// callContext is ctx for handle: user is null on a public request without
+// a DynApp token.
+func (s *server) callContext(identity *serverkit.Identity, public bool, requestID string) map[string]any {
+	ctx := map[string]any{"user": nil, "api": "", "requestId": requestID}
+	if identity != nil {
+		ctx["user"], ctx["api"] = jsUser(*identity), identity.API
+	}
+	if public {
+		ctx["public"] = true
+	}
+	return ctx
+}
+
+func (s *server) serveCall(w http.ResponseWriter, r *http.Request, identity *serverkit.Identity, public bool) {
+	s.requests.Add(1)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	if err != nil {
+		s.errors.Add(1)
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body is larger than 16 MiB"})
+		return
+	}
+	request := jsRequest(r, body, public)
+	requestID := randomID()
+	ctx := s.callContext(identity, public, requestID)
 	raw, err := s.call("handle", map[string]any{"req": request, "ctx": ctx})
 	if err != nil {
 		s.errors.Add(1)
@@ -686,10 +765,21 @@ func (s *server) serveJS(w http.ResponseWriter, r *http.Request, identity server
 		}
 		return
 	}
-	if s.submitResponse(w, r, identity, raw) {
+	submitIdentity := serverkit.Identity{}
+	if identity != nil {
+		submitIdentity = *identity
+	}
+	if identity != nil && s.submitResponse(w, r, submitIdentity, raw) {
 		return
 	}
-	if err := writeJSResponse(w, raw); err != nil {
+	if handled, err := s.writeStreamed(w, r, raw, public); handled {
+		if err != nil {
+			s.errors.Add(1)
+			s.log.Addf("warn", "%s %s streamed body failed (%s): %v", r.Method, r.URL.Path, requestID, err)
+		}
+		return
+	}
+	if err := writeGuestResponse(w, raw, public); err != nil {
 		s.errors.Add(1)
 		s.log.Addf("error", "%s %s returned an invalid response (%s): %v", r.Method, r.URL.Path, requestID, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error", "requestId": requestID})
@@ -718,12 +808,36 @@ func headerMap(header http.Header) map[string]string {
 	return result
 }
 
+// publicHeaderMap keeps authorization and cookie for servers that
+// authenticate their own clients (a DynApp token was already removed).
+func publicHeaderMap(header http.Header) map[string]string {
+	result := make(map[string]string, len(header))
+	for name, values := range header {
+		lower := strings.ToLower(name)
+		if lower == "proxy-authorization" {
+			continue
+		}
+		separator := ", "
+		if lower == "cookie" {
+			separator = "; "
+		}
+		result[lower] = strings.Join(values, separator)
+	}
+	return result
+}
+
 var blockedResponseHeaders = map[string]bool{
 	"content-length": true, "transfer-encoding": true, "connection": true, "keep-alive": true, "upgrade": true,
 	"trailer": true, "te": true, "proxy-authenticate": true, "set-cookie": true,
 }
 
 func writeJSResponse(w http.ResponseWriter, raw json.RawMessage) error {
+	return writeGuestResponse(w, raw, false)
+}
+
+// writeGuestResponse writes a json/body/bodyBase64 response. Public
+// servers may set cookies.
+func writeGuestResponse(w http.ResponseWriter, raw json.RawMessage, public bool) error {
 	var response struct {
 		Status     *float64        `json:"status"`
 		Headers    map[string]any  `json:"headers"`
@@ -759,17 +873,7 @@ func writeJSResponse(w http.ResponseWriter, raw json.RawMessage) error {
 		body, contentType = response.JSON, "application/json"
 	}
 	header := w.Header()
-	for name, value := range response.Headers {
-		lower := strings.ToLower(name)
-		if blockedResponseHeaders[lower] || !validHeaderName(name) {
-			continue
-		}
-		text := fmt.Sprint(value)
-		if strings.ContainsAny(text, "\r\n\x00") {
-			continue
-		}
-		header.Set(name, text)
-	}
+	applyGuestHeaders(header, response.Headers, public)
 	if header.Get("Content-Type") == "" && contentType != "" {
 		header.Set("Content-Type", contentType)
 	}
@@ -777,6 +881,30 @@ func writeJSResponse(w http.ResponseWriter, raw json.RawMessage) error {
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 	return nil
+}
+
+// applyGuestHeaders copies the guest's headers, minus hop-by-hop and
+// framing headers. Set-Cookie passes only for public servers; an array
+// value sets the header once per element.
+func applyGuestHeaders(header http.Header, headers map[string]any, public bool) {
+	for name, value := range headers {
+		lower := strings.ToLower(name)
+		if lower == "set-cookie" && !public || lower != "set-cookie" && blockedResponseHeaders[lower] || !validHeaderName(name) {
+			continue
+		}
+		values := []any{value}
+		if list, ok := value.([]any); ok {
+			values = list
+		}
+		header.Del(name)
+		for _, item := range values {
+			text := fmt.Sprint(item)
+			if strings.ContainsAny(text, "\r\n\x00") {
+				continue
+			}
+			header.Add(name, text)
+		}
+	}
 }
 
 func validHeaderName(name string) bool {

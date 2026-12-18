@@ -1,0 +1,291 @@
+package hosted
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+)
+
+// Host-streamed response bodies (section 4c): instead of json/body/
+// bodyBase64, handle may return exactly one of file, blob, asset or
+// transcode, and the host streams the bytes itself.
+
+type streamedResponse struct {
+	Status     *float64        `json:"status"`
+	Headers    map[string]any  `json:"headers"`
+	JSON       json.RawMessage `json:"json"`
+	Body       *string         `json:"body"`
+	BodyBase64 *string         `json:"bodyBase64"`
+	File       *struct {
+		Path        string `json:"path"`
+		ContentType string `json:"contentType"`
+		Download    string `json:"download"`
+	} `json:"file"`
+	Blob *struct {
+		Key         string `json:"key"`
+		ContentType string `json:"contentType"`
+	} `json:"blob"`
+	Asset *struct {
+		Archive     string `json:"archive"`
+		Path        string `json:"path"`
+		ContentType string `json:"contentType"`
+	} `json:"asset"`
+	Transcode *transcodeSpec `json:"transcode"`
+}
+
+// writeStreamed serves a streamed body. handled is false when the response
+// has none (the caller writes it as usual). err is for the log; the client
+// already has an answer.
+func (s *server) writeStreamed(w http.ResponseWriter, r *http.Request, raw json.RawMessage, public bool) (handled bool, err error) {
+	var response streamedResponse
+	if len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &response) != nil {
+		return false, nil
+	}
+	count := 0
+	for _, set := range []bool{response.File != nil, response.Blob != nil, response.Asset != nil, response.Transcode != nil} {
+		if set {
+			count++
+		}
+	}
+	if count == 0 {
+		return false, nil
+	}
+	if count > 1 || len(response.JSON) > 0 && string(response.JSON) != "null" || response.Body != nil || response.BodyBase64 != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+		return true, errors.New("a response may set only one of file, blob, asset, transcode, json, body and bodyBase64")
+	}
+	status := http.StatusOK
+	if response.Status != nil {
+		status = int(*response.Status)
+		if float64(status) != *response.Status || status < 200 || status > 599 {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+			return true, fmt.Errorf("invalid status %v", *response.Status)
+		}
+	}
+	applyGuestHeaders(w.Header(), response.Headers, public)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	host := s.currentHost()
+	switch {
+	case response.File != nil:
+		if !host.spec.Has(PermFiles) {
+			return true, writeHostError(w, denied(PermFiles))
+		}
+		file, info, err := host.openFile(response.File.Path)
+		if err != nil {
+			return true, writeHostError(w, err)
+		}
+		defer file.Close()
+		contentType := response.File.ContentType
+		if contentType == "" {
+			contentType = contentTypeFor(info.Name())
+		}
+		if response.File.Download != "" {
+			if disposition := mime.FormatMediaType("attachment", map[string]string{"filename": response.File.Download}); disposition != "" {
+				w.Header().Set("Content-Disposition", disposition)
+			}
+		}
+		serveContent(w, r, status, contentType, fileETag(info.Size(), info.ModTime()), info.ModTime(), info.Size(), file)
+		return true, nil
+	case response.Blob != nil:
+		if !host.spec.Has(PermBlobs) {
+			return true, writeHostError(w, denied(PermBlobs))
+		}
+		file, info, mimeType, err := host.openBlob(response.Blob.Key)
+		if err != nil {
+			return true, writeHostError(w, err)
+		}
+		defer file.Close()
+		contentType := response.Blob.ContentType
+		if contentType == "" {
+			contentType = mimeType
+		}
+		serveContent(w, r, status, contentType, fileETag(info.Size(), info.ModTime()), info.ModTime(), info.Size(), file)
+		return true, nil
+	case response.Asset != nil:
+		if status != http.StatusOK {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		return true, writeHostError(w, host.assets.serveFile(w, r, response.Asset.Archive, response.Asset.Path, response.Asset.ContentType))
+	}
+	return true, s.serveTranscode(w, r, host, response.Transcode)
+}
+
+// serveContent uses http.ServeContent (Range, If-Range, HEAD, ETag) for a
+// 200; another guest status sends the whole body with that status.
+func serveContent(w http.ResponseWriter, r *http.Request, status int, contentType, etag string, modified time.Time, size int64, content io.ReadSeeker) {
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	if status == http.StatusOK {
+		if w.Header().Get("ETag") == "" {
+			w.Header().Set("ETag", etag)
+		}
+		http.ServeContent(w, r, "", modified, content)
+		return
+	}
+	w.Header().Set("Content-Length", fmt.Sprint(size))
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, content)
+	}
+}
+
+func fileETag(size int64, modified time.Time) string {
+	return fmt.Sprintf(`"%x-%x"`, size, modified.UnixNano())
+}
+
+// writeHostError answers a failed streamed body with a JSON error and the
+// matching status. It returns err for logging.
+func writeHostError(w http.ResponseWriter, err error) error {
+	if err == nil {
+		return nil
+	}
+	status := http.StatusInternalServerError
+	code := "Error"
+	var he *hostError
+	if errors.As(err, &he) {
+		code = he.Code
+		switch he.Code {
+		case "PermissionDenied":
+			status = http.StatusForbidden
+		case "NotFound":
+			status = http.StatusNotFound
+		case "InvalidArgument":
+			status = http.StatusBadRequest
+		case "Unavailable", "TooManyJobs":
+			status = http.StatusServiceUnavailable
+		case "Timeout":
+			status = http.StatusGatewayTimeout
+		}
+	}
+	w.Header().Del("Content-Disposition")
+	w.Header().Del("ETag")
+	writeJSON(w, status, map[string]string{"error": err.Error(), "code": code})
+	return err
+}
+
+// openBlob opens a blob's data file for streaming.
+func (h *hostAPI) openBlob(key string) (*os.File, os.FileInfo, string, error) {
+	dataPath, metaPath, err := h.blobPaths(key)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	file, err := os.Open(dataPath)
+	if err != nil {
+		return nil, nil, "", &hostError{Code: "NotFound", Message: "no such blob"}
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, "", &hostError{Code: "StorageError", Message: err.Error()}
+	}
+	mimeType := "application/octet-stream"
+	if raw, err := os.ReadFile(metaPath); err == nil {
+		var meta struct {
+			Mime string `json:"mime"`
+		}
+		if json.Unmarshal(raw, &meta) == nil && meta.Mime != "" {
+			mimeType = meta.Mime
+		}
+	}
+	return file, info, mimeType, nil
+}
+
+// serveTranscode runs ffmpeg for a transcode body.
+func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *hostAPI, spec *transcodeSpec) error {
+	if !host.spec.Has(PermMedia) || !host.spec.MediaTranscode() || host.media == nil {
+		return writeHostError(w, &hostError{Code: "PermissionDenied", Message: "this server does not declare server.media with transcode"})
+	}
+	if err := spec.validate(); err != nil {
+		return writeHostError(w, err)
+	}
+	_, real, err := host.resolveFile(spec.Path)
+	if err != nil {
+		return writeHostError(w, notFoundHostError(err))
+	}
+	tools := host.tools()
+	if tools.FFmpeg == "" {
+		return writeHostError(w, errMediaUnavailable("ffmpeg"))
+	}
+	var burn *subtitleBurn
+	if spec.BurnSubtitle != nil {
+		if tools.FFprobe == "" {
+			return writeHostError(w, errMediaUnavailable("ffprobe"))
+		}
+		streams, err := probeStreams(r.Context(), tools.FFprobe, real)
+		if err != nil {
+			return writeHostError(w, err)
+		}
+		if burn, err = planBurn(streams, *spec.BurnSubtitle); err != nil {
+			return writeHostError(w, err)
+		}
+	}
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", spec.mime())
+	}
+	if spec.Output == "hls" {
+		segment, err := host.media.segment(r.Context(), tools.FFmpeg, real, spec, burn)
+		if err != nil {
+			return writeHostError(w, err)
+		}
+		file, err := os.Open(segment)
+		if err != nil {
+			return writeHostError(w, &hostError{Code: "NotFound", Message: "the segment was removed"})
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return writeHostError(w, err)
+		}
+		if w.Header().Get("Cache-Control") == "" {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		http.ServeContent(w, r, filepath.Base(segment), info.ModTime(), file)
+		return nil
+	}
+	w.Header().Set("Accept-Ranges", "none")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}
+	started := false
+	err = host.media.progressive(r.Context(), tools.FFmpeg, real, spec, burn, func(stdout *os.File, cmd *exec.Cmd) error {
+		buffer := make([]byte, 64<<10)
+		flusher, _ := w.(http.Flusher)
+		for {
+			n, readErr := stdout.Read(buffer)
+			if n > 0 {
+				if !started {
+					w.WriteHeader(http.StatusOK)
+					started = true
+				}
+				if _, err := w.Write(buffer[:n]); err != nil {
+					return err
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					if !started {
+						return &hostError{Code: "MediaError", Message: "the transcoder produced no output"}
+					}
+					return nil
+				}
+				return readErr
+			}
+		}
+	})
+	if err != nil && !started {
+		return writeHostError(w, err)
+	}
+	return err
+}

@@ -45,6 +45,8 @@ type fakeDyner struct {
 	details  atomic.Int32
 	// entry is the server entry file name; empty means server.js.
 	entry string
+	// files are extra published content files (server.assets archives).
+	files map[string][]byte
 }
 
 func (d *fakeDyner) entryName() string {
@@ -73,6 +75,10 @@ func (d *fakeDyner) archive() []byte {
 	_, _ = file.Write([]byte(d.source))
 	icon, _ := writer.Create("icon.svg")
 	_, _ = icon.Write([]byte("<svg/>"))
+	for name, data := range d.files {
+		extra, _ := writer.Create(name)
+		_, _ = extra.Write(data)
+	}
 	_ = writer.Close()
 	return buffer.Bytes()
 }
@@ -110,6 +116,12 @@ func (d *fakeDyner) serve(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/"+d.entryName()) {
 			_, _ = io.WriteString(w, d.source)
 			return
+		}
+		for name, data := range d.files {
+			if strings.HasSuffix(r.URL.Path, "/"+name) {
+				_, _ = w.Write(data)
+				return
+			}
 		}
 		http.NotFound(w, r)
 	default:

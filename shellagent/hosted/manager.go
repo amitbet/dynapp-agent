@@ -71,6 +71,10 @@ type Options struct {
 	CallBudget time.Duration
 	// AgentVersion is reported by each server's /health.
 	AgentVersion string
+	// LANAddresses lists the LAN addresses the agent serves, for
+	// server.http listeners with lan: true (nil or empty = loopback only).
+	// It is called again periodically as addresses change.
+	LANAddresses func() []net.IP
 }
 
 // Entry is one hosted server as `hostedServers.list` reports it.
@@ -81,6 +85,8 @@ type Entry struct {
 	RevisionID string `json:"revisionId"`
 	InstanceID string `json:"instanceId"`
 	Port       int    `json:"port"`
+	// PublicPort is the server.http listener's port (0 without one).
+	PublicPort int    `json:"publicPort,omitempty"`
 	Status     string `json:"status"`
 	Enabled    bool   `json:"enabled"`
 	AutoUpdate bool   `json:"autoUpdate"`
@@ -124,6 +130,11 @@ type installRecord struct {
 	InstanceID         string `json:"instanceId,omitempty"`
 	EntrySHA256        string `json:"entrySha256,omitempty"`
 	InstallHookPending bool   `json:"installHookPending,omitempty"`
+	// AssetSHA256 maps each server.assets archive to its digest.
+	AssetSHA256 map[string]string `json:"assetSha256,omitempty"`
+	// PublicPort is the stable fallback port of the server.http listener,
+	// used when http.port is busy.
+	PublicPort int `json:"publicPort,omitempty"`
 }
 
 // Manager owns every hosted server on this machine.
@@ -349,12 +360,14 @@ func (m *Manager) Install(ctx context.Context, storeID string) (Entry, error) {
 	if err != nil {
 		return fail(err)
 	}
+	defer release.cleanup()
 	dir := m.installDir(storeID)
 	// A previous uninstall may have kept data/ and config.json; reuse its
 	// port so the server keeps its address.
 	port := 0
+	publicPort := 0
 	if previous, err := readInstallRecord(filepath.Join(dir, "install.json.kept")); err == nil {
-		port = previous.Port
+		port, publicPort = previous.Port, previous.PublicPort
 	}
 	if port == 0 || !m.portFree(port, storeID) {
 		if port, err = m.allocatePort(storeID); err != nil {
@@ -363,7 +376,7 @@ func (m *Manager) Install(ctx context.Context, storeID string) (Entry, error) {
 	}
 	now := time.Now().UnixMilli()
 	record := installRecord{StoreID: storeID, RevisionID: release.RevisionID, Version: release.Version, Manifest: release.Manifest,
-		Enabled: true, InstalledAt: now, UpdatedAt: now, Port: port, EntrySHA256: release.EntrySHA256, InstallHookPending: true}
+		Enabled: true, InstalledAt: now, UpdatedAt: now, Port: port, EntrySHA256: release.EntrySHA256, InstallHookPending: true, AssetSHA256: release.AssetSHA256, PublicPort: publicPort}
 	if err := writeRelease(dir, record, release); err != nil {
 		return fail(err)
 	}
@@ -397,6 +410,7 @@ func (m *Manager) update(ctx context.Context, storeID string, automatic bool) (E
 	if err != nil {
 		return s.entry(), err
 	}
+	defer release.cleanup()
 	s.opMu.Lock()
 	if automatic && !s.packageSpec().Server.covers(release.Package.Server) {
 		s.opMu.Unlock()
@@ -412,6 +426,7 @@ func (m *Manager) update(ctx context.Context, storeID string, automatic bool) (E
 	record.RevisionID, record.Version, record.Manifest = release.RevisionID, release.Version, release.Manifest
 	record.UpdatedAt = time.Now().UnixMilli()
 	record.EntrySHA256 = release.EntrySHA256
+	record.AssetSHA256 = release.AssetSHA256
 	record.InstallHookPending = true
 	err = writeRelease(s.dir, record, release)
 	if err == nil {
@@ -451,7 +466,7 @@ func (m *Manager) Uninstall(storeID string, keepData bool) error {
 	s.log.Close()
 	if keepData {
 		s.mu.Lock()
-		kept := installRecord{StoreID: storeID, Port: s.record.Port, InstanceID: s.record.InstanceID}
+		kept := installRecord{StoreID: storeID, Port: s.record.Port, InstanceID: s.record.InstanceID, PublicPort: s.record.PublicPort}
 		s.mu.Unlock()
 		if data, err := json.Marshal(kept); err == nil {
 			_ = writeFileAtomic(filepath.Join(s.dir, "install.json.kept"), data, 0o600)
@@ -706,6 +721,15 @@ func writeRelease(dir string, record installRecord, release *release) error {
 	if err := os.WriteFile(target, release.Entry, 0o600); err != nil {
 		return err
 	}
+	for name, staged := range release.Assets {
+		destination := filepath.Join(staging, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+			return err
+		}
+		if err := os.Rename(staged, destination); err != nil {
+			return err
+		}
+	}
 	code := filepath.Join(dir, "code")
 	if err := os.RemoveAll(code); err != nil {
 		return err
@@ -742,7 +766,7 @@ func (m *Manager) portFree(port int, storeID string) bool {
 			continue
 		}
 		s.mu.Lock()
-		used := s.record.Port == port
+		used := s.record.Port == port || s.record.PublicPort == port
 		s.mu.Unlock()
 		if used {
 			m.mu.Unlock()
@@ -775,7 +799,7 @@ func (m *Manager) portKeptByUninstall(port int, storeID string) bool {
 			if owner.Name()+"/"+app.Name() == storeID {
 				continue
 			}
-			if kept, err := readInstallRecord(filepath.Join(m.Root(), owner.Name(), app.Name(), "install.json.kept")); err == nil && kept.Port == port {
+			if kept, err := readInstallRecord(filepath.Join(m.Root(), owner.Name(), app.Name(), "install.json.kept")); err == nil && (kept.Port == port || kept.PublicPort == port) {
 				return true
 			}
 		}

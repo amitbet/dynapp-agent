@@ -69,6 +69,11 @@ type hostAPI struct {
 	conn   *sql.Conn
 	dbErr  error
 
+	// Section 4c services; nil when the package does not use them.
+	media  *mediaJobs
+	ws     *wsHub
+	assets *assetStore
+
 	work      backgroundWork
 	blobMu    sync.Mutex
 	blobUsage int64
@@ -77,6 +82,10 @@ type hostAPI struct {
 
 func (h *hostAPI) close() {
 	h.stopWork()
+	if h.media != nil {
+		h.media.close()
+	}
+	h.assets.close()
 	if h.conn != nil {
 		_ = h.conn.Close()
 	}
@@ -132,6 +141,14 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 	switch op {
 	case "net.download", "net.downloadStatus", "blobs.read", "blobs.zip":
 		return h.workOp(op, payload)
+	case "fs.roots", "fs.list", "fs.stat", "fs.read":
+		return h.fsOp(op, payload)
+	case "media.probe", "media.extractImage", "media.extractSubtitle", "media.stopTranscode":
+		return h.mediaOp(ctx, op, payload)
+	case "image.info", "image.resize":
+		return h.imageOp(op, payload)
+	case "ws.send", "ws.close", "ws.list":
+		return h.wsOp(op, payload)
 	case "db.exec", "db.query":
 		if !h.spec.Has(PermStore) {
 			return nil, denied(PermStore)

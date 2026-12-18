@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -71,8 +72,32 @@ func (s *Server) hostedServers() *hosted.Manager {
 		OnStopped:        s.forgetHostedServer,
 		Logf:             log.Printf,
 		AgentVersion:     AgentVersion,
+		LANAddresses:     s.hostedLANAddresses,
 	})
 	return s.hosted
+}
+
+// hostedLANAddresses lists the LAN addresses a hosted server's public
+// listener (server.http with lan: true) binds: the same per-address set
+// the agent's LAN listener uses, and none unless LAN mode is on.
+func (s *Server) hostedLANAddresses() []net.IP {
+	s.mu.Lock()
+	mode, address := s.Config.ListenerMode, s.Config.LANAddress
+	s.mu.Unlock()
+	if mode != ListenerLAN {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil
+	}
+	if wildcardHost(host) {
+		return lanBindAddresses()
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}
+	}
+	return nil
 }
 
 // startHostedServers loads installs, autostarts the enabled ones and keeps

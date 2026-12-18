@@ -41,14 +41,29 @@ func (s *Spec) requirements(raw map[string]any) error {
 	return nil
 }
 
+// Capability names a package may list in server.requires (section 4c).
+const (
+	CapHTTPPublic     = "http.public"
+	CapFSRead         = "fs.read"
+	CapMediaTools     = "media.tools"
+	CapMediaTranscode = "media.transcode"
+	CapBodyStream     = "body.stream"
+	CapWebSocket      = "ws"
+)
+
 type RuntimeInfo struct {
 	AgentVersion string   `json:"agentVersion"`
 	Capabilities []string `json:"capabilities"`
+	// MediaTools reports whether ffmpeg and ffprobe were found. media.*
+	// ops fail with code Unavailable without them.
+	MediaTools bool `json:"mediaTools"`
 }
 
 // Runtime support is distinct from permissions granted to an individual install.
 func (m *Manager) RuntimeInfo() RuntimeInfo {
-	names := []string{"runtime.js", "runtime.wasm", "jobs.isolated", "snapshots.v1", "blobs.read", "blobs.zip", "net.download", PermStore, PermNet, PermJobs, PermBlobs}
+	names := []string{"runtime.js", "runtime.wasm", "jobs.isolated", "snapshots.v1", "blobs.read", "blobs.zip", "net.download", PermStore, PermNet, PermJobs, PermBlobs,
+		// Section 4c: public HTTP, assets, media folders and host-streamed bodies.
+		CapHTTPPublic, CapFSRead, CapMediaTools, CapMediaTranscode, CapBodyStream, CapWebSocket, "config.paths", "server.assets", "image.resize", PermHTTP, PermFiles, PermMedia}
 	if m.assistantFactory() != nil {
 		names = append(names, PermAgent, PermSubmit, "assistant.skills", "assistant.prepare", "assistant.complete", "assistant.structuredCompletion", "assistant.customRoutes", "assistant.deleteSession", "assistant.images", "assistant.turnText")
 	}
@@ -56,7 +71,7 @@ func (m *Manager) RuntimeInfo() RuntimeInfo {
 		names = append(names, PermSecrets)
 	}
 	slices.Sort(names)
-	return RuntimeInfo{m.opts.AgentVersion, names}
+	return RuntimeInfo{AgentVersion: m.opts.AgentVersion, Capabilities: names, MediaTools: mediaToolsFound(nil)}
 }
 func versionParts(v string) []int {
 	var result []int

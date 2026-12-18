@@ -1,0 +1,229 @@
+package hosted
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const mediaSource = `
+globalThis.server = {
+  handle(req, ctx) {
+    const p = req.query.p;
+    if (req.path === "/probe") return { json: host.media.probe(p) };
+    if (req.path === "/thumb") return { json: host.media.extractImage({ path: p, atSeconds: 1, stream: -1, maxWidth: 80 }) };
+    if (req.path === "/subs") return { json: host.media.extractSubtitle({ path: p, stream: -1, format: "vtt" }) };
+    if (req.path === "/progressive") return { transcode: { jobId: "p1", path: p, output: "progressive", container: "mp4", videoCodec: "h264", audioCodec: "aac", maxWidth: 96 } };
+    if (req.path === "/audio") return { transcode: { jobId: "a1", path: p, output: "progressive", container: "mp3", audioCodec: "mp3", audioBitrate: 64000 } };
+    if (req.path === "/hls") return { headers: { "Cache-Control": "max-age=5" }, transcode: { jobId: req.query.job || "h1", path: p, output: "hls", segmentFormat: req.query.f || "ts",
+      videoCodec: "h264", audioCodec: "aac", segmentSeconds: 2, segmentIndex: Number(req.query.i) } };
+    if (req.path === "/stop") { host.media.stopTranscode(req.query.job || "h1"); return { json: {} }; }
+    return { status: 404, json: {} };
+  },
+};`
+
+func mediaManifest() map[string]any {
+	manifest := publicManifest(0)
+	server := manifest["server"].(map[string]any)
+	server["assets"] = []any{}
+	return manifest
+}
+
+// TestMediaToolsWithFFmpeg runs ffprobe/ffmpeg end to end. It is skipped
+// when ffmpeg is not installed.
+func TestMediaToolsWithFFmpeg(t *testing.T) {
+	tools := locateMediaTools("")
+	if tools.FFmpeg == "" || tools.FFprobe == "" {
+		t.Skip("ffmpeg and ffprobe are not installed")
+	}
+	if testing.Short() {
+		t.Skip("runs ffmpeg")
+	}
+	media := t.TempDir()
+	movie := filepath.Join(media, "movie.mkv")
+	generate := exec.Command(tools.FFmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=20",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=20", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", movie)
+	if out, err := generate.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg cannot generate test media (needs libx264): %v %s", err, out)
+	}
+	subtitle := filepath.Join(media, "movie.en.srt")
+	_ = os.WriteFile(subtitle, []byte("1\n00:00:01,000 --> 00:00:02,000\nHello there\n"), 0o600)
+
+	old := transcodeIdle
+	transcodeIdle = 3 * time.Second
+	defer func() { transcodeIdle = old }()
+
+	dyner := newFakeDyner(t, mediaManifest(), mediaSource)
+	m := newTestManager(t, dyner, t.TempDir(), func(o *Options) { o.CallBudget = 5 * time.Second })
+	if _, err := m.Install(context.Background(), "acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetConfig("acme/notes-server", map[string]any{"mediaFolders": []any{media}}); err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := m.Status("acme/notes-server")
+	public := fmt.Sprintf("http://127.0.0.1:%d", entry.PublicPort)
+	q := "?p=" + movie
+
+	response, body := get(t, public+"/probe"+q, nil)
+	var probe struct {
+		Streams []struct {
+			CodecType string `json:"codec_type"`
+		} `json:"streams"`
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(body, &probe); response.StatusCode != 200 || err != nil || len(probe.Streams) != 2 || !strings.HasPrefix(probe.Format.Duration, "20") {
+		t.Fatalf("probe %d %s", response.StatusCode, body)
+	}
+
+	_, body = get(t, public+"/thumb"+q, nil)
+	var thumb struct{ Base64 string }
+	_ = json.Unmarshal(body, &thumb)
+	jpeg, _ := base64.StdEncoding.DecodeString(thumb.Base64)
+	if config, format, err := image.DecodeConfig(bytes.NewReader(jpeg)); err != nil || format != "jpeg" || config.Width != 80 {
+		t.Fatalf("thumbnail %v %s %v", config, format, err)
+	}
+
+	_, body = get(t, public+"/subs?p="+subtitle, nil)
+	var subs struct{ Base64 string }
+	_ = json.Unmarshal(body, &subs)
+	if vtt, _ := base64.StdEncoding.DecodeString(subs.Base64); !strings.HasPrefix(string(vtt), "WEBVTT") || !strings.Contains(string(vtt), "Hello there") {
+		t.Fatalf("subtitle %q", vtt)
+	}
+
+	response, body = get(t, public+"/progressive"+q, map[string]string{"Range": "bytes=0-10"})
+	if response.StatusCode != 200 || response.Header.Get("Content-Type") != "video/mp4" || len(body) < 1000 || string(body[4:8]) != "ftyp" {
+		t.Fatalf("progressive %d %s %d bytes", response.StatusCode, response.Header.Get("Content-Type"), len(body))
+	}
+	response, body = get(t, public+"/audio"+q, nil)
+	if response.StatusCode != 200 || response.Header.Get("Content-Type") != "audio/mpeg" || len(body) < 1000 {
+		t.Fatalf("audio %d %d bytes", response.StatusCode, len(body))
+	}
+
+	host := func() *mediaJobs {
+		s, err := m.get("acme/notes-server")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.currentHost().media
+	}
+	jobStart := func(id string) int {
+		jobs := host()
+		jobs.mu.Lock()
+		defer jobs.mu.Unlock()
+		if job := jobs.jobs[id]; job != nil {
+			return job.start
+		}
+		return -1
+	}
+
+	// HLS (MPEG-TS): segment 0, then a later one.
+	response, body = get(t, public+"/hls"+q+"&i=0", nil)
+	if response.StatusCode != 200 || response.Header.Get("Content-Type") != "video/mp2t" || len(body) == 0 || body[0] != 0x47 || response.Header.Get("Cache-Control") != "max-age=5" {
+		t.Fatalf("hls 0: %d %s %d bytes", response.StatusCode, response.Header.Get("Content-Type"), len(body))
+	}
+	segment := filepath.Join(t.TempDir(), "seg3.ts")
+	response, body = get(t, public+"/hls"+q+"&i=3", nil)
+	if response.StatusCode != 200 {
+		t.Fatalf("hls 3: %d %s", response.StatusCode, body)
+	}
+	_ = os.WriteFile(segment, body, 0o600)
+	start, _ := exec.Command(tools.FFprobe, "-v", "error", "-show_entries", "format=start_time,duration", "-of", "default=nw=1:nk=1", segment).Output()
+	fields := strings.Fields(string(start))
+	if len(fields) != 2 {
+		t.Fatalf("segment probe %q", start)
+	}
+	var startTime, duration float64
+	fmt.Sscan(fields[0], &startTime)
+	fmt.Sscan(fields[1], &duration)
+	if startTime < 5.9 || startTime > 7.6 || duration < 1.8 || duration > 2.2 {
+		t.Fatalf("segment 3 starts at %v and lasts %v; want about 6 and 2", startTime, duration)
+	}
+	// Asking far behind the job's start restarts it there.
+	if _, err := m.get("acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	host().stop("h1")
+	if response, _ := get(t, public+"/hls"+q+"&i=7", nil); response.StatusCode != 200 || jobStart("h1") != 7 {
+		t.Fatalf("fresh job at 7: %d start %d", response.StatusCode, jobStart("h1"))
+	}
+	if response, _ := get(t, public+"/hls"+q+"&i=1", nil); response.StatusCode != 200 || jobStart("h1") != 1 {
+		t.Fatalf("restart at 1: %d start %d", response.StatusCode, jobStart("h1"))
+	}
+
+	// fMP4 with an init segment; a third concurrent job is refused.
+	response, body = get(t, public+"/hls"+q+"&f=mp4&job=h2&i=-1", nil)
+	if response.StatusCode != 200 || !bytes.Contains(body, []byte("ftyp")) {
+		t.Fatalf("init %d %q", response.StatusCode, body)
+	}
+	if response, body := get(t, public+"/hls"+q+"&f=mp4&job=h2&i=0", nil); response.StatusCode != 200 || !bytes.Contains(body, []byte("moof")) {
+		t.Fatalf("fmp4 0 %d %d bytes", response.StatusCode, len(body))
+	}
+	if response, _ := get(t, public+"/hls"+q+"&job=h3&i=0", nil); response.StatusCode != 503 {
+		t.Fatalf("third job = %d, want 503", response.StatusCode)
+	}
+	// stopTranscode ends a job and removes its folder.
+	jobs := host()
+	jobs.mu.Lock()
+	dir := jobs.jobs["h2"].dir
+	jobs.mu.Unlock()
+	get(t, public+"/stop?job=h2", nil)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) || jobStart("h2") != -1 {
+		t.Fatalf("h2 still exists: %v", err)
+	}
+	// Idle jobs stop on their own.
+	deadline := time.Now().Add(10 * time.Second)
+	for jobStart("h1") != -1 && time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if jobStart("h1") != -1 {
+		t.Fatal("the idle job was not stopped")
+	}
+	// Server stop removes every job folder.
+	get(t, public+"/hls"+q+"&i=0", nil)
+	root := host().root
+	if _, err := m.StopServer("acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("transcode folder survived stop: %v", err)
+	}
+}
+
+func TestMediaToolsMissing(t *testing.T) {
+	if got := findMediaTool("ffmpeg-does-not-exist", ""); got != "" {
+		t.Fatalf("found %q", got)
+	}
+	dir := t.TempDir()
+	fake := filepath.Join(dir, executableName("ffprobe"))
+	_ = os.WriteFile(fake, []byte("#!/bin/sh\n"), 0o755)
+	if got := findMediaTool("ffprobe", dir); got != fake {
+		t.Fatalf("configured folder: %q", got)
+	}
+	if got := findMediaTool("ffprobe", filepath.Join(dir, executableName("ffmpeg"))); got != fake {
+		t.Fatalf("configured binary's folder: %q", got)
+	}
+	h := filesHost(t, dir)
+	h.spec.Permissions = append(h.spec.Permissions, Permission{Permission: PermMedia, Reason: "Runs media tools for this test server."})
+	h.spec.Config = append(h.spec.Config, ConfigField{Key: FFmpegPathConfigKey, Type: "string", Label: "ffmpeg"})
+	values := h.config()
+	values[FFmpegPathConfigKey] = filepath.Join(dir, "nowhere")
+	original := os.Getenv("PATH")
+	t.Setenv("PATH", dir)
+	defer os.Setenv("PATH", original)
+	paths := h.tools()
+	if paths.FFprobe != fake {
+		t.Fatalf("PATH lookup: %+v", paths)
+	}
+}

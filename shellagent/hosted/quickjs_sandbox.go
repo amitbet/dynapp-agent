@@ -67,6 +67,27 @@ const prelude = `(function () {
     now: () => Date.now(),
     uuid: () => call("uuid", {}),
     randomBase64: (n) => call("randomBase64", { n: n }),
+    fs: {
+      roots: () => call("fs.roots", {}),
+      list: (path) => call("fs.list", { path: String(path) }),
+      stat: (path) => call("fs.stat", { path: String(path) }),
+      read: (path, offset, length) => call("fs.read", length === undefined || length === null ? { path: String(path), offset: offset || 0 } : { path: String(path), offset: offset || 0, length: length }),
+    },
+    media: {
+      probe: (path) => call("media.probe", { path: String(path) }),
+      extractImage: (options) => call("media.extractImage", options || {}),
+      extractSubtitle: (options) => call("media.extractSubtitle", options || {}),
+      stopTranscode: (jobId) => { call("media.stopTranscode", { jobId: String(jobId) }); },
+    },
+    image: {
+      info: (source) => call("image.info", { source: source || {} }),
+      resize: (options) => call("image.resize", options || {}),
+    },
+    ws: {
+      send: (connId, text) => { call("ws.send", { connId: String(connId), text: String(text) }); },
+      close: (connId, code) => { call("ws.close", code === undefined || code === null ? { connId: String(connId) } : { connId: String(connId), code: code }); },
+      list: () => call("ws.list", {}),
+    },
     net: { download: options=>call("net.download",options), downloadStatus: ()=>call("net.downloadStatus",{}), request: (options) => call("net.request", options || {}) },
     crypto: {
       sha256: (data) => call("crypto.sha256", { data: String(data) }),
@@ -100,10 +121,15 @@ const prelude = `(function () {
     if (!server || typeof server !== "object") throw coded("globalThis.server is not defined", "NoServer");
     switch (kind) {
       case "check":
-        return { features:server.features, handle: typeof server.handle === "function", assistant: !!(server.assistant && typeof server.assistant === "object") };
+        return { features:server.features, handle: typeof server.handle === "function", assistant: !!(server.assistant && typeof server.assistant === "object"), websocket: typeof server.websocket === "function" };
       case "handle":
         if (typeof server.handle !== "function") throw coded("server.handle is not a function", "NoHandler");
         return server.handle(input.req, input.ctx);
+      case "ws": {
+        if (typeof server.websocket !== "function") throw coded("server.websocket is not a function", "NoHandler");
+        const reply = server.websocket(input);
+        return reply === undefined || reply === null ? { accept: input.event === "open" } : reply;
+      }
       case "hook": {
         const fn = server[input.name];
         return typeof fn === "function" ? fn.call(server, input.ctx) : null;

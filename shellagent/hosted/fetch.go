@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -44,6 +45,18 @@ type release struct {
 	// Source says where the entry came from: "runnable" (the revision's
 	// sha256-verified content archive) or "content" (the per-file route).
 	Source string
+	// Assets maps each server.assets archive to its staged file;
+	// AssetSHA256 holds their digests. cleanup removes the staging folder.
+	Assets      map[string]string
+	AssetSHA256 map[string]string
+	staging     string
+}
+
+// cleanup removes staged files that writeRelease did not move.
+func (r *release) cleanup() {
+	if r != nil && r.staging != "" {
+		_ = os.RemoveAll(r.staging)
+	}
 }
 
 // contentURL is Dyner's per-file route for a published revision.
@@ -91,8 +104,8 @@ func (m *Manager) latestRevisionID(ctx context.Context, storeID string) (string,
 // latest revision's server block and downloads its entry file: from the
 // revision's runnable archive (verified against runnable_sha256) when there
 // is one, else from the per-file content route.
-func (m *Manager) fetchRelease(ctx context.Context, storeID string) (*release, error) {
-	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+func (m *Manager) fetchRelease(parent context.Context, storeID string) (*release, error) {
+	ctx, cancel := context.WithTimeout(parent, fetchTimeout)
 	defer cancel()
 	base := m.dynerBase()
 	owner, app, _ := strings.Cut(storeID, "/")
@@ -137,7 +150,12 @@ func (m *Manager) fetchRelease(ctx context.Context, storeID string) (*release, e
 	if result.Version == "" {
 		result.Version = pkg.Version
 	}
-	if runnable := strings.TrimSpace(chosen.RunnableURL); runnable != "" {
+	if len(pkg.Server.Assets) > 0 {
+		if err := m.fetchWithAssets(parent, result, chosen.RunnableURL, chosen.RunnableSHA256, storeID); err != nil {
+			result.cleanup()
+			return nil, err
+		}
+	} else if runnable := strings.TrimSpace(chosen.RunnableURL); runnable != "" {
 		entry, err := m.entryFromArchive(ctx, runnable, chosen.RunnableSHA256, pkg.Server.Entry)
 		if err != nil {
 			return nil, err
@@ -151,6 +169,7 @@ func (m *Manager) fetchRelease(ctx context.Context, storeID string) (*release, e
 		result.Entry, result.Source = entry, "content"
 	}
 	if len(result.Entry) == 0 {
+		result.cleanup()
 		return nil, errors.New("the server entry file is empty")
 	}
 	sum := sha256.Sum256(result.Entry)
