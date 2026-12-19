@@ -61,3 +61,23 @@ Return `Response::file(path)`, `Response::blob(key)`,
 `Response::asset(archive, path)` or `Response::transcode(TranscodeBody {..})`
 to let the agent stream the body. Implement `Server::websocket` and return
 `true` from `websocket_enabled` to handle WebSocket events.
+
+## Real-time servers: ticks, binary WebSockets, memory
+
+See section 4d of the hosted contract. Declare what you use in
+`server.requires` (`server.tick`, `ws.binary`).
+
+- `"tick": {"hz": 30}` (1–60) calls `Server::on_tick` with a `TickContext`
+  (`store_id`, `now`, `dt_ms`, `tick`) that often, serialized with other
+  calls. Late ticks are dropped, so step by `dt_ms`. Return `Ok(true)` to
+  pause until the next request or WebSocket event; the default
+  implementation pauses, so override it to keep ticking.
+- `WsEvent.binary` is `Some(bytes)` for a binary frame. Reply with
+  `WsReply { send_binary: vec![..], ..Default::default() }`, or call
+  `host::ws::send_binary(conn_id, &bytes)`. `host::ws::send_many(&ids,
+  Some(text), None)` (or `None, Some(bytes)`) sends one frame to many
+  connections in one host call and returns the ids that could not take it.
+- `"memoryMB": 512` (128–1024, default 128) raises the module's memory
+  limit; entries may be up to 64 MiB.
+- C/C++ dependencies built with wasi-sdk `-fwasm-exceptions -mllvm
+  -wasm-use-legacy-eh=false` may throw and catch inside the module.

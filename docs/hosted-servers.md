@@ -40,7 +40,9 @@ known permissions with reasons of 20–400 characters, `quotaMB` 1–65536
 on `server.agent`, `connect` (https origins or path prefixes) only on
 `server.net`; ≤ 32 config fields with keys `^[a-zA-Z][a-zA-Z0-9_]{0,39}$`
 and types `string`, `number`, `boolean`, `enum` (with `values`) or
-`secret`.
+`secret`. Optional `memoryMB` (128–1024) and `tick` (`{hz}`, 1–60) are
+covered in [Real-time servers](#real-time-servers-ticks-binary-websockets-memory)
+(`manifest_realtime.go`).
 
 ## Install and lifecycle
 
@@ -88,7 +90,7 @@ input)`, `Close`, `Alive`, `MemoryBytes`) and call the same
 assistant are shared. This section describes the JavaScript runtime; see
 [Wasm servers](#wasm-servers-runtime-wasm) for the other.
 
-One QuickJS runtime per server (128 MB), calls serialized. Data crosses the
+One QuickJS runtime per server (128 MB, or `server.memoryMB`), calls serialized. Data crosses the
 boundary as JSON through a single Go binding; a prelude builds `host.*` and
 `console`. QuickJS's `std`, `os`, `print` and timer globals are removed, and
 the runtime's WASI root is a directory that does not exist, so even a
@@ -202,12 +204,12 @@ preview 1:
 ```
 
 `runtime` is `"js"` (the default) or `"wasm"`; a `js` entry ends in `.js`,
-a `wasm` entry in `.wasm`. The entry may be up to 32 MiB. Everything else is
+a `wasm` entry in `.wasm`. The entry may be up to 64 MiB. Everything else is
 the same for both runtimes: permissions, config, install and update, the
 HTTP surface, `server.handle`/hooks/assistant semantics, the host API
-operations, 128 MB of memory, the 10 s execution budget (host calls
-excluded), the 3-minute wall clock, serialized calls and crash-loop
-handling.
+operations, 128 MB of memory (`server.memoryMB` raises it), the 10 s
+execution budget (host calls excluded), the 3-minute wall clock,
+serialized calls and crash-loop handling.
 
 The agent runs the module with wazero (pure Go, compiled once when the server starts
 and reused when the runtime restarts). The module gets WASI clocks,
@@ -215,6 +217,17 @@ cryptographic randomness and stdout/stderr (each line goes to the server
 log: stdout as `info`, stderr as `warn`). It gets no files, directories,
 environment, arguments or sockets. A module that imports anything outside
 `wasi_snapshot_preview1` and `dynapp` is refused at start.
+
+The runtime enables the WebAssembly 2.0 features plus wazero's
+experimental exception handling (`experimental.CoreFeaturesExceptionHandling`,
+the standard `exnref` encoding). C++ built with wasi-sdk
+`-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false` can throw and catch;
+the legacy `try`/`catch` encoding is not supported.
+`shellagent/hosted/testdata/eh/` holds a C++ fixture and its `build.sh`.
+wazero v1.12.0's compiler corrupted locals across `try_table`
+(tetratelabs/wazero#2504, fixed after that release), so `go.mod` pins a
+main-branch commit that has the fix; move to the next tagged release when
+there is one.
 
 ### ABI v1
 
@@ -243,6 +256,8 @@ agent call:
   - `handle`, `I = {req, ctx}` (as for JS) → the response object
   - `hook`, `I = {name: "onInstall"|"onStart", ctx: {storeId}}` → `null`
   - `hook`, `I = {name:"onJob",ctx:{storeId,now}}` returns `{afterMs}` or `null`
+  - `hook`, `I = {name:"onTick",ctx:{storeId,now,dtMs,tick}}` returns `{pause:true}` or `null`
+  - `ws`, `I = {event, connId, req?, ctx?, text?, binary?}` → `{accept?, send?, sendBinary?}`
   - `prepare`, `I = {ctx}` returns a provider plan, and `complete`, `I = {reply,ctx}` returns a string (section 5)
   - `assistant`, `I = {}` → `{name, instructions, tools, skills?, prepare?:bool, complete?:bool}` or `null`
   - `tool`, `I = {name, args, ctx}` → any JSON value
@@ -284,7 +299,10 @@ Both SDKs run handlers natively for unit tests (`wasmserver.TestHost` /
 Both also cover the public-HTTP and media surface below: Go `FS`, `Media`,
 `Image`, `WS`, `Response.File/Blob/Asset/Transcode`, `Server.WebSocket`;
 Rust `host::fs`, `host::media`, `host::image`, `host::ws`,
-`Response::file/blob/asset/transcode`, `Server::websocket`.
+`Response::file/blob/asset/transcode`, `Server::websocket`. Real-time
+additions: Go `Server.Tick`, `WSEvent.Binary`, `WSReply.SendBinary`,
+`WS.SendBinary/SendMany/SendManyBinary`; Rust `Server::on_tick`,
+`WsEvent.binary`, `WsReply.send_binary`, `host::ws::send_binary/send_many`.
 
 ## HTTP surface
 
@@ -413,7 +431,7 @@ Make it idempotent. An error prevents deletion.
 
 Optional fields inside the server block are `minAgentVersion` (a three-part numeric version, for example `"0.1.133"`) and `requires` (an array of capability names). The agent checks them before fetching the runnable, before replacing an existing installation and on startup. An unknown or development agent version cannot meet a declared minimum. Older agents that predate these fields can ignore them. Upgrade the agent before relying on these checks.
 
-Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, blobs.read, blobs.zip, net.download, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
+Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, blobs.read, blobs.zip, net.download, server.tick, ws.binary, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
 
 ### Isolated background jobs
 
@@ -436,7 +454,7 @@ The wire contract is section 4c of the DynApp repository's
 Everything is generic: any server that speaks a third-party protocol or
 serves large files can use it. Capability names for `server.requires`:
 `http.public`, `fs.read`, `media.tools`, `media.transcode`, `body.stream`,
-`ws`. `runtimeInfo` also reports `mediaTools` and `imageDecoder`.
+`ws` (and `ws.binary`, below). `runtimeInfo` also reports `mediaTools` and `imageDecoder`.
 
 WebSockets work on both listeners: `server.http.websocket` paths upgrade
 on the public listener, and `server.websocket` paths on the
@@ -487,9 +505,54 @@ on (`ListenerMode` `lan`); otherwise the public listener is loopback-only.
 - The public listener admits 16 requests and 64 MiB of bodies at a time,
   allows a DynApp bearer only as the sole Authorization credential, checks
   the WebSocket handshake and origin before the guest, bounds queued
-  WebSocket text (4 MiB per connection, 32 MiB per server), and closes LAN
+  WebSocket frames by raw size (4 MiB per connection, 32 MiB per server), and closes LAN
   connections when their address is revoked.
 - A runtime restart stops transcodes and closes WebSockets.
+
+## Real-time servers: ticks, binary WebSockets, memory
+
+The wire contract is section 4d of the DynApp repository's
+`docs/hosted-servers.md`. Capability names for `server.requires`:
+`server.tick`, `ws.binary` (binary frames and `ws.sendMany`).
+
+```json
+"server": { "runtime": "wasm", "entry": "server.wasm", "memoryMB": 512, "tick": { "hz": 30 },
+  "websocket": ["/play"], "requires": ["server.tick", "ws.binary", "ws"] }
+```
+
+**Ticks** (`tick.go`). With `server.tick {hz}` (1–60), a goroutine on the
+server's `backgroundWork` calls `s.call("hook", {name:"onTick",
+ctx:{storeId, now, dtMs, tick}})` from a `time.Ticker`. It shares the
+serialized call path and the per-call budget with requests; a timeout or
+trap restarts the runtime as usual. A tick that arrives a whole interval
+late (the ticker keeps one buffered while a call runs) is dropped, and
+the log reports dropped ticks and tick errors at most every 10 s. A
+`{pause:true}` reply parks the loop on a wake channel that `s.call`
+signals after every `handle` and `ws` call and after a runtime restart;
+wakes that arrived before the tick that paused are drained first. The
+loop ends with `host.work.ctx` on stop and starts again with the server.
+A JS server without `server.onTick`, a Go server without `Server.Tick`
+and a Rust server that keeps the default `on_tick` pause on their first
+tick.
+
+**Binary WebSocket frames** (`websocket.go`). Incoming binary frames reach
+the guest as `{event:"message", connId, binary:<base64>}`. `ws.send`
+accepts `{connId, bytes}` instead of `text`; a `ws` reply (open included)
+may carry `sendBinary:[base64]`, queued after `send`. `ws.sendMany
+{connIds (≤64), text|bytes}` validates the frame once, queues it to each
+connection and returns the ids that could not take it (closed, unknown,
+over budget) instead of failing. Queue entries carry the frame kind, and
+the per-connection (4 MiB) and per-server (32 MiB) budgets count raw
+bytes. Both listeners share `serveWebSocket`, so both get this. The
+browser relay (`shellagent/server_websockets.go`) already carried binary
+frames as `base64`, and the PWA Shell's `appShell.servers.websocket`
+sends `ArrayBuffer`/typed arrays and delivers binary messages as
+`ArrayBuffer`.
+
+**Memory** (`manifest_realtime.go`, `sandbox.go`). `server.memoryMB`
+(128–1024, default 128) sets wazero's memory-limit pages for a Wasm server
+and the QuickJS `MemoryLimit` for a JS server. Raising it in an update
+fails `covers`, so automatic updates pause for review.
 
 ### Image resizing and TurboJPEG
 

@@ -622,8 +622,8 @@ The agent can install and run **hosted DynApp servers**: store packages whose
 or, with `"runtime": "wasm"`, one WASI preview 1 WebAssembly module (write
 those in Go with [`wasmserver`](wasmserver/) or in Rust with
 [`wasmserver-rust`](wasmserver-rust/)). Each runs in its own sandbox on
-wazero (JavaScript through `github.com/fastschema/qjs`; 128 MB, one call at a
-time) and listens on a stable loopback port
+wazero (JavaScript through `github.com/fastschema/qjs`; 128 MB by default,
+up to 1024 MB with `server.memoryMB`, one call at a time) and listens on a stable loopback port
 (9100–9199) as a regular Phase 3a DynApp-aware server: serverkit descriptor
 and challenge, server-scoped tokens, `servers.list/verify`, mesh and relay
 access all work unchanged. The agent records each running server in its
@@ -666,6 +666,15 @@ Range support. WebSocket paths in `server.websocket` also upgrade on the
 DynApp-token listener, and browser apps reach them through their agent
 connection with `appShell.servers.websocket` (`servers.websocketOpen`,
 `websocketSend`, `websocketClose`, relayed as `rpc-event` frames).
+
+Real-time servers can declare `server.tick` (`{hz}` 1–60) for a fixed-rate
+`onTick` hook that drops late ticks and can pause until the next request or
+WebSocket event, exchange binary WebSocket frames (base64 on the wire) and
+fan one frame out with `ws.sendMany`, and raise their memory limit with
+`server.memoryMB` (128–1024). Wasm modules may use exception handling
+(C++ built with wasi-sdk `-fwasm-exceptions`). Capability names:
+`server.tick`, `ws.binary`. See "Real-time servers" in
+[docs/hosted-servers.md](docs/hosted-servers.md).
 
 ### Running a server package locally (`hosted-dev`)
 

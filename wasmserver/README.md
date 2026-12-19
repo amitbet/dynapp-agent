@@ -95,9 +95,28 @@ See section 4c of the hosted contract for the manifest (`server.http`,
 - Return `&wasmserver.Response{File: &wasmserver.FileBody{Path: p}}` (or
   `Blob`, `Asset`, `Transcode`) and the agent streams the body with Range.
   `Transcode` takes typed fields only; the agent builds the ffmpeg command.
-- Set `Server.WebSocket` for paths in `server.http.websocket`; reply
+- Set `Server.WebSocket` for paths in `server.websocket` or
+  `server.http.websocket`; reply
   `&WSReply{Accept: true}` to an `open` event, and call `WS.Send/Close/List`
   from any call.
 
 [testdata/mediaguest](testdata/mediaguest/main.go) uses these helpers; the
 agent's tests build and run it.
+
+## Real-time servers: ticks, binary WebSockets, memory
+
+See section 4d of the hosted contract. Declare what you use in
+`server.requires` (`server.tick`, `ws.binary`).
+
+- `"tick": {"hz": 30}` (1–60) calls `Server.Tick` with a `TickContext`
+  (`StoreID`, `Now`, `DtMs`, `Tick`) that often, serialized with other
+  calls. Late ticks are dropped, so step by `DtMs`. Return `pause` true to
+  stop ticking until the next request or WebSocket event; without `Tick`
+  the first tick pauses.
+- `WSEvent.Binary` holds a binary frame's payload (nil for text). Reply
+  with `WSReply.SendBinary`, or call `WS.SendBinary(connID, data)`.
+  `WS.SendMany(connIDs, text)` and `WS.SendManyBinary(connIDs, data)` send
+  one frame to many connections in one host call and return the ids that
+  could not take it.
+- `"memoryMB": 512` (128–1024, default 128) raises the module's memory
+  limit; entries may be up to 64 MiB.
