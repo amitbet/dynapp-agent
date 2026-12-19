@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: AmitBet.DynAppShellAgent
-PackageVersion: 0.1.146
+PackageVersion: 0.1.147
 InstallerType: zip
 NestedInstallerType: portable
 Commands:
@@ -9,31 +9,31 @@ UpgradeBehavior: install
 Installers:
   - Architecture: x64
     Scope: user
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.146/dynapp-shell-agent-0.1.146-windows-amd64.zip
-    InstallerSha256: E2391F838F76B8ADC0144219EAB45A3F484FAFAAA654A04F336E68600C5F99B8
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.147/dynapp-shell-agent-0.1.147-windows-amd64.zip
+    InstallerSha256: 358EE261354D4C3C0FD01452BC140E68AC273D1D976A9C1AC673411BD2365CF0
     NestedInstallerFiles:
-      - RelativeFilePath: dynapp-shell-agent-0.1.146-windows-amd64\dynapp-shell-agent.exe
+      - RelativeFilePath: dynapp-shell-agent-0.1.147-windows-amd64\dynapp-shell-agent.exe
         PortableCommandAlias: dynapp-shell-agent
   - Architecture: x64
     Scope: machine
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.146/dynapp-shell-agent-0.1.146-windows-amd64.zip
-    InstallerSha256: E2391F838F76B8ADC0144219EAB45A3F484FAFAAA654A04F336E68600C5F99B8
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.147/dynapp-shell-agent-0.1.147-windows-amd64.zip
+    InstallerSha256: 358EE261354D4C3C0FD01452BC140E68AC273D1D976A9C1AC673411BD2365CF0
     NestedInstallerFiles:
-      - RelativeFilePath: dynapp-shell-agent-0.1.146-windows-amd64\dynapp-shell-agent.exe
+      - RelativeFilePath: dynapp-shell-agent-0.1.147-windows-amd64\dynapp-shell-agent.exe
         PortableCommandAlias: dynapp-shell-agent
   - Architecture: arm64
     Scope: user
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.146/dynapp-shell-agent-0.1.146-windows-arm64.zip
-    InstallerSha256: 75552661750E3D7FEDC1406D17592D055218365A915DDD862A9ADE1D4AC4A857
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.147/dynapp-shell-agent-0.1.147-windows-arm64.zip
+    InstallerSha256: F146F1F0662603F69580ACAE470A2537AC945665960088ADC7C0C346B1BC4DAB
     NestedInstallerFiles:
-      - RelativeFilePath: dynapp-shell-agent-0.1.146-windows-arm64\dynapp-shell-agent.exe
+      - RelativeFilePath: dynapp-shell-agent-0.1.147-windows-arm64\dynapp-shell-agent.exe
         PortableCommandAlias: dynapp-shell-agent
   - Architecture: arm64
     Scope: machine
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.146/dynapp-shell-agent-0.1.146-windows-arm64.zip
-    InstallerSha256: 75552661750E3D7FEDC1406D17592D055218365A915DDD862A9ADE1D4AC4A857
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.147/dynapp-shell-agent-0.1.147-windows-arm64.zip
+    InstallerSha256: F146F1F0662603F69580ACAE470A2537AC945665960088ADC7C0C346B1BC4DAB
     NestedInstallerFiles:
-      - RelativeFilePath: dynapp-shell-agent-0.1.146-windows-arm64\dynapp-shell-agent.exe
+      - RelativeFilePath: dynapp-shell-agent-0.1.147-windows-arm64\dynapp-shell-agent.exe
         PortableCommandAlias: dynapp-shell-agent
 ManifestType: installer
 ManifestVersion: 1.6.0
