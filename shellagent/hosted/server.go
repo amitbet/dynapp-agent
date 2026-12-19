@@ -21,6 +21,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/tetratelabs/wazero"
+
 	"github.com/amitbet/dynapp-agent/serverkit"
 	"github.com/amitbet/dynapp-agent/shellagent/hosted/assistant"
 )
@@ -49,6 +51,7 @@ type server struct {
 	kit             *serverkit.Kit
 	host            *hostAPI
 	sandbox         sandbox
+	reads           *readPool
 	listener        net.Listener
 	httpServer      *http.Server
 	assistant       http.Handler
@@ -214,6 +217,9 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 		return err
 	}
 	host := &hostAPI{spec: pkg.Server, dataDir: dataDir, log: s.log, config: s.config, scanner: s.m.scanner(), client: s.m.opts.NetClient}
+	if pkg.Server.Runtime == RuntimeWasm {
+		host.wasmCache = wazero.NewCompilationCache()
+	}
 	host.work.ctx, host.work.cancel = context.WithCancel(context.Background())
 	if len(pkg.Server.Assets) > 0 {
 		if host.assets, err = openAssets(filepath.Join(s.dir, "code"), pkg.Server.Assets); err != nil {
@@ -310,10 +316,11 @@ func (s *server) bootSandbox(pkg *Package, runInstallHook bool) error {
 		return err
 	}
 	var shape struct {
-		Features  map[string]bool `json:"features"`
-		Handle    bool            `json:"handle"`
-		Assistant bool            `json:"assistant"`
-		WebSocket bool            `json:"websocket"`
+		ParallelGET []string        `json:"parallelGet"`
+		Features    map[string]bool `json:"features"`
+		Handle      bool            `json:"handle"`
+		Assistant   bool            `json:"assistant"`
+		WebSocket   bool            `json:"websocket"`
 	}
 	if err := json.Unmarshal(raw, &shape); err != nil {
 		return err
@@ -327,6 +334,14 @@ func (s *server) bootSandbox(pkg *Package, runInstallHook bool) error {
 		}
 	}
 	s.mu.Lock()
+	if wasm, ok := sb.(*wasmSandbox); ok && len(shape.ParallelGET) != 0 && s.reads == nil && s.sandbox == sb {
+		pool, err := newReadPool(wasm.host, wasm.code, shape.ParallelGET)
+		if err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		s.reads = pool
+	}
 	s.features = shape.Features
 	s.wsHandler = shape.WebSocket
 	s.mu.Unlock()
@@ -489,6 +504,8 @@ func (s *server) stopLocked(status, lastError string) {
 
 func (s *server) teardown() {
 	s.mu.Lock()
+	reads := s.reads
+	s.reads = nil
 	httpServer, sb, host, closer, public := s.httpServer, s.sandbox, s.host, s.assistantCloser, s.public
 	s.listener, s.httpServer, s.sandbox, s.host, s.kit, s.public = nil, nil, nil, nil, nil, nil
 	s.assistant, s.assistantCloser, s.tools = nil, nil, nil
@@ -508,6 +525,9 @@ func (s *server) teardown() {
 		_ = httpServer.Shutdown(ctx)
 		cancel()
 		_ = httpServer.Close()
+	}
+	if reads != nil {
+		reads.close()
 	}
 	if sb != nil {
 		sb.Close()
@@ -819,7 +839,17 @@ func (s *server) serveCallWith(w http.ResponseWriter, r *http.Request, identity 
 	request := jsRequest(r, body, public)
 	requestID := randomID()
 	ctx := s.callContext(identity, public, requestID)
-	raw, err := s.call("handle", map[string]any{"req": request, "ctx": ctx})
+	input := map[string]any{"req": request, "ctx": ctx}
+	s.mu.Lock()
+	reads := s.reads
+	s.mu.Unlock()
+	var raw json.RawMessage
+	if reads != nil && reads.matches(r.Method, r.URL.Path) {
+		ctx["isolated"] = true
+		raw, err = reads.call(r.Context(), s, input)
+	} else {
+		raw, err = s.call("handle", input)
+	}
 	request, body = nil, nil
 	afterCall()
 	if err != nil {

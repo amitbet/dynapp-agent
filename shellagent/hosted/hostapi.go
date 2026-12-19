@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/amitbet/dynapp-agent/shellagent/connect"
+	"github.com/tetratelabs/wazero"
 	"modernc.org/sqlite" // pure-Go SQLite with FTS5
 )
 
@@ -63,11 +64,12 @@ type hostAPI struct {
 	scanner SecretScanner
 	client  *http.Client
 
-	parent *hostAPI // isolated worker shares blob locks, quotas and downloads
-	dbOnce sync.Once
-	db     *sql.DB
-	conn   *sql.Conn
-	dbErr  error
+	wasmCache wazero.CompilationCache
+	parent    *hostAPI // isolated worker shares blob locks, quotas and downloads
+	dbOnce    sync.Once
+	db        *sql.DB
+	conn      *sql.Conn
+	dbErr     error
 
 	// Section 4c services; nil when the package does not use them.
 	media  *mediaJobs
@@ -83,6 +85,9 @@ type hostAPI struct {
 
 func (h *hostAPI) close() {
 	h.stopWork()
+	if h.wasmCache != nil {
+		_ = h.wasmCache.Close(context.Background())
+	}
 	if h.media != nil {
 		h.media.close()
 	}

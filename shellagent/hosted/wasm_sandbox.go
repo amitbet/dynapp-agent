@@ -106,6 +106,16 @@ func (sb *wasmSandbox) compileLocked() error {
 		WithCoreFeatures(wasmCoreFeatures).
 		WithMemoryLimitPages(uint32(sb.memoryLimit / wasmPageSize)).
 		WithCloseOnContextDone(true)
+	// Share compiled code only within this install. Each runtime retains
+	// its own module, host imports, linear memory and watchdog.
+	if h := sb.host; h != nil {
+		if h.parent != nil {
+			h = h.parent
+		}
+		if h.wasmCache != nil {
+			config = config.WithCompilationCache(h.wasmCache)
+		}
+	}
 	runtime := wazero.NewRuntimeWithConfig(ctx, config)
 	if _, err := wasi_snapshot_preview1.Instantiate(ctx, runtime); err != nil {
 		_ = runtime.Close(ctx)

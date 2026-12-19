@@ -573,3 +573,18 @@ or any other failure fall back to Go. A 12 MP JPEG to 480×360 takes about
 (`go test -bench . ./shellagent/imaging`; the TurboJPEG tests and
 benchmark use a Homebrew or `DYNAPP_TURBOJPEG` copy and skip without one).
 Release packages do not bundle the library yet.
+
+### Parallel Wasm reads
+
+A Wasm server can return `parallelGet` in its check response (Go SDK
+`Server.ParallelGET`). Declare up to 32 case-sensitive paths, for example
+`/Items/*/Images/*`. Each star matches one nonempty segment of the decoded
+path. Only GET and HEAD qualify. Other methods and paths stay on the main
+runtime. Older agents ignore the declaration.
+
+Up to three reusable workers per server run these handlers with
+`ctx.isolated` set. Each has its own globals, watchdog, memory limit and
+SQLite connection. Workers share compiled code, committed data, permissions
+and blob quota. They run module initialization but no install or startup
+hooks. Read current access rules from shared storage and keep session state
+and mutations on the main runtime. A failed worker is discarded independently.

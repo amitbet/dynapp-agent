@@ -53,7 +53,7 @@ func (h *hostAPI) invalidateZip(key string) {
 // The server owns durable cursors and due dates in its private database.
 func (h *hostAPI) jobs(s *server, source []byte) {
 	defer h.work.wg.Done()
-	var worker jobWorker
+	var worker isolatedWorker
 	defer worker.close()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -67,7 +67,7 @@ func (h *hostAPI) jobs(s *server, source []byte) {
 		var raw json.RawMessage
 		var err error
 		if h.spec.IsolatedJobs {
-			raw, err = worker.batch(s, h, source, input)
+			raw, err = worker.call(s, h, source, "jobs runtime", "hook", input)
 		} else {
 			raw, err = s.call("hook", input)
 		}
@@ -313,24 +313,24 @@ func (h *hostAPI) zipBatch(path string, a workArgs) (any, error) {
 	return map[string]any{"entries": entries, "next": a.Offset + int64(len(entries)), "total": len(files)}, nil
 }
 
-// The worker belongs to the scheduler goroutine. It never holds the request
+// Each worker has a single caller at a time. It never holds the request
 // sandbox lock. On failure discard the pinned connection as well, so even a
 // trap between BEGIN and COMMIT cannot strand a writer lock.
-type jobWorker struct {
+type isolatedWorker struct {
 	sb   sandbox
 	host *hostAPI
 }
 
-func (w *jobWorker) close() {
+func (w *isolatedWorker) close() {
 	if w.sb != nil {
 		w.sb.Close()
 	}
 	if w.host != nil {
 		w.host.close()
 	}
-	*w = jobWorker{}
+	*w = isolatedWorker{}
 }
-func (w *jobWorker) batch(s *server, h *hostAPI, source []byte, input any) (out json.RawMessage, err error) {
+func (w *isolatedWorker) call(s *server, h *hostAPI, source []byte, where, kind string, input any) (out json.RawMessage, err error) {
 	defer func() {
 		if err != nil {
 			w.close()
@@ -346,11 +346,11 @@ func (w *jobWorker) batch(s *server, h *hostAPI, source []byte, input any) (out 
 			return nil, err
 		}
 	}
-	out, err = s.timedCall(w.sb, "jobs runtime", "hook", input)
+	out, err = s.timedCall(w.sb, where, kind, input)
 	if err == nil && w.host.conn != nil {
-		// A batch cannot carry an open transaction across scheduler sleeps.
+		// Never carry a transaction into the next call.
 		if _, e := w.host.conn.ExecContext(context.Background(), "ROLLBACK"); e == nil {
-			return nil, errors.New("job left a transaction open")
+			return nil, errors.New(where + " left a transaction open")
 		}
 	}
 	return out, err

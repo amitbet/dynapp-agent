@@ -107,7 +107,9 @@ type Context struct {
 	API  string `json:"api"`
 	// Public is true for requests that arrived on a self-authenticated
 	// public listener (server.http).
-	Public    bool   `json:"public,omitempty"`
+	Public bool `json:"public,omitempty"`
+	// Isolated marks a GET dispatched to a separate worker without startup hooks.
+	Isolated  bool   `json:"isolated,omitempty"`
 	RequestID string `json:"requestId"`
 }
 
@@ -169,6 +171,9 @@ type Handler func(req *Request, ctx *Context) (*Response, error)
 // Server is the hosted server's code.
 type Server struct {
 	Features map[string]bool
+	// ParallelGET opts stateless GET/HEAD routes into isolated workers.
+	// A * matches one nonempty path segment. Older agents use Handle normally.
+	ParallelGET []string
 	// OnJob returns milliseconds until the next batch, or zero to stop.
 	OnJob func(*HookContext) (int64, error)
 	// Handle answers every authenticated request. Required.
@@ -310,6 +315,9 @@ func run(kind string, input json.RawMessage) (any, error) {
 		}
 		if len(server.Features) > 0 {
 			shape["features"] = server.Features
+		}
+		if len(server.ParallelGET) > 0 {
+			shape["parallelGet"] = server.ParallelGET
 		}
 		return shape, nil
 	case "handle":

@@ -199,3 +199,18 @@ func TestWebSocketBinary(t *testing.T) {
 		t.Fatalf("%q", calls)
 	}
 }
+
+func TestParallelGET(t *testing.T) {
+	Serve(&Server{ParallelGET: []string{"/art/*"}, Handle: func(_ *Request, ctx *Context) (*Response, error) {
+		return JSON(200, ctx.Isolated), nil
+	}})
+	defer Serve(nil)
+	shape, err := run("check", nil)
+	if err != nil || shape.(map[string]any)["parallelGet"].([]string)[0] != "/art/*" {
+		t.Fatal(shape, err)
+	}
+	result, err := run("handle", json.RawMessage(`{"req":{"method":"GET","path":"/art/a"},"ctx":{"isolated":true}}`))
+	if err != nil || result.(*Response).JSON != true {
+		t.Fatal(result, err)
+	}
+}
