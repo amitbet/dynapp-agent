@@ -662,7 +662,10 @@ read owner-chosen folders (`server.files`), run host ffprobe/ffmpeg
 including progressive and HLS transcodes (`server.media`), resize images
 on the host (`image.resize`, with an optional bundled TurboJPEG), and
 return file, blob, asset or transcode bodies that the agent streams with
-Range support.
+Range support. WebSocket paths in `server.websocket` also upgrade on the
+DynApp-token listener, and browser apps reach them through their agent
+connection with `appShell.servers.websocket` (`servers.websocketOpen`,
+`websocketSend`, `websocketClose`, relayed as `rpc-event` frames).
 
 ### Running a server package locally (`hosted-dev`)
 

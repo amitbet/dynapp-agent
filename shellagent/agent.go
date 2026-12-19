@@ -815,6 +815,8 @@ func (s *Server) serveAuthenticatedSocket(ctx context.Context, carrierSocket pro
 	}
 	bridges := newBridgeSet(&s.activeBridges)
 	defer bridges.closeAll()
+	serverSockets := newServerWebSockets()
+	defer serverSockets.closeAll()
 	processes := proc.NewSet(processSender(connection, ctx), ctx)
 	defer processes.CloseAll()
 	var presentation *presentationBridge
@@ -993,6 +995,13 @@ func (s *Server) serveAuthenticatedSocket(ctx context.Context, carrierSocket pro
 				if !httpCalls(len(data), func() { s.handleRPC(connection, workCtx, agents, request, body) }) {
 					rpcError(connection, ctx, request, errors.New("HTTP queue is full"))
 				}
+				continue
+			}
+			if request.Service == "servers" && isServerWebSocketMethod(request.Method) {
+				// A later frame can refresh grants while a dial is in flight.
+				snapshot := authentication
+				request.auth = &snapshot
+				s.handleServerWebSocketRPC(connection, ctx, serverSockets, request)
 				continue
 			}
 			s.handleRPC(connection, ctx, agents, request, body)
@@ -1350,6 +1359,7 @@ func protocolFeatures(version int, carriers ...carrierCapabilities) map[string]b
 		"httpBinaryReply":     true,
 		"httpReplyGzip":       true,
 		"servers":             true,
+		"serverWebSockets":    true,
 		"hostedServers":       true,
 		"multiplexedChannels": true,
 		"reliableStreams":     carrier.reliableStreams,

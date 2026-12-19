@@ -90,6 +90,10 @@ type Spec struct {
 	HTTP *HTTPSpec `json:"http,omitempty"`
 	// Assets are zip archives served straight from disk.
 	Assets []AssetSpec `json:"assets,omitempty"`
+	// WebSocket lists the paths that upgrade to WebSockets on the
+	// serverkit-authenticated listener (server.http.websocket covers the
+	// public one): exact, or a prefix ending "/*".
+	WebSocket []string `json:"websocket,omitempty"`
 }
 
 // Has reports whether the server declares permission.

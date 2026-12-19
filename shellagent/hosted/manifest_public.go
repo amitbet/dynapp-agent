@@ -69,12 +69,18 @@ func (s *Spec) asset(archive string) *AssetSpec {
 	return nil
 }
 
-// webSocketPath reports whether p is listed in server.http.websocket.
-func (s *Spec) webSocketPath(p string) bool {
-	if s.HTTP == nil {
-		return false
+// webSocketPath reports whether p upgrades to a WebSocket on the public
+// listener (server.http.websocket) or, with public false, on the
+// serverkit-authenticated one (server.websocket).
+func (s *Spec) webSocketPath(p string, public bool) bool {
+	patterns := s.WebSocket
+	if public {
+		if s.HTTP == nil {
+			return false
+		}
+		patterns = s.HTTP.WebSocket
 	}
-	for _, pattern := range s.HTTP.WebSocket {
+	for _, pattern := range patterns {
 		if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
 			if strings.HasPrefix(p, prefix) {
 				return true
@@ -84,6 +90,29 @@ func (s *Spec) webSocketPath(p string) bool {
 		}
 	}
 	return false
+}
+
+// hasWebSockets reports whether any listener accepts WebSockets.
+func (s *Spec) hasWebSockets() bool {
+	return len(s.WebSocket) > 0 || s.HTTP != nil && len(s.HTTP.WebSocket) > 0
+}
+
+// parseWebSocketPaths validates a websocket path list named field.
+func parseWebSocketPaths(list any, field string, authenticated bool) ([]string, error) {
+	items, ok := list.([]any)
+	if !ok || len(items) > maxWebSocketPaths {
+		return nil, fmt.Errorf("%s must list at most %d paths", field, maxWebSocketPaths)
+	}
+	var paths []string
+	for _, item := range items {
+		p, _ := item.(string)
+		if len(p) > 200 || !webSocketPathPattern.MatchString(p) || strings.Contains(p, "/../") || strings.Contains(p, "/./") ||
+			strings.HasSuffix(p, "/..") || strings.HasSuffix(p, "/.") || reservedPublicPath(p) || authenticated && reservedAuthenticatedPath(p) || slices.Contains(paths, p) {
+			return nil, fmt.Errorf("%s has an invalid path %q", field, p)
+		}
+		paths = append(paths, p)
+	}
+	return paths, nil
 }
 
 func (s *Spec) parsePublic(raw map[string]any) error {
@@ -101,18 +130,11 @@ func (s *Spec) parsePublic(raw map[string]any) error {
 			spec.Port = int(n)
 		}
 		if list, present := object["websocket"]; present && list != nil {
-			items, ok := list.([]any)
-			if !ok || len(items) > maxWebSocketPaths {
-				return fmt.Errorf("server.http.websocket must list at most %d paths", maxWebSocketPaths)
+			paths, err := parseWebSocketPaths(list, "server.http.websocket", false)
+			if err != nil {
+				return err
 			}
-			for _, item := range items {
-				p, _ := item.(string)
-				if len(p) > 200 || !webSocketPathPattern.MatchString(p) || strings.Contains(p, "/../") || strings.Contains(p, "/./") ||
-					strings.HasSuffix(p, "/..") || strings.HasSuffix(p, "/.") || reservedPublicPath(p) || slices.Contains(spec.WebSocket, p) {
-					return fmt.Errorf("server.http.websocket has an invalid path %q", p)
-				}
-				spec.WebSocket = append(spec.WebSocket, p)
-			}
+			spec.WebSocket = paths
 		}
 		if lan, present := object["lan"]; present && lan != nil {
 			flag, ok := lan.(bool)
@@ -122,6 +144,13 @@ func (s *Spec) parsePublic(raw map[string]any) error {
 			spec.LAN = flag
 		}
 		s.HTTP = spec
+	}
+	if list, present := raw["websocket"]; present && list != nil {
+		paths, err := parseWebSocketPaths(list, "server.websocket", true)
+		if err != nil {
+			return err
+		}
+		s.WebSocket = paths
 	}
 	if (s.HTTP != nil) != s.Has(PermHTTP) {
 		return errors.New("server.http and the server.http permission must be declared together")
@@ -196,6 +225,12 @@ func parseAsset(item any, entry string) (AssetSpec, error) {
 		asset.SPA = flag
 	}
 	return asset, nil
+}
+
+// reservedAuthenticatedPath reports paths the serverkit listener routes
+// before the guest (the assistant, when the server declares one).
+func reservedAuthenticatedPath(p string) bool {
+	return p == "/v1/assistant" || strings.HasPrefix(p, "/v1/assistant/")
 }
 
 // reservedPublicPath reports paths the host always answers itself.

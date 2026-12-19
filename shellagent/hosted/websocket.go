@@ -164,8 +164,8 @@ func (c *wsConn) dequeued(size int64) {
 }
 
 func (h *hostAPI) wsOp(op string, payload json.RawMessage) (any, error) {
-	if !h.spec.Has(PermHTTP) {
-		return nil, denied(PermHTTP)
+	if !h.spec.hasWebSockets() {
+		return nil, &hostError{Code: "PermissionDenied", Message: "the server declares no WebSocket paths (server.websocket or server.http.websocket)"}
 	}
 	if h.ws == nil {
 		return nil, &hostError{Code: "Unavailable", Message: "WebSockets are not running"}

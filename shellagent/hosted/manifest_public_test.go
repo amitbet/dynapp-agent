@@ -45,7 +45,7 @@ func TestParsePublicSpec(t *testing.T) {
 		t.Fatal("files/media permissions not parsed")
 	}
 	for path, want := range map[string]bool{"/socket": true, "/socket/x": false, "/live/a/b": true, "/live": false, "/other": false} {
-		if got := spec.webSocketPath(path); got != want {
+		if got := spec.webSocketPath(path, true); got != want {
 			t.Errorf("webSocketPath(%q) = %v", path, got)
 		}
 	}

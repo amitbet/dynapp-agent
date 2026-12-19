@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"nhooyr.io/websocket"
 	"strings"
 	"testing"
 	"time"
@@ -103,6 +104,26 @@ func newTestDynappServer(t *testing.T, apis ...string) *testDynappServer {
 				address = server.signAddress
 			}
 			_ = json.NewEncoder(w).Encode(map[string]string{"instanceId": server.id, "signature": signP1363(t, key, serverChallengeMessage(body.Nonce, address))})
+		case "/ws":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			ctx := r.Context()
+			_ = conn.Write(ctx, websocket.MessageText, []byte("auth:"+r.Header.Get("Authorization")+" origin:"+r.Header.Get("Origin")))
+			for {
+				kind, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				if string(data) == "bye" {
+					_ = conn.Close(4002, "bye")
+					return
+				}
+				_ = conn.Write(ctx, kind, append([]byte("echo:"), data...))
+			}
+		case "/ws-denied":
+			http.Error(w, "sign in", http.StatusUnauthorized)
 		case "/redirect-away":
 			http.Redirect(w, r, server.redirectTo, http.StatusFound)
 		case "/redirect-home":

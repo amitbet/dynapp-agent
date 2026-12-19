@@ -438,6 +438,16 @@ serves large files can use it. Capability names for `server.requires`:
 `http.public`, `fs.read`, `media.tools`, `media.transcode`, `body.stream`,
 `ws`. `runtimeInfo` also reports `mediaTools` and `imageDecoder`.
 
+WebSockets work on both listeners: `server.http.websocket` paths upgrade
+on the public listener, and `server.websocket` paths on the
+serverkit-authenticated one (no `server.http` needed; serverkit's
+middleware verifies the DynApp token before the open event). Streamed
+`file`/`blob`/`asset`/`transcode` bodies already share one call path
+(`serveCallWith`) on both. Browsers reach an authenticated-listener
+WebSocket through their agent connection: `servers.websocketOpen/Send/Close`
+and `rpc-event` frames, in `shellagent/server_websockets.go` (contract:
+the DynApp repository's `docs/mesh-network.md`, section 4).
+
 Where it lives in `shellagent/hosted`:
 
 | Piece | File |
@@ -450,7 +460,7 @@ Where it lives in `shellagent/hosted`:
 | `media.*`, ffmpeg/ffprobe discovery | `media_tools.go` |
 | Transcode validation, argument builder, HLS/progressive jobs | `transcode.go` |
 | `file`/`blob`/`asset`/`transcode` response bodies | `stream.go` |
-| WebSockets (`ws` call kind, `ws.*` ops) | `websocket.go` |
+| WebSockets (`ws` call kind, `ws.*` ops); `server.websocket` on the serverkit listener | `websocket.go`, `server.go` (`serveAuthenticated`) |
 
 Like other host calls, media and image work pauses the call watchdog, so it
 does not count against the 10 s budget; the 3-minute wall clock still

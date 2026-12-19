@@ -224,7 +224,7 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 	if pkg.Server.MediaTranscode() {
 		host.media = newMediaJobs(filepath.Join(dataDir, "transcode"), s.log)
 	}
-	if pkg.Server.HTTP != nil {
+	if pkg.Server.hasWebSockets() {
 		host.ws = newWSHub()
 	}
 	sb, err := newSandbox(pkg.Server, source, host, s.m.opts.CallBudget)
@@ -682,6 +682,16 @@ func (s *server) serveAuthenticated(w http.ResponseWriter, r *http.Request) {
 	pkg, assistant, host := s.pkg, s.assistant, s.host
 	s.mu.Unlock()
 	if host != nil && host.assets.serveMount(w, r) {
+		return
+	}
+	if pkg != nil && pkg.Server.webSocketPath(r.URL.Path, false) && isWebSocketUpgrade(r) &&
+		!(pkg.Server.Has(PermAgent) && (r.URL.Path == "/v1/assistant" || strings.HasPrefix(r.URL.Path, "/v1/assistant/"))) {
+		if err := checkWebSocketHandshake(r); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+			return
+		}
+		requestID := randomID()
+		s.serveWebSocket(w, r, jsRequest(r, nil, false), s.callContext(&identity, false, requestID), func() {})
 		return
 	}
 	if pkg != nil && pkg.Server.Has(PermAgent) && (r.URL.Path == "/v1/assistant" || strings.HasPrefix(r.URL.Path, "/v1/assistant/")) {

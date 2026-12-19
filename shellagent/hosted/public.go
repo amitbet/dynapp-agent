@@ -325,7 +325,7 @@ func (s *server) servePublic(w http.ResponseWriter, r *http.Request) {
 	if host.assets.serveMount(w, r) {
 		return
 	}
-	webSocket := pkg.Server.webSocketPath(r.URL.Path) && isWebSocketUpgrade(r)
+	webSocket := pkg.Server.webSocketPath(r.URL.Path, true) && isWebSocketUpgrade(r)
 	if webSocket {
 		if err := checkWebSocketHandshake(r); err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})

@@ -235,6 +235,17 @@ func sharedScopeError(auth *socketAuthentication, request message) string {
 				return ""
 			}
 		}
+		// A server WebSocket opens like http.request; send and close only
+		// name connections this socket opened.
+		if request.Service == "servers" && request.Method == "websocketOpen" {
+			parsed, err := url.Parse(stringValue(objectArg(request.Args, 0)["url"]))
+			if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && scopedHTTPTargetAllowed(auth, parsed) {
+				return ""
+			}
+		}
+		if request.Service == "servers" && (request.Method == "websocketSend" || request.Method == "websocketClose") {
+			return ""
+		}
 		// Phase 3a: a grantee may verify a server at one of its targets.
 		if request.Service == "servers" && request.Method == "verify" {
 			if address := parseTarget(stringValue(objectArg(request.Args, 0)["address"])); address != "" && scopedServerAddressAllowed(auth, address) {
