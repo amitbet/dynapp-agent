@@ -115,3 +115,26 @@ func TestGetBase64(t *testing.T) {
 		}
 	}
 }
+
+func TestWebSocketEventCarriesContext(t *testing.T) {
+	defer Serve(nil)
+	var seen *WSEvent
+	Serve(&Server{
+		Handle: func(*Request, *Context) (*Response, error) { return JSON(200, nil), nil },
+		WebSocket: func(event *WSEvent) (*WSReply, error) {
+			seen = event
+			return nil, nil
+		},
+	})
+	reply := string(Dispatch("ws", map[string]any{"event": "open", "connId": "c1", "req": map[string]any{"path": "/socket"},
+		"ctx": map[string]any{"user": map[string]any{"sub": "u1"}, "public": true, "requestId": "r"}}))
+	if reply != `{"ok":true,"result":{"accept":true}}` {
+		t.Fatal(reply)
+	}
+	if seen == nil || seen.Ctx == nil || seen.Ctx.User == nil || seen.Ctx.User.Sub != "u1" || !seen.Ctx.Public || seen.Req.Path != "/socket" {
+		t.Fatalf("%+v", seen)
+	}
+	if check := string(Dispatch("check", map[string]any{})); !strings.Contains(check, `"websocket":true`) {
+		t.Fatal(check)
+	}
+}

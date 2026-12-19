@@ -37,6 +37,14 @@ fn dispatches_like_the_agent() {
 
 struct Media;
 
+thread_local! {
+    static OPENED_BY: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+}
+
+fn opened_by() -> Option<String> {
+    OPENED_BY.with(|cell| cell.borrow().clone())
+}
+
 impl Server for Media {
     fn handle(&mut self, req: Request, ctx: Context) -> Result<Response, Error> {
         match req.path.as_str() {
@@ -63,6 +71,10 @@ impl Server for Media {
     }
 
     fn websocket(&mut self, event: dynapp_wasmserver::WsEvent) -> Result<Option<dynapp_wasmserver::WsReply>, Error> {
+        if event.event == "open" {
+            let user = event.ctx.as_ref().filter(|ctx| ctx.public).and_then(|ctx| ctx.user.as_ref()).map(|user| user.sub.clone());
+            OPENED_BY.with(|cell| *cell.borrow_mut() = user);
+        }
         if event.event == "message" {
             host::ws::send(&event.conn_id, &format!("echo:{}", event.text))?;
         }
@@ -100,7 +112,8 @@ fn media_helpers_and_websockets() {
     assert_eq!(hls["result"]["transcode"], json!({"jobId":"j","path":"/m/a.mkv","output":"hls","videoCodec":"h264","audioCodec":"aac","segmentIndex":3}));
     let echo = run(json!({"kind":"handle","input":{"req":{"path":"/x","queryAll":{"a":["1","2"]},"scheme":"http"},"ctx":{"user":null,"public":true}}}));
     assert_eq!(echo["result"]["json"], json!({"public":true,"all":{"a":["1","2"]},"scheme":"http"}));
-    assert_eq!(run(json!({"kind":"ws","input":{"event":"open","connId":"c1","req":{"path":"/socket"}}}))["result"], json!({"accept":true}));
+    assert_eq!(run(json!({"kind":"ws","input":{"event":"open","connId":"c1","req":{"path":"/socket"},"ctx":{"user":{"sub":"u9"},"public":true}}}))["result"], json!({"accept":true}));
+    assert_eq!(opened_by().as_deref(), Some("u9"));
     run(json!({"kind":"ws","input":{"event":"message","connId":"c1","text":"hi"}}));
     assert_eq!(sent.borrow().as_slice(), ["c1:echo:hi"]);
     let resized = host::image::resize(&host::image::Source { blob: "k".into(), ..Default::default() }, 2, 0, 80, "jpeg").unwrap();

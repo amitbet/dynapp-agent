@@ -55,13 +55,16 @@ type TranscodeBody struct {
 	SegmentFormat  string  `json:"segmentFormat,omitempty"` // ts | mp4 (fMP4); "init" segment is SegmentIndex -1 for mp4
 }
 
-// WSEvent is one WebSocket event: "open" (Req is set; reply Accept to
-// keep the connection), "message" (Text) or "close".
+// WSEvent is one WebSocket event: "open" (Req and Ctx are set; reply
+// Accept to keep the connection), "message" (Text) or "close".
 type WSEvent struct {
 	Event  string   `json:"event"`
 	ConnID string   `json:"connId"`
 	Req    *Request `json:"req,omitempty"`
 	Text   string   `json:"text,omitempty"`
+	// Ctx accompanies "open": User is set when the client sent a DynApp
+	// token, and Public is true.
+	Ctx *Context `json:"ctx,omitempty"`
 }
 
 // WSReply answers a WSEvent. Send is delivered to that connection.
