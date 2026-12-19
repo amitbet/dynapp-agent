@@ -1,11 +1,15 @@
 package hosted
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRealtimeManifestBounds(t *testing.T) {
@@ -110,6 +114,133 @@ func TestWasmExceptionHandling(t *testing.T) {
 		caught, _ := result["caught"].(string)
 		if !strings.HasPrefix(caught, "thrown from depth with input of ") || result["depth"] != float64(3) || result["unwound"] != unwound {
 			t.Fatalf("call %d: %s", call, raw)
+		}
+	}
+}
+
+const tickSource = `
+let ticks = 0, last = null, pause = false, slow = 0;
+globalThis.server = {
+  onTick(ctx) {
+    ticks++; last = ctx;
+    if (slow) { const end = Date.now() + slow; while (Date.now() < end) {} }
+    return pause ? { pause: true } : null;
+  },
+  handle(req) {
+    if (req.path === "/pause") pause = true;
+    if (req.path === "/resume") pause = false;
+    if (req.path === "/slow") slow = 45;
+    return { json: { ticks, last } };
+  },
+};`
+
+type tickState struct {
+	Ticks int `json:"ticks"`
+	Last  struct {
+		StoreID string `json:"storeId"`
+		Now     int64  `json:"now"`
+		DtMs    int64  `json:"dtMs"`
+		Tick    int64  `json:"tick"`
+	} `json:"last"`
+}
+
+func TestServerTickRatePauseResume(t *testing.T) {
+	manifest := notesManifest()
+	manifest["server"].(map[string]any)["tick"] = map[string]any{"hz": float64(50)}
+	dyner := newFakeDyner(t, manifest, tickSource)
+	m := newTestManager(t, dyner, t.TempDir(), nil)
+	entry, err := m.Install(context.Background(), "acme/notes-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := fmt.Sprintf("http://127.0.0.1:%d", entry.Port)
+	token := dyner.token(t, entry.InstanceID, "acme/notes", "u1")
+	state := func(path string) tickState {
+		t.Helper()
+		_, _, body := doRequest(t, "GET", base+path, token, "", nil)
+		var s tickState
+		if err := json.Unmarshal(body, &s); err != nil {
+			t.Fatalf("%s: %s", path, body)
+		}
+		return s
+	}
+
+	first := state("/state")
+	time.Sleep(500 * time.Millisecond)
+	running := state("/state")
+	// 50 Hz for half a second is 25 ticks; allow for a slow test machine.
+	if n := running.Ticks - first.Ticks; n < 10 || n > 30 {
+		t.Fatalf("%d ticks in 500ms at 50 Hz", n)
+	}
+	if running.Last.StoreID != "acme/notes-server" || running.Last.Tick != int64(running.Ticks) || running.Last.DtMs < 5 || running.Last.DtMs > 200 ||
+		time.Since(time.UnixMilli(running.Last.Now)) > 5*time.Second {
+		t.Fatalf("tick ctx %+v", running)
+	}
+
+	// Paused, the guest sees one tick per request (each request wakes it
+	// for a tick that pauses again), not 50 a second.
+	state("/pause")
+	time.Sleep(100 * time.Millisecond)
+	before := state("/state")
+	time.Sleep(500 * time.Millisecond)
+	after := state("/state")
+	if n := after.Ticks - before.Ticks; n > 2 {
+		t.Fatalf("%d ticks while paused", n)
+	}
+	state("/resume")
+	time.Sleep(400 * time.Millisecond)
+	if resumed := state("/state"); resumed.Ticks-after.Ticks < 8 {
+		t.Fatalf("only %d ticks after resuming", resumed.Ticks-after.Ticks)
+	}
+
+	// A guest slower than the tick interval has ticks dropped, not queued,
+	// and the log says so.
+	state("/slow")
+	waitFor(t, func() bool {
+		entries, _, _ := m.Logs("acme/notes-server", 0, 1000)
+		for _, entry := range entries {
+			if strings.Contains(entry.Message, "onTick is falling behind") {
+				return true
+			}
+		}
+		return false
+	})
+	slowStart := state("/state")
+	time.Sleep(500 * time.Millisecond)
+	if n := state("/state").Ticks - slowStart.Ticks; n > 13 {
+		t.Fatalf("%d ticks in 500ms with a 45ms onTick: ticks were queued", n)
+	}
+
+	// Stopping ends the ticks; starting again begins a new count.
+	if _, err := m.StopServer("acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartServer("acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if restarted := state("/state"); restarted.Ticks < 5 || restarted.Last.Tick != int64(restarted.Ticks) {
+		t.Fatalf("after restart %+v", restarted)
+	}
+}
+
+// A JavaScript server without onTick pauses on its first tick.
+func TestServerTickWithoutHandlerPauses(t *testing.T) {
+	sb := newTestSandbox(t, testSpec(t), `globalThis.server = { handle() { return {}; } };`)
+	raw, err := sb.Call("hook", map[string]any{"name": "onTick", "ctx": map[string]any{"tick": 1}})
+	if err != nil || string(raw) != `{"pause":true}` {
+		t.Fatalf("%s %v", raw, err)
+	}
+	if raw, err := sb.Call("hook", map[string]any{"name": "onStart", "ctx": map[string]any{}}); err != nil || string(raw) != "null" {
+		t.Fatalf("%s %v", raw, err)
+	}
+}
+
+func TestRuntimeInfoAdvertisesRealtime(t *testing.T) {
+	info := (&Manager{}).RuntimeInfo()
+	for _, name := range []string{CapServerTick, CapWSBinary} {
+		if !slices.Contains(info.Capabilities, name) {
+			t.Fatalf("%s missing from %v", name, info.Capabilities)
 		}
 	}
 }

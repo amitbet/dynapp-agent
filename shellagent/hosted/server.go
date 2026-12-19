@@ -280,6 +280,11 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 		host.work.wg.Add(1)
 		go host.jobs(s, source)
 	}
+	if pkg.Server.Tick != nil {
+		host.tick = newTickLoop(pkg.Server.Tick.Hz)
+		host.work.wg.Add(1)
+		go host.ticks(s)
+	}
 	s.log.Addf("info", "running on 127.0.0.1:%d (instance %s)", record.Port, kit.InstanceID())
 	s.m.logf("hosted server %s running on 127.0.0.1:%d", s.storeID, record.Port)
 	if s.m.opts.OnRunning != nil {
@@ -522,6 +527,10 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 	if sb == nil {
 		return nil, errSandboxStopped
 	}
+	if kind == "handle" || kind == "ws" {
+		// A request or WebSocket event resumes paused ticks.
+		defer s.currentHost().wakeTicks()
+	}
 	raw, err := s.timedCall(sb, "", kind, input)
 	if !errors.Is(err, ErrCallTimeout) && !errors.Is(err, ErrSandboxCrashed) {
 		return raw, err
@@ -557,6 +566,8 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 			host.media.reset()
 		}
 		host.ws.closeConns()
+		// The fresh runtime has not asked to pause.
+		defer host.wakeTicks()
 	}
 	if restartErr := s.bootSandbox(pkg, false); restartErr != nil {
 		s.log.Add("error", "restart failed: "+restartErr.Error())

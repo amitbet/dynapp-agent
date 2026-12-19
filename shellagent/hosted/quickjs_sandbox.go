@@ -132,7 +132,8 @@ const prelude = `(function () {
       }
       case "hook": {
         const fn = server[input.name];
-        return typeof fn === "function" ? fn.call(server, input.ctx) : null;
+        if (typeof fn === "function") return fn.call(server, input.ctx);
+        return input.name === "onTick" ? { pause: true } : null;
       }
       case "assistant": {
         const assistant = server.assistant;

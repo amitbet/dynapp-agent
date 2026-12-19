@@ -73,6 +73,7 @@ type hostAPI struct {
 	media  *mediaJobs
 	ws     *wsHub
 	assets *assetStore
+	tick   *tickLoop
 
 	work      backgroundWork
 	blobMu    sync.Mutex
