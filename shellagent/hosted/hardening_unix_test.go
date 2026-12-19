@@ -113,6 +113,9 @@ func TestTickPrunesAndEvictedSegmentRestarts(t *testing.T) {
 	spec.SegmentIndex = 3
 	started := time.Now()
 	_, err = m.segment(context.Background(), "ffmpeg", "k", spec, func(context.Context, *mediaJob) error {
+		if !job.exited() {
+			t.Error("previous encoder still running at replacement startup")
+		}
 		return &hostError{Code: "Unavailable", Message: "restarted"}
 	})
 	if err == nil || !strings.Contains(err.Error(), "restarted") || time.Since(started) > 5*time.Second {
@@ -120,5 +123,28 @@ func TestTickPrunesAndEvictedSegmentRestarts(t *testing.T) {
 	}
 	if !job.exited() {
 		t.Fatal("the old encoder kept running")
+	}
+}
+
+func TestAbandonedSegmentReapsEncoder(t *testing.T) {
+	m := newMediaJobs(t.TempDir(), newServerLog(filepath.Join(t.TempDir(), "log")))
+	defer m.close()
+	spec := &transcodeSpec{JobID: "client", Output: "hls", SegmentSeconds: 6}
+	m.mu.Lock()
+	job, _, err := m.newJobLocked(spec, "hls", "k")
+	if err == nil {
+		cmd := exec.Command("sleep", "30")
+		proc.ConfigureChild(cmd)
+		err = job.startProcess(cmd)
+	}
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = m.segment(ctx, "ffmpeg", "k", spec, nil)
+	if err != context.Canceled || !job.exited() {
+		t.Fatalf("abandoned segment: %v, exited %v", err, job.exited())
 	}
 }

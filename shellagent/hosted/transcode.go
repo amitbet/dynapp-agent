@@ -407,6 +407,7 @@ type mediaJob struct {
 	// earliest is the pruning cursor: segments below it were deleted.
 	earliest    int
 	lastRequest time.Time
+	waiters     int
 	lastSegment int
 	segmentSecs float64
 	paused      bool
@@ -753,14 +754,9 @@ func (m *mediaJobs) segment(ctx context.Context, ffmpeg string, key string, t *t
 	want := t.SegmentIndex
 	m.mu.Lock()
 	job := m.jobs[t.JobID]
-	var retired []*mediaJob
-	defer func() {
-		for _, old := range retired {
-			killJob(old)
-		}
-	}()
+	var retired *mediaJob
 	if job != nil && (job.key != key || job.kind != "hls") {
-		retired = append(retired, m.detachLocked(t.JobID))
+		retired = m.detachLocked(t.JobID)
 		job = nil
 	}
 	var carried *mediaJob
@@ -777,14 +773,17 @@ func (m *mediaJobs) segment(ctx context.Context, ffmpeg string, key string, t *t
 		highest := job.highestSegment()
 		m.mu.Lock()
 		if m.jobs[t.JobID] != job {
-			job = nil
+			// A stop or a newer request won while the lock was released.
+			// This stale request must not resurrect or replace its encoder.
+			m.mu.Unlock()
+			return "", &hostError{Code: "MediaError", Message: "the transcode was stopped or replaced"}
 		} else {
 			far := int(math.Ceil(restartAheadSeconds / t.SegmentSeconds))
 			evicted := want >= 0 && (want < job.earliest || want <= highest)
 			if want >= 0 && (want < job.start || evicted || want > highest+1+far || job.exited() && want > highest) {
 				m.log.Addf("info", "transcode %s restarts at segment %d (encoder at %d)", t.JobID, want, highest+1)
 				carried = job
-				retired = append(retired, m.detachLocked(t.JobID))
+				retired = m.detachLocked(t.JobID)
 				job = nil
 			} else if job.paused {
 				resumeProcess(job.cmd)
@@ -793,19 +792,19 @@ func (m *mediaJobs) segment(ctx context.Context, ffmpeg string, key string, t *t
 		}
 	}
 	if job == nil {
-		created, old, err := m.newJobLocked(t, "hls", key)
-		if old != nil {
-			retired = append(retired, old)
+		created, _, err := m.newJobLocked(t, "hls", key)
+		if err == nil && carried != nil {
+			created.burn, created.planned = carried.burn, carried.planned
 		}
+		m.mu.Unlock()
+		// Reap before claiming another process slot. Waiting until the
+		// replacement segment is served leaves the old encoder unreachable
+		// by stop() during a seek and can exhaust the process pool.
+		killJob(retired)
 		if err != nil {
-			m.mu.Unlock()
 			return "", err
 		}
 		job = created
-		if carried != nil {
-			job.burn, job.planned = carried.burn, carried.planned
-		}
-		m.mu.Unlock()
 		err = job.prepare(ctx, source)
 		var cmd *exec.Cmd
 		if err == nil {
@@ -822,14 +821,30 @@ func (m *mediaJobs) segment(ctx context.Context, ffmpeg string, key string, t *t
 			if m.jobs[t.JobID] == job {
 				m.detachLocked(t.JobID)
 			}
-			retired = append(retired, job)
 			m.mu.Unlock()
+			killJob(job)
 			return "", err
 		}
 	}
 	// A job another request is still preparing is waited on like a running
 	// one.
 	target, done := job.segmentPath(want), job.done
+	job.waiters++
+	abandoned := false
+	defer func() {
+		m.mu.Lock()
+		job.waiters--
+		// A disconnected player may never send a separate stop request.
+		// Never tear down a replacement or another pending segment request.
+		stop := abandoned && job.cmd != nil && job.waiters == 0 && m.jobs[job.id] == job
+		if stop {
+			m.detachLocked(job.id)
+		}
+		m.mu.Unlock()
+		if stop {
+			killJob(job)
+		}
+	}()
 	m.mu.Unlock()
 
 	deadline := time.NewTimer(segmentWait)
@@ -842,8 +857,10 @@ func (m *mediaJobs) segment(ctx context.Context, ffmpeg string, key string, t *t
 		}
 		select {
 		case <-ctx.Done():
+			abandoned = true
 			return "", ctx.Err()
 		case <-deadline.C:
+			abandoned = true
 			return "", &hostError{Code: "Timeout", Message: "the transcoder did not produce the segment in time"}
 		case <-done:
 			if job.ready(want) {
