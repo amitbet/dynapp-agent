@@ -3,6 +3,8 @@ package hosted
 import (
 	"bytes"
 	"context"
+	"crypto/pbkdf2"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -70,6 +72,18 @@ func TestCryptoKnownAnswers(t *testing.T) {
 	if err != nil || got != encB64(want) {
 		t.Fatalf("pbkdf2 op %v %v", got, err)
 	}
+	// hash: "SHA-512" (Jellyfin-style $PBKDF2-SHA512$ hashes).
+	got, err = cryptoCall(t, "crypto.pbkdf2", map[string]any{"password": "correct horse", "salt": encB64(salt), "iterations": 100000, "length": 64, "hash": "SHA-512"})
+	want, _ = pbkdf2.Key(sha512.New, "correct horse", salt, 100000, 64)
+	if err != nil || got != encB64(want) {
+		t.Fatalf("pbkdf2 sha512 op %v %v", got, err)
+	}
+	if prf, err := pbkdf2Hash("sha512"); err != nil || prf().Size() != 64 {
+		t.Fatal("sha512 alias")
+	}
+	if prf, err := pbkdf2Hash(""); err != nil || prf().Size() != 32 {
+		t.Fatal("default hash")
+	}
 }
 
 func TestCryptoValidation(t *testing.T) {
@@ -84,6 +98,7 @@ func TestCryptoValidation(t *testing.T) {
 		"float iterations":  {"crypto.pbkdf2", map[string]any{"password": "p", "salt": salt, "iterations": 100000.5, "length": 32}},
 		"short salt":        {"crypto.pbkdf2", map[string]any{"password": "p", "salt": encB64([]byte("1234567")), "iterations": 100000, "length": 32}},
 		"long output":       {"crypto.pbkdf2", map[string]any{"password": "p", "salt": salt, "iterations": 100000, "length": 65}},
+		"bad hash":          {"crypto.pbkdf2", map[string]any{"password": "p", "salt": salt, "iterations": 100000, "length": 32, "hash": "MD5"}},
 		"no password":       {"crypto.pbkdf2", map[string]any{"salt": salt, "iterations": 100000, "length": 32}},
 		"short aes key":     {"crypto.aesGcmEncrypt", map[string]any{"key": encB64(make([]byte, 16)), "plaintext": ""}},
 		"bad base64":        {"crypto.sha256", map[string]any{"data": "not base64!"}},

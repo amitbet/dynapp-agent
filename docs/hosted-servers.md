@@ -161,7 +161,7 @@ Always available. Every binary argument and result is standard base64
 | --- | --- | --- |
 | `sha256(dataB64)` | digest b64 (32 bytes) | |
 | `hmacSha256(keyB64, dataB64)` | MAC b64 (32 bytes) | key must not be empty |
-| `pbkdf2(password, saltB64, iterations, lengthBytes)` | key b64 | PBKDF2-HMAC-SHA256; `password` is a string (UTF-8, ≤ 4096 bytes); salt 8–1024 bytes; iterations integer 100 000–2 000 000; length 16–64 |
+| `pbkdf2(password, saltB64, iterations, lengthBytes, hash?)` | key b64 | PBKDF2-HMAC-SHA256, or PBKDF2-HMAC-SHA512 with `hash` `"SHA-512"` (to verify hashes other software made, such as Jellyfin's, natively); agents before 0.1.138 ignore `hash`, so check a known answer before relying on it; `password` is a string (UTF-8, ≤ 4096 bytes); salt 8–1024 bytes; iterations integer 100 000–2 000 000; length 16–64 |
 | `aesGcmEncrypt(keyB64, plaintextB64, aadB64?)` | `{iv, ciphertext}` | AES-256-GCM: key 32 bytes; `iv` is a random 12-byte nonce; `ciphertext` is the encrypted bytes followed by the 16-byte tag |
 | `aesGcmDecrypt(keyB64, ivB64, ciphertextB64, aadB64?)` | plaintext b64 | same AAD as encryption (absent = empty); `DecryptFailed` on a wrong key, AAD or changed data |
 | `sealKeyPair()` | `{publicKey, privateKey}` | P-256: `publicKey` is the 65-byte uncompressed point (`0x04‖X‖Y`); `privateKey` is the raw 32-byte big-endian scalar (not PKCS#8) |
@@ -259,7 +259,7 @@ answered `{"result": R}` or `{"error": {"code", "message"}}`:
 `{text}`, `secrets.redact` `{text, spans?}`; `config.get` `{}`; `log`
 `{level, message}`; `uuid` `{}`; `randomBase64` `{n}`; `net.request` (the
 JS options object), `net.download`, `net.downloadStatus`, `blobs.read`, `blobs.zip` (see background work above); `crypto.sha256` `{data}`, `crypto.hmacSha256` `{key,
-data}`, `crypto.pbkdf2` `{password, salt, iterations, length}`,
+data}`, `crypto.pbkdf2` `{password, salt, iterations, length, hash?}`,
 `crypto.aesGcmEncrypt` `{key, plaintext, aad?}`, `crypto.aesGcmDecrypt`
 `{key, iv, ciphertext, aad?}`, `crypto.sealKeyPair` `{}`, `crypto.seal`
 `{publicKey, plaintext}`, `crypto.open` `{privateKey, sealed}`,

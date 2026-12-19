@@ -10,9 +10,12 @@ import (
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"hash"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -104,6 +107,8 @@ type cryptoArgs struct {
 	A          *string     `json:"a"`
 	B          *string     `json:"b"`
 	Text       *string     `json:"text"`
+	// Hash selects the PBKDF2 PRF: "SHA-256" (default) or "SHA-512".
+	Hash string `json:"hash"`
 }
 
 // need decodes a required base64 argument.
@@ -181,7 +186,11 @@ func (h *hostAPI) cryptoOp(ctx context.Context, op string, payload json.RawMessa
 		if err != nil {
 			return nil, err
 		}
-		key, err := pbkdf2SHA256(*args.Password, salt, iterations, length)
+		prf, err := pbkdf2Hash(args.Hash)
+		if err != nil {
+			return nil, err
+		}
+		key, err := pbkdf2.Key(prf, *args.Password, salt, iterations, length)
 		if err != nil {
 			return nil, invalid("pbkdf2: %v", err)
 		}
@@ -310,6 +319,19 @@ func hmacSHA256(key, data []byte) []byte {
 
 // pbkdf2SHA256 is PBKDF2-HMAC-SHA256 without the host API's bounds (tests
 // use RFC vectors with small iteration counts).
+// pbkdf2Hash maps crypto.pbkdf2's hash argument to its PRF. SHA-512 lets
+// servers verify hashes other software made (Jellyfin stores
+// PBKDF2-SHA512) at native speed instead of inside the sandbox.
+func pbkdf2Hash(name string) (func() hash.Hash, error) {
+	switch strings.ToUpper(strings.ReplaceAll(name, "-", "")) {
+	case "", "SHA256":
+		return sha256.New, nil
+	case "SHA512":
+		return sha512.New, nil
+	}
+	return nil, invalid("hash must be SHA-256 or SHA-512")
+}
+
 func pbkdf2SHA256(password string, salt []byte, iterations, length int) ([]byte, error) {
 	return pbkdf2.Key(sha256.New, password, salt, iterations, length)
 }

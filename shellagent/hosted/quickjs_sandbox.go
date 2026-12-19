@@ -92,7 +92,7 @@ const prelude = `(function () {
     crypto: {
       sha256: (data) => call("crypto.sha256", { data: String(data) }),
       hmacSha256: (key, data) => call("crypto.hmacSha256", { key: String(key), data: String(data) }),
-      pbkdf2: (password, salt, iterations, length) => call("crypto.pbkdf2", { password: String(password), salt: String(salt), iterations: iterations, length: length }),
+      pbkdf2: (password, salt, iterations, length, hash) => call("crypto.pbkdf2", { password: String(password), salt: String(salt), iterations: iterations, length: length, hash: hash === undefined ? "" : String(hash) }),
       aesGcmEncrypt: (key, plaintext, aad) => call("crypto.aesGcmEncrypt", { key: String(key), plaintext: String(plaintext), aad: opt(aad) }),
       aesGcmDecrypt: (key, iv, ciphertext, aad) => call("crypto.aesGcmDecrypt", { key: String(key), iv: String(iv), ciphertext: String(ciphertext), aad: opt(aad) }),
       sealKeyPair: () => call("crypto.sealKeyPair", {}),
