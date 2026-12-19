@@ -645,6 +645,30 @@ func TestSelectedMKVRemux(t *testing.T) {
 			if json.Unmarshal(body, &durations) != nil || len(durations) != 3 {
 				t.Fatalf("audio plan: %s", body)
 			}
+			// The client keeps its original init segment across seek restarts.
+			// Both jobs must describe copied HEVC as hvc1, like the playlist.
+			audioURL := base + "&a=2&audio=1&job=downmix"
+			_, init := get(t, audioURL+"&i=-1", nil)
+			_, part := get(t, audioURL+"seek&i=1", nil)
+			for _, job := range []string{"downmix", "downmixseek"} {
+				get(t, fmt.Sprintf("http://127.0.0.1:%d/stop?job=%s", entry.PublicPort, job), nil)
+			}
+			seek := filepath.Join(dir, "downmix.mp4")
+			if err := os.WriteFile(seek, append(init, part...), 0600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command(tools.FFprobe, "-v", "error", "-show_entries", "stream=codec_tag_string,channels", "-of", "csv=p=0", seek).Output()
+			if err != nil || !strings.Contains(string(out), test.tag) || !strings.Contains(string(out), "mp4a,2") {
+				t.Fatalf("downmix streams %s %v", out, err)
+			}
+			vp, ap := firstPTS(t, tools.FFprobe, seek)
+			if math.Abs(vp-6) > .05 || math.Abs(vp-ap) > .05 {
+				t.Fatal("downmix seek drift", vp, ap)
+			}
+			if out, err := exec.Command(tools.FFmpeg, "-v", "error", "-xerror", "-i", seek, "-f", "null", "-").CombinedOutput(); err != nil {
+				t.Fatalf("downmix decode %v %s", err, out)
+			}
+
 		})
 	}
 }

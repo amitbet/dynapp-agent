@@ -44,6 +44,7 @@ var jobIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 // transcodeSpec is the guest's {transcode:{…}} body.
 type transcodeSpec struct {
+	copyHEVC        bool      // host-derived, never supplied by guest
 	audioBoundaries []float64 // host-derived keyframe times only
 	JobID           string    `json:"jobId"`
 	Path            string    `json:"path"`
@@ -293,6 +294,11 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 		args = append(args, "-vn")
 	case "copy":
 		args = append(args, "-map", videoRef)
+		if t.Output == "hls-audio" && t.copyHEVC {
+			// FFmpeg defaults to hev1 for copied Matroska video. Match
+			// the hvc1 sample entry used by the playlist and native muxer.
+			args = append(args, "-tag:v", "hvc1")
+		}
 	default:
 		var chain []string
 		if burn != nil && !burn.Bitmap {

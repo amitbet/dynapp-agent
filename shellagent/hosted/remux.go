@@ -42,6 +42,7 @@ type remuxEntry struct {
 }
 
 type remuxPlan struct {
+	copyHEVC   bool
 	mkv        *mkvremux.Plan
 	init       bytes.Buffer
 	tracks     [2]*mp4.TrakBox
@@ -456,7 +457,11 @@ func audioPlan(ctx context.Context, file *os.File, size int64, matroska bool, ke
 	if err != nil {
 		return nil, fmt.Errorf("keyframe scan: %w", err)
 	}
-	return planAudioBoundaries(boundaries)
+	plan, err := planAudioBoundaries(boundaries)
+	if err == nil && matroska {
+		plan.copyHEVC = mkvremux.IsHEVC(ctx, file, size, key.video, key.audio)
+	}
+	return plan, err
 }
 func planAudioBoundaries(boundaries []float64) (*remuxPlan, error) {
 	if len(boundaries) < 2 || boundaries[0] != 0 {

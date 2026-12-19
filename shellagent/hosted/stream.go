@@ -229,10 +229,17 @@ func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *ho
 		}
 		plan, err := host.media.remux.get(r.Context(), input.files[0], spec)
 		input.close()
-		if err != nil || spec.SegmentIndex >= len(plan.durations) {
-			return writeHostError(w, &hostError{Code: "NotFound", Message: "unavailable audio conversion segment"})
+		if err != nil {
+			if r.Context().Err() != nil {
+				return r.Context().Err()
+			}
+			return writeHostError(w, &hostError{Code: "NotFound", Message: "audio conversion index unavailable"})
+		}
+		if spec.SegmentIndex >= len(plan.durations) {
+			return writeHostError(w, &hostError{Code: "NotFound", Message: fmt.Sprintf("audio segment %d outside playlist of %d", spec.SegmentIndex, len(plan.durations))})
 		}
 		spec.audioBoundaries = plan.boundaries
+		spec.copyHEVC = plan.copyHEVC
 	}
 	key := spec.key(filepath.Join(path.root.real, path.rel))
 	source := func(ctx context.Context, job *mediaJob) error {

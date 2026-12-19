@@ -349,6 +349,12 @@ func (d *indexStore) lookup(ctx context.Context, path string, f *os.File, info o
 	}
 	if key.seconds == 0 && len(s.times) > 0 {
 		plan, err := planAudioBoundaries(s.times)
+		if err == nil {
+			var magic [4]byte
+			if _, e := f.ReadAt(magic[:], 0); e == nil && magic == [4]byte{0x1a, 0x45, 0xdf, 0xa3} {
+				plan.copyHEVC = mkvremux.IsHEVC(ctx, f, info.Size(), key.video, key.audio)
+			}
+		}
 		return plan, true, err
 	}
 	if key.seconds != 0 && len(s.packets) > 0 {

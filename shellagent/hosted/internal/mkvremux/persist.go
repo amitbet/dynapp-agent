@@ -160,13 +160,17 @@ func (s *source) unpack(b []byte, size int64) error {
 	return nil
 }
 
-// OpenIndex re-reads the selected codec configuration from the authorized
-// file and applies the same clock, validation and segmentation as Open.
-func OpenIndex(ctx context.Context, f *os.File, info os.FileInfo, seconds float64, video, audio int, data []byte) (*Plan, error) {
-	r := indexer{ctx: ctx, file: f, size: info.Size()}
+// IsHEVC reads only the selected Matroska track headers. The audio
+// conversion path must use the video sample entry advertised by HLS.
+func IsHEVC(ctx context.Context, f *os.File, size int64, video, audio int) bool {
 	var s source
+	return s.loadTracks(ctx, f, size, video, audio, true) && s.tracks[0].codec == hevcCodec
+}
+
+func (s *source) loadTracks(ctx context.Context, f *os.File, size int64, video, audio int, audioOnly bool) bool {
+	r := indexer{ctx: ctx, file: f, size: size}
 	done := errors.New("tracks read")
-	err := r.walk(element{end: info.Size()}, func(e element) error {
+	err := r.walk(element{end: size}, func(e element) error {
 		if e.id != 0x18538067 {
 			return nil
 		}
@@ -174,13 +178,20 @@ func OpenIndex(ctx context.Context, f *os.File, info os.FileInfo, seconds float6
 			if t.id != 0x1654ae6b {
 				return nil
 			}
-			if err := r.tracks(t, &s, video, audio, false); err != nil {
+			if err := r.tracks(t, s, video, audio, audioOnly); err != nil {
 				return err
 			}
 			return done
 		})
 	})
-	if err != done || !(seconds >= 1 && seconds <= 30) {
+	return err == done
+}
+
+// OpenIndex re-reads the selected codec configuration from the authorized
+// file and applies the same clock, validation and segmentation as Open.
+func OpenIndex(ctx context.Context, f *os.File, info os.FileInfo, seconds float64, video, audio int, data []byte) (*Plan, error) {
+	var s source
+	if !s.loadTracks(ctx, f, info.Size(), video, audio, false) || !(seconds >= 1 && seconds <= 30) {
 		return nil, unsupported
 	}
 	if err := s.unpack(data, info.Size()); err != nil {

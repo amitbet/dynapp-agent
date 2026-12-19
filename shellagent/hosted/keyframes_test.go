@@ -142,17 +142,24 @@ func measureKeyframes(t *testing.T, path string, synthetic bool) {
 			spec.SegmentFormat = "mp4"
 			spec.Container = "mp4"
 			spec.audioBoundaries = plan.boundaries
-			args := buildTranscodeArgs(&spec, path, nil, seg)
-			args = slices.Insert(args, slices.Index(args, "-map"), "-frames:v", "400")
-			cmd := exec.Command("ffmpeg", args...)
-			cmd.Dir = dir
-			if err := cmd.Run(); err != nil {
-				t.Fatal("test segment failed", err)
+			spec.copyHEVC = plan.copyHEVC
+			encode := func(folder string, index int) {
+				args := buildTranscodeArgs(&spec, path, nil, index)
+				args = slices.Insert(args, slices.Index(args, "-map"), "-frames:v", "400")
+				cmd := exec.Command("ffmpeg", args...)
+				cmd.Dir = folder
+				if err := cmd.Run(); err != nil {
+					t.Fatal("test segment failed", err)
+				}
 			}
-			init, err := os.ReadFile(filepath.Join(dir, "init.mp4"))
+			// A Web client keeps the original init when the encoder seeks.
+			initial := t.TempDir()
+			encode(initial, 0)
+			init, err := os.ReadFile(filepath.Join(initial, "init.mp4"))
 			if err != nil {
 				t.Fatal(err)
 			}
+			encode(dir, seg)
 			part, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("seg%d.m4s", seg)))
 			if err != nil {
 				t.Fatal(err)
@@ -161,9 +168,12 @@ func measureKeyframes(t *testing.T, path string, synthetic bool) {
 			if err = os.WriteFile(sample, append(init, part...), 0600); err != nil {
 				t.Fatal(err)
 			}
-			out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels,profile", "-of", "csv=p=0", sample).Output()
-			if err != nil || !strings.Contains(string(out), "aac,LC,2") {
+			out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels,profile,codec_tag_string", "-of", "csv=p=0", sample).Output()
+			if err != nil || !strings.Contains(string(out), "aac,LC,mp4a,2") || (plan.copyHEVC && !strings.Contains(string(out), "hvc1")) {
 				t.Fatalf("unexpected streams %s %v", out, err)
+			}
+			if out, e := exec.Command("ffmpeg", "-v", "error", "-xerror", "-i", sample, "-f", "null", "-").CombinedOutput(); e != nil || len(out) > 0 {
+				t.Fatalf("resumed decode %v %s", e, out)
 			}
 			vp, ap := firstPTS(t, "ffprobe", sample)
 			t.Logf("seek segment %d expected %.3fs video %.3fs audio %.3fs codecs %s", seg, plan.boundaries[seg], vp, ap, out)
