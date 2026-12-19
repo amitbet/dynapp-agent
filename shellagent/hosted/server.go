@@ -332,11 +332,11 @@ func (s *server) bootSandbox(pkg *Package, runInstallHook bool) error {
 	}
 	hookCtx := map[string]any{"storeId": s.storeID}
 	if runInstallHook {
-		if _, err := sb.Call("hook", map[string]any{"name": "onInstall", "ctx": hookCtx}); err != nil {
+		if _, err := s.timedCall(sb, "", "hook", map[string]any{"name": "onInstall", "ctx": hookCtx}); err != nil {
 			return fmt.Errorf("onInstall: %w", err)
 		}
 	}
-	if _, err := sb.Call("hook", map[string]any{"name": "onStart", "ctx": hookCtx}); err != nil {
+	if _, err := s.timedCall(sb, "", "hook", map[string]any{"name": "onStart", "ctx": hookCtx}); err != nil {
 		return fmt.Errorf("onStart: %w", err)
 	}
 	if pkg.Server.Has(PermAgent) {
@@ -522,7 +522,7 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 	if sb == nil {
 		return nil, errSandboxStopped
 	}
-	raw, err := sb.Call(kind, input)
+	raw, err := s.timedCall(sb, "", kind, input)
 	if !errors.Is(err, ErrCallTimeout) && !errors.Is(err, ErrSandboxCrashed) {
 		return raw, err
 	}
@@ -570,6 +570,41 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 	s.mu.Unlock()
 	s.log.Add("info", "runtime restarted")
 	return nil, err
+}
+
+// timedCall runs one sandbox call and logs it when it reaches
+// Options.SlowCall. where names the runtime ("" for the request runtime).
+func (s *server) timedCall(sb sandbox, where, kind string, input any) (json.RawMessage, error) {
+	threshold := s.m.opts.SlowCall
+	if threshold <= 0 {
+		return sb.Call(kind, input)
+	}
+	started := time.Now()
+	raw, err := sb.Call(kind, input)
+	if elapsed := time.Since(started); elapsed >= threshold {
+		label := describeCall(kind, input)
+		if where != "" {
+			label = where + " " + label
+		}
+		s.log.Addf("warn", "slow call: %s took %v", label, elapsed.Round(time.Millisecond))
+	}
+	return raw, err
+}
+
+// describeCall names a sandbox call for logs: the kind, plus the method
+// and path of a request.
+func describeCall(kind string, input any) string {
+	if fields, ok := input.(map[string]any); ok {
+		if request, ok := fields["req"].(map[string]any); ok {
+			method, _ := request["method"].(string)
+			path, _ := request["path"].(string)
+			return strings.TrimSpace(kind + " " + method + " " + path)
+		}
+		if name, ok := fields["name"].(string); ok && name != "" {
+			return kind + " " + name
+		}
+	}
+	return kind
 }
 
 // ---- HTTP ----

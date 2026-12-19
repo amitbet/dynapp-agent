@@ -74,8 +74,11 @@ func (h *hostAPI) jobs(s *server, source []byte) {
 		var next struct {
 			AfterMs int64 `json:"afterMs"`
 		}
-		if err != nil || json.Unmarshal(raw, &next) != nil {
-			s.log.Add("warn", "background batch failed, retrying in one minute")
+		if err == nil {
+			err = json.Unmarshal(raw, &next)
+		}
+		if err != nil {
+			s.log.Addf("warn", "background batch failed, retrying in one minute: %v", err)
 			next.AfterMs = 60000
 		}
 		if next.AfterMs <= 0 {
@@ -343,7 +346,7 @@ func (w *jobWorker) batch(s *server, h *hostAPI, source []byte, input any) (out 
 			return nil, err
 		}
 	}
-	out, err = w.sb.Call("hook", input)
+	out, err = s.timedCall(w.sb, "jobs runtime", "hook", input)
 	if err == nil && w.host.conn != nil {
 		// A batch cannot carry an open transaction across scheduler sleeps.
 		if _, e := w.host.conn.ExecContext(context.Background(), "ROLLBACK"); e == nil {

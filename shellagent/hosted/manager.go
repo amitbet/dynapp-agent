@@ -69,6 +69,9 @@ type Options struct {
 	PortLow, PortHigh int
 	// CallBudget overrides the 10 s JS budget per call (tests).
 	CallBudget time.Duration
+	// SlowCall, when positive, logs a warning for every sandbox call that
+	// takes at least this long (wall time, host ops included).
+	SlowCall time.Duration
 	// AgentVersion is reported by each server's /health.
 	AgentVersion string
 	// LANAddresses lists the LAN addresses the agent serves, for
@@ -327,6 +330,12 @@ func (m *Manager) RunningServers() []Running {
 // Install downloads storeID's latest revision, installs it enabled and
 // starts it.
 func (m *Manager) Install(ctx context.Context, storeID string) (Entry, error) {
+	return m.install(ctx, storeID, m.fetchRelease)
+}
+
+// install is Install with the release source as a parameter: Dyner
+// (fetchRelease) or a local package directory (InstallLocal).
+func (m *Manager) install(ctx context.Context, storeID string, source func(context.Context, string) (*release, error)) (Entry, error) {
 	if !ValidStoreID(storeID) {
 		return Entry{}, errors.New("storeId must be <owner>/<app>")
 	}
@@ -356,7 +365,7 @@ func (m *Manager) Install(ctx context.Context, storeID string) (Entry, error) {
 		m.mu.Unlock()
 		return Entry{}, err
 	}
-	release, err := m.fetchRelease(ctx, storeID)
+	release, err := source(ctx, storeID)
 	if err != nil {
 		return fail(err)
 	}
@@ -402,11 +411,14 @@ func (m *Manager) Update(ctx context.Context, storeID string) (Entry, error) {
 	return m.update(ctx, storeID, false)
 }
 func (m *Manager) update(ctx context.Context, storeID string, automatic bool) (Entry, error) {
+	return m.updateFrom(ctx, storeID, automatic, m.fetchRelease)
+}
+func (m *Manager) updateFrom(ctx context.Context, storeID string, automatic bool, source func(context.Context, string) (*release, error)) (Entry, error) {
 	s, err := m.get(storeID)
 	if err != nil {
 		return Entry{}, err
 	}
-	release, err := m.fetchRelease(ctx, storeID)
+	release, err := source(ctx, storeID)
 	if err != nil {
 		return s.entry(), err
 	}

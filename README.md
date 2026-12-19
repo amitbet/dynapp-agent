@@ -647,7 +647,7 @@ validate results. An additional `server.agent.submit` grant lets authenticated
 POST handlers queue a turn for the caller.
 
 Every server gets `host.crypto` without a permission: SHA-256, HMAC-SHA256,
-PBKDF2-SHA256 (100 000–2 000 000 iterations), AES-256-GCM, P-256 ECIES
+PBKDF2-SHA256 or -SHA512 (100 000–2 000 000 iterations), AES-256-GCM, P-256 ECIES
 `seal`/`open` with `sealKeyPair`, and `timingSafeEqual`, all on base64
 values of at most 1 MiB. Crypto time does not count against the 10 s
 JavaScript budget. Request handlers see `ctx.user.authTime` and
@@ -663,6 +663,45 @@ including progressive and HLS transcodes (`server.media`), resize images
 on the host (`image.resize`, with an optional bundled TurboJPEG), and
 return file, blob, asset or transcode bodies that the agent streams with
 Range support.
+
+### Running a server package locally (`hosted-dev`)
+
+`cmd/hosted-dev` installs and runs one server package from a local
+directory through the same `shellagent/hosted` code path the agent uses
+(manifest validation, compatibility check, install layout, Wasm/QuickJS
+sandbox, host ops, `server.assets`, the loopback serverkit listener and the
+`server.http` public listener), without Dyner or a running agent:
+
+```sh
+go run ./cmd/hosted-dev -package ../my-server -state /tmp/my-server-state \
+  -config mediaFolders=/srv/media -config ffmpegPath=/usr/bin/ffmpeg [-lan]
+```
+
+- `-package` is a directory with `app.json` and `content/` (the entry file
+  and `server.assets` archives). The store id is `updates.storeId`, else
+  `local/<id>`.
+- Installing grants every permission the manifest declares (printed at
+  start), as an owner-approved install does. `-config key=value` (repeatable)
+  sets owner configuration, including the owner-only `paths` folder grants
+  (comma-separated or repeated) and `ffmpegPath`. A grant matches the path
+  spelling the server uses or its resolved real path: on macOS, grant
+  `/tmp/media` if clients will type `/tmp/media` (it resolves to
+  `/private/tmp/media`).
+- `-state` defaults to a new temporary directory. Running again with the
+  same `-state` reinstalls over the previous install and keeps `data/`, the
+  ports and the configuration.
+- It prints the loopback serverkit port and the public port, streams the
+  server log to stdout, logs every sandbox call slower than `-slow`
+  (default 2 s; request, hook and isolated-jobs calls) and prints the
+  request runtime's memory and request counters every `-stats` interval.
+  `-lan` also binds the public listener on LAN addresses for packages with
+  `server.http.lan`. `-agent-version` defaults to the package's
+  `minAgentVersion`; `-port-low`/`-port-high` pick the loopback range
+  (default 19100–19199, away from an installed agent's 9100–9199).
+- Ctrl-C stops the server, its jobs, WebSockets and any ffmpeg processes.
+
+The installed agent is not involved: use a separate `-state` directory, never
+the agent's own state directory.
 
 See [docs/hosted-servers.md](docs/hosted-servers.md) for the sandbox API,
 the sealed-value format, limits, the HTTP surface and the extension points for secret scanning and the
