@@ -242,6 +242,13 @@ func TestRejectAmbiguousVideoClock(t *testing.T) {
 	}
 }
 
+func TestRejectInterleavedCRALeadingPictures(t *testing.T) {
+	p := Plan{video: []packet{{sync: true}, {pts: 66, sync: true, cra: true}, {pts: 99}, {pts: 33}}}
+	if err := p.videoClock(track{codec: hevcCodec, defaultNS: 33_333_333}); !errors.Is(err, unsupported) {
+		t.Fatalf("accepted interleaved leading picture: %v", err)
+	}
+}
+
 // Open GOPs must support both random access and lossless continuous playback.
 func TestHEVCOpenGOP(t *testing.T) {
 	if testing.Short() {
@@ -295,9 +302,18 @@ func TestHEVCOpenGOP(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil || len(out) > 0 {
 			t.Fatalf("seek %d %v %s", i, err, out)
 		}
-		s := p.segments[i]
-		if math.Abs(float64(p.video[s.videoStart].pts)/1000-start) > .025 || math.Abs(float64(s.audioStart*1024-1024)/48000-start) > .025 {
-			t.Fatal("seek drift", i, start, p.video[s.videoStart].pts, p.audio[s.audioStart].pts)
+		// Check the actual presentation clock after the MP4 edit lists.
+		seekPath := filepath.Join(dir, "seek.mp4")
+		if err := os.WriteFile(seekPath, append(bytes.Clone(p.init), part...), 0600); err != nil {
+			t.Fatal(err)
+		}
+		packets := probe(t, seekPath)
+		if len(packets[0]) == 0 || len(packets[1]) == 0 {
+			t.Fatal("missing seek samples")
+		}
+		vp, ap := packets[0][0].PTS, packets[1][0].PTS
+		if math.Abs(vp-start) > .025 || math.Abs(vp-ap) > .025 {
+			t.Fatal("seek drift", i, start, vp, ap)
 		}
 		start += dur
 	}
