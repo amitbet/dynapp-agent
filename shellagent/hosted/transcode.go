@@ -244,12 +244,25 @@ func planBurn(streams map[int][2]string, index int) (*subtitleBurn, error) {
 // working directory, so every output name is relative).
 func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, startSegment int) []string {
 	args := append([]string{}, baseToolArgs...)
+	hls := t.Output == "hls"
 	start := t.StartSeconds
-	if t.Output == "hls" {
+	if hls {
 		start = float64(startSegment) * t.SegmentSeconds
 	}
 	if start > 0 {
-		args = append(args, "-ss", formatSeconds(start))
+		seek := start
+		if hls && t.VideoCodec == "copy" {
+			// Input seeking lands on the keyframe before the target; half a
+			// second more lands on the target's own keyframe on most files
+			// (as Jellyfin does for HLS remuxing).
+			seek += 0.5
+		}
+		args = append(args, "-ss", formatSeconds(seek))
+		if hls && t.SegmentFormat == "mp4" && t.VideoCodec != "" {
+			// fMP4 needs it to keep audio in sync with video after a seek;
+			// MPEG-TS clients mishandle the resulting timestamps.
+			args = append(args, "-noaccurate_seek")
+		}
 	}
 	args = append(append(args, inputGuard...), "-i", input)
 
@@ -265,10 +278,16 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 	default:
 		var chain []string
 		if burn != nil && !burn.Bitmap {
-			// Input seeking restarts timestamps at zero; shift them back so
-			// the subtitle cues line up, then restart them.
-			shift := formatSeconds(start)
-			chain = append(chain, "setpts=PTS+"+shift+"/TB", "subtitles=f="+burn.Link+":si="+strconv.Itoa(burn.Relative), "setpts=PTS-STARTPTS")
+			subtitles := "subtitles=f=" + burn.Link + ":si=" + strconv.Itoa(burn.Relative)
+			if hls {
+				// HLS keeps source timestamps (-copyts), so cues line up.
+				chain = append(chain, subtitles)
+			} else {
+				// Progressive input seeking restarts timestamps at zero;
+				// shift them back for the cues, then restart them.
+				shift := formatSeconds(start)
+				chain = append(chain, "setpts=PTS+"+shift+"/TB", subtitles, "setpts=PTS-STARTPTS")
+			}
 		}
 		if t.MaxWidth > 0 || t.MaxHeight > 0 {
 			width, height := t.MaxWidth, t.MaxHeight
@@ -306,8 +325,15 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 		if t.MaxFramerate > 0 {
 			args = append(args, "-fpsmax", strconv.FormatFloat(t.MaxFramerate, 'f', -1, 64))
 		}
-		if t.Output == "hls" {
-			args = append(args, "-force_key_frames", "expr:gte(t,n_forced*"+strconv.FormatFloat(t.SegmentSeconds, 'f', -1, 64)+")")
+		if hls {
+			// With -copyts, t is source time, so key frames land on
+			// multiples of segmentSeconds whatever the start segment.
+			args = append(args, "-force_key_frames:0", "expr:gte(t,n_forced*"+strconv.FormatFloat(t.SegmentSeconds, 'f', -1, 64)+")")
+			if t.VideoCodec == "h264" {
+				// Keep x264 from adding scene-cut key frames that split
+				// segments early.
+				args = append(args, "-sc_threshold:v:0", "0")
+			}
 		}
 		if t.VideoCodec == "hevc" && t.Container == "mp4" {
 			args = append(args, "-tag:v", "hvc1")
@@ -332,15 +358,27 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 	}
 	args = append(args, "-sn", "-dn", "-map_chapters", "-1")
 
-	if t.Output == "hls" {
+	if hls {
+		// Like Jellyfin's HLS: keep source timestamps so a job restarted at
+		// segment N writes segment N at N x segmentSeconds; -start_at_zero
+		// (remuxing, burned subtitles) removes only the file's own start
+		// offset.
 		segment := strconv.FormatFloat(t.SegmentSeconds, 'f', -1, 64)
-		if start > 0 {
-			args = append(args, "-output_ts_offset", formatSeconds(start))
+		args = append(args, "-copyts", "-avoid_negative_ts", "disabled")
+		if t.VideoCodec == "copy" || burn != nil {
+			args = append(args, "-start_at_zero")
 		}
-		args = append(args, "-f", "hls", "-hls_time", segment, "-hls_list_size", "0", "-start_number", strconv.Itoa(startSegment),
+		args = append(args, "-max_muxing_queue_size", "128", "-f", "hls", "-max_delay", "5000000", "-hls_time", segment,
+			"-hls_list_size", "0", "-hls_playlist_type", "vod", "-start_number", strconv.Itoa(startSegment),
 			"-hls_flags", "temp_file+independent_segments")
 		if t.SegmentFormat == "mp4" {
 			args = append(args, "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", "seg%d.m4s")
+			if t.VideoCodec != "" {
+				// Write each fragment's real decode time (tfdt), so a
+				// fragment from a restarted job plays at its own time
+				// with any init segment.
+				args = append(args, "-hls_segment_options", "movflags=+frag_discont")
+			}
 		} else {
 			args = append(args, "-hls_segment_type", "mpegts", "-hls_segment_filename", "seg%d.ts")
 		}

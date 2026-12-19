@@ -156,7 +156,10 @@ func TestMediaToolsWithFFmpeg(t *testing.T) {
 	if response.StatusCode != 200 || response.Header.Get("Content-Type") != "video/mp2t" || len(body) == 0 || body[0] != 0x47 || response.Header.Get("Cache-Control") != "max-age=5" {
 		t.Fatalf("hls 0: %d %s %d bytes", response.StatusCode, response.Header.Get("Content-Type"), len(body))
 	}
-	segment := filepath.Join(t.TempDir(), "seg3.ts")
+	segmentDir := t.TempDir()
+	zero := filepath.Join(segmentDir, "seg0.ts")
+	_ = os.WriteFile(zero, body, 0o600)
+	segment := filepath.Join(segmentDir, "seg3.ts")
 	response, body = get(t, public+"/hls"+q+"&i=3", nil)
 	if response.StatusCode != 200 {
 		t.Fatalf("hls 3: %d %s", response.StatusCode, body)
@@ -170,8 +173,12 @@ func TestMediaToolsWithFFmpeg(t *testing.T) {
 	var startTime, duration float64
 	fmt.Sscan(fields[0], &startTime)
 	fmt.Sscan(fields[1], &duration)
-	if startTime < 5.9 || startTime > 7.6 || duration < 1.8 || duration > 2.2 {
-		t.Fatalf("segment 3 starts at %v and lasts %v; want about 6 and 2", startTime, duration)
+	// MPEG-TS adds a constant muxing delay; measure from segment 0.
+	zeroStart, _ := exec.Command(tools.FFprobe, "-v", "error", "-show_entries", "format=start_time", "-of", "default=nw=1:nk=1", zero).Output()
+	var offset float64
+	fmt.Sscan(strings.TrimSpace(string(zeroStart)), &offset)
+	if startTime-offset < 5.9 || startTime-offset > 6.1 || duration < 1.8 || duration > 2.2 {
+		t.Fatalf("segment 3 starts %v after segment 0 and lasts %v; want about 6 and 2", startTime-offset, duration)
 	}
 	// Asking far behind the job's start restarts it there.
 	if _, err := m.get("acme/notes-server"); err != nil {
@@ -281,4 +288,94 @@ func TestFFmpegPathIsOwnerOnly(t *testing.T) {
 	if effective[FFmpegPathConfigKey] != "" || len(effective["dirs"].([]string)) != 0 {
 		t.Fatalf("defaults applied: %v", effective)
 	}
+}
+
+// firstPTS returns the first video and audio packet times of a file.
+func firstPTS(t *testing.T, ffprobe, path string) (video, audio float64) {
+	t.Helper()
+	read := func(stream string) float64 {
+		out, err := exec.Command(ffprobe, "-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time",
+			"-read_intervals", "%+#1", "-of", "csv=p=0", path).Output()
+		if err != nil {
+			t.Fatalf("ffprobe %s: %v", path, err)
+		}
+		var value float64
+		if _, err := fmt.Sscan(strings.TrimSpace(strings.Split(string(out), "\n")[0]), &value); err != nil {
+			t.Fatalf("pts %q: %v", out, err)
+		}
+		return value
+	}
+	return read("v:0"), read("a:0")
+}
+
+// TestHLSRestartTimestamps starts jobs at segment 5 (a seek) and checks that
+// segment 5 plays at 5 x segmentSeconds: fMP4 decoded with its init
+// segment, and MPEG-TS on its own.
+func TestHLSRestartTimestamps(t *testing.T) {
+	tools := locateMediaTools("")
+	if tools.FFmpeg == "" || tools.FFprobe == "" || testing.Short() {
+		t.Skip("ffmpeg and ffprobe are not installed")
+	}
+	media := t.TempDir()
+	movie := filepath.Join(media, "movie.mkv")
+	generate := exec.Command(tools.FFmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=24",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=24", "-c:v", "libx264", "-preset", "ultrafast", "-g", "250", "-c:a", "aac", "-shortest", movie)
+	if out, err := generate.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg cannot generate test media: %v %s", err, out)
+	}
+	dyner := newFakeDyner(t, mediaManifest(), mediaSource)
+	m := newTestManager(t, dyner, t.TempDir(), func(o *Options) { o.CallBudget = 5 * time.Second })
+	if _, err := m.Install(context.Background(), "acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetConfig("acme/notes-server", map[string]any{"mediaFolders": []any{media}}); err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := m.Status("acme/notes-server")
+	base := fmt.Sprintf("http://127.0.0.1:%d/hls?p=%s", entry.PublicPort, movie)
+	fetch := func(query string) []byte {
+		t.Helper()
+		response, body := get(t, base+query, nil)
+		if response.StatusCode != 200 {
+			t.Fatalf("%s: %d %s", query, response.StatusCode, body)
+		}
+		return body
+	}
+	const want = 5 * 2.0 // segment 5, segmentSeconds 2
+	near := func(label string, got float64) {
+		t.Helper()
+		if got < want-0.15 || got > want+0.15 {
+			t.Errorf("%s first pts %.3f, want about %.1f", label, got, want)
+		}
+	}
+	dir := t.TempDir()
+
+	// fMP4: the job starts at segment 5; init + segment 5 decode at 10 s.
+	segment := fetch("&f=mp4&job=f&i=5")
+	init := fetch("&f=mp4&job=f&i=-1")
+	joined := filepath.Join(dir, "joined.mp4")
+	_ = os.WriteFile(joined, append(append([]byte{}, init...), segment...), 0o600)
+	video, audio := firstPTS(t, tools.FFprobe, joined)
+	near("fMP4 video", video)
+	near("fMP4 audio", audio)
+	// A later segment of the same job keeps counting from there.
+	next := filepath.Join(dir, "next.mp4")
+	_ = os.WriteFile(next, append(append([]byte{}, init...), fetch("&f=mp4&job=f&i=6")...), 0o600)
+	if video, _ := firstPTS(t, tools.FFprobe, next); video < 11.85 || video > 12.15 {
+		t.Errorf("fMP4 segment 6 first pts %.3f, want about 12", video)
+	}
+	get(t, fmt.Sprintf("http://127.0.0.1:%d/stop?job=f", entry.PublicPort), nil)
+
+	// MPEG-TS: the muxer adds the same constant delay to every segment of
+	// every job (-max_delay, as upstream), so segment 5 of a job restarted
+	// there must sit 5 x segmentSeconds after segment 0 of a fresh job.
+	first := filepath.Join(dir, "seg0.ts")
+	_ = os.WriteFile(first, fetch("&f=ts&job=t0&i=0"), 0o600)
+	get(t, fmt.Sprintf("http://127.0.0.1:%d/stop?job=t0", entry.PublicPort), nil)
+	ts := filepath.Join(dir, "seg5.ts")
+	_ = os.WriteFile(ts, fetch("&f=ts&job=t&i=5"), 0o600)
+	video0, audio0 := firstPTS(t, tools.FFprobe, first)
+	video, audio = firstPTS(t, tools.FFprobe, ts)
+	near("TS video (relative to segment 0)", video-video0)
+	near("TS audio (relative to segment 0)", audio-audio0)
 }
