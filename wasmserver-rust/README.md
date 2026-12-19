@@ -81,3 +81,28 @@ See section 4d of the hosted contract. Declare what you use in
   limit; entries may be up to 64 MiB.
 - C/C++ dependencies built with wasi-sdk `-fwasm-exceptions -mllvm
   -wasm-use-legacy-eh=false` may throw and catch inside the module.
+
+### Modules with C or C++ code
+
+A Rust `cdylib` for `wasm32-wasip1` has no `_initialize`, so wasm-ld wraps
+every export in calls to the global constructors and destructors. Pure Rust
+doesn't notice, but C++ statics are rebuilt on every agent call (a static
+registry that links itself into a list loops forever on the second call).
+Link the module as a real reactor, with the EH-enabled C++ runtime and,
+when C code calls `clock()`, the process-clock emulation:
+
+```sh
+SDK=/path/to/wasi-sdk SYS=$SDK/share/wasi-sysroot
+export CC_wasm32_wasip1=$SDK/bin/clang CXX_wasm32_wasip1=$SDK/bin/clang++ AR_wasm32_wasip1=$SDK/bin/llvm-ar
+export CFLAGS_wasm32_wasip1="--sysroot=$SYS -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false -D_WASI_EMULATED_PROCESS_CLOCKS"
+export CXXFLAGS_wasm32_wasip1="$CFLAGS_wasm32_wasip1 -fexceptions" CXXSTDLIB_wasm32_wasip1=c++
+export CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-L $SYS/lib/wasm32-wasip1/eh -L $SYS/lib/wasm32-wasip1 \
+  -C target-feature=+exception-handling -C link-arg=-lc++abi -C link-arg=-lunwind \
+  -C link-arg=-lwasi-emulated-process-clocks \
+  -C link-arg=$SYS/lib/wasm32-wasip1/crt1-reactor.o -C link-arg=--export=_initialize"
+```
+
+The module then exports `_initialize`, which the agent runs once per
+instance. Rayon users: there are no threads, so build the global pool with
+`ThreadPoolBuilder::new().num_threads(1).use_current_thread()` before
+anything uses it.
