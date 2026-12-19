@@ -1,15 +1,20 @@
 package hosted
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"nhooyr.io/websocket"
 )
 
 func TestRealtimeManifestBounds(t *testing.T) {
@@ -242,5 +247,133 @@ func TestRuntimeInfoAdvertisesRealtime(t *testing.T) {
 		if !slices.Contains(info.Capabilities, name) {
 			t.Fatalf("%s missing from %v", name, info.Capabilities)
 		}
+	}
+}
+
+const binaryWSSource = `
+globalThis.server = {
+  handle(req) {
+    const ids = host.ws.list();
+    if (req.path === "/many") return { json: { n: ids.length, failed: host.ws.sendMany(ids.concat(["gone"]), req.query.b ? { bytes: "AAEC/w==" } : { text: "all" }) } };
+    if (req.path === "/bin") { for (const id of ids) host.ws.sendBinary(id, "3q2+7w=="); return { json: { n: ids.length } }; }
+    if (req.path === "/bad") {
+      const codes = [];
+      for (const attempt of [() => host.ws.sendMany(ids, { bytes: "%%%" }), () => host.ws.sendBinary(ids[0], "%%%"),
+        () => host.ws.sendMany(new Array(65).fill(ids[0]), { text: "x" })]) {
+        try { attempt(); codes.push(null); } catch (error) { codes.push(error.code); }
+      }
+      return { json: { codes } };
+    }
+    return { json: {} };
+  },
+  websocket(event) {
+    if (event.event === "open") return { accept: true, sendBinary: ["/w=="] };
+    if (event.event === "message" && event.binary !== undefined) return { send: ["got " + event.binary], sendBinary: [event.binary] };
+    if (event.event === "message") return { send: ["text " + event.text] };
+    return null;
+  },
+};`
+
+// Binary frames in and out, ws.sendBinary and ws.sendMany, on the public
+// (server.http.websocket) and authenticated (server.websocket) listeners.
+func TestWebSocketBinaryFramesAndSendMany(t *testing.T) {
+	manifest := notesManifest(map[string]any{"permission": "server.http", "reason": "Lets clients on your network connect with their own accounts."})
+	block := manifest["server"].(map[string]any)
+	block["http"] = map[string]any{"websocket": []any{"/socket"}}
+	block["websocket"] = []any{"/live"}
+	block["requires"] = []any{"ws", "ws.binary"}
+	dyner := newFakeDyner(t, manifest, binaryWSSource)
+	m := newTestManager(t, dyner, t.TempDir(), nil)
+	entry, err := m.Install(context.Background(), "acme/notes-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	token := dyner.token(t, entry.InstanceID, "acme/notes", "u1")
+	public, err := websocketDial(ctx, fmt.Sprintf("ws://127.0.0.1:%d/socket", entry.PublicPort), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer public.Close(websocket.StatusNormalClosure, "")
+	authenticated, err := websocketDial(ctx, fmt.Sprintf("ws://127.0.0.1:%d/live", entry.Port), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authenticated.Close(websocket.StatusNormalClosure, "")
+	read := func(conn *websocket.Conn, wantKind websocket.MessageType, want []byte) {
+		t.Helper()
+		kind, data, err := conn.Read(ctx)
+		if err != nil || kind != wantKind || !bytes.Equal(data, want) {
+			t.Fatalf("read %v %q %v, want %v %q", kind, data, err, wantKind, want)
+		}
+	}
+	for _, conn := range []*websocket.Conn{public, authenticated} {
+		// The open reply's sendBinary.
+		read(conn, websocket.MessageBinary, []byte{0xff})
+		if err := conn.Write(ctx, websocket.MessageBinary, []byte{0, 1, 2, 0xff}); err != nil {
+			t.Fatal(err)
+		}
+		read(conn, websocket.MessageText, []byte("got AAEC/w=="))
+		read(conn, websocket.MessageBinary, []byte{0, 1, 2, 0xff})
+		if err := conn.Write(ctx, websocket.MessageText, []byte("hi")); err != nil {
+			t.Fatal(err)
+		}
+		read(conn, websocket.MessageText, []byte("text hi"))
+	}
+	base := fmt.Sprintf("http://127.0.0.1:%d", entry.PublicPort)
+	if _, body := get(t, base+"/bin", nil); !strings.Contains(string(body), `"n":2`) {
+		t.Fatalf("bin %s", body)
+	}
+	_, body := get(t, base+"/many", nil)
+	if !strings.Contains(string(body), `"n":2`) || !strings.Contains(string(body), `"failed":["gone"]`) {
+		t.Fatalf("sendMany text %s", body)
+	}
+	if _, body := get(t, base+"/many?b=1", nil); !strings.Contains(string(body), `"failed":["gone"]`) {
+		t.Fatalf("sendMany bytes %s", body)
+	}
+	for _, conn := range []*websocket.Conn{public, authenticated} {
+		read(conn, websocket.MessageBinary, []byte{0xde, 0xad, 0xbe, 0xef})
+		read(conn, websocket.MessageText, []byte("all"))
+		read(conn, websocket.MessageBinary, []byte{0, 1, 2, 0xff})
+	}
+	if _, body := get(t, base+"/bad", nil); !strings.Contains(string(body), `"codes":["InvalidArgument","InvalidArgument","InvalidArgument"]`) {
+		t.Fatalf("bad %s", body)
+	}
+}
+
+func websocketDial(ctx context.Context, url, token string) (*websocket.Conn, error) {
+	options := &websocket.DialOptions{}
+	if token != "" {
+		options.HTTPHeader = http.Header{"Authorization": {"Bearer " + token}}
+	}
+	conn, _, err := websocket.Dial(ctx, url, options)
+	return conn, err
+}
+
+func TestWebSocketFrameChecks(t *testing.T) {
+	text, encoded, bad := "hi", "AAE=", "%%"
+	if frame, err := newWSFrame(&text, nil); err != nil || frame.binary || string(frame.data) != "hi" || frame.kind() != websocket.MessageText {
+		t.Fatal(frame, err)
+	}
+	if frame, err := newWSFrame(nil, &encoded); err != nil || !frame.binary || !bytes.Equal(frame.data, []byte{0, 1}) || frame.kind() != websocket.MessageBinary {
+		t.Fatal(frame, err)
+	}
+	big := base64.StdEncoding.EncodeToString(make([]byte, maxWSFrame+1))
+	invalidUTF8 := string([]byte{0xff})
+	for _, c := range [][2]*string{{nil, nil}, {&text, &encoded}, {nil, &bad}, {nil, &big}, {&invalidUTF8, nil}} {
+		if _, err := newWSFrame(c[0], c[1]); err == nil {
+			t.Fatalf("accepted %v", c)
+		}
+	}
+	// Budgets count raw (decoded) bytes.
+	hub := newWSHub()
+	connCtx, cancelConn := context.WithCancel(context.Background())
+	defer cancelConn()
+	conn := &wsConn{id: "a", send: make(chan wsFrame, wsSendQueue), ctx: connCtx, cancel: cancelConn, hub: hub}
+	hub.conns["a"] = conn
+	failed, err := hub.sendMany([]string{"a", "b"}, nil, &encoded)
+	if err != nil || len(failed) != 1 || failed[0] != "b" || conn.queued.Load() != 2 || hub.queued.Load() != 2 {
+		t.Fatal(failed, err, conn.queued.Load(), hub.queued.Load())
 	}
 }

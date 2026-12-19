@@ -2,6 +2,7 @@ package hosted
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -16,7 +17,8 @@ import (
 
 // WebSockets on the server.http listener (section 4c). The guest sees
 // open, message and close events through the `ws` call kind, serialized
-// with every other call, and writes with ws.send from any call.
+// with every other call, and writes with ws.send / ws.sendMany from any
+// call. Text frames cross as strings, binary frames as base64.
 
 const (
 	maxWSConnections = 64
@@ -24,16 +26,59 @@ const (
 	wsPingInterval   = 30 * time.Second
 	wsWriteTimeout   = 30 * time.Second
 	wsSendQueue      = 256
-	// Queued, not yet written text: per connection (a slow client beyond
-	// it is closed) and per server (sends beyond it are refused).
+	// Queued, not yet written frame bytes: per connection (a slow client
+	// beyond it is closed) and per server (sends beyond it are refused).
 	wsConnQueueBytes   = 4 << 20
 	wsServerQueueBytes = 32 << 20
 )
 
+// wsFrame is one queued outgoing message.
+type wsFrame struct {
+	binary bool
+	data   []byte
+}
+
+func (f wsFrame) kind() websocket.MessageType {
+	if f.binary {
+		return websocket.MessageBinary
+	}
+	return websocket.MessageText
+}
+
+// newWSFrame checks one outgoing message: exactly one of text or base64
+// bytes.
+func newWSFrame(text, encoded *string) (wsFrame, error) {
+	switch {
+	case text != nil && encoded != nil:
+		return wsFrame{}, invalid("pass text or bytes, not both")
+	case text != nil:
+		if len(*text) > maxWSFrame {
+			return wsFrame{}, invalid("a WebSocket frame may be at most %d bytes", maxWSFrame)
+		}
+		if !utf8.ValidString(*text) {
+			return wsFrame{}, invalid("WebSocket text must be UTF-8")
+		}
+		return wsFrame{data: []byte(*text)}, nil
+	case encoded != nil:
+		if base64.StdEncoding.DecodedLen(len(*encoded)) > maxWSFrame+2 {
+			return wsFrame{}, invalid("a WebSocket frame may be at most %d bytes", maxWSFrame)
+		}
+		data, err := base64.StdEncoding.DecodeString(*encoded)
+		if err != nil {
+			return wsFrame{}, invalid("bytes must be standard base64")
+		}
+		if len(data) > maxWSFrame {
+			return wsFrame{}, invalid("a WebSocket frame may be at most %d bytes", maxWSFrame)
+		}
+		return wsFrame{binary: true, data: data}, nil
+	}
+	return wsFrame{}, invalid("text must be a string (or bytes a base64 string)")
+}
+
 type wsConn struct {
 	id     string
 	conn   *websocket.Conn
-	send   chan string
+	send   chan wsFrame
 	ctx    context.Context
 	cancel context.CancelFunc
 	once   sync.Once
@@ -122,22 +167,25 @@ func (c *wsConn) close(code websocket.StatusCode) {
 	})
 }
 
-// enqueue queues a text frame without blocking the caller (a guest call).
-// A connection whose queue passes its byte budget is closed (1008); a
-// frame that would pass the server's budget is refused.
-func (c *wsConn) enqueue(text string) error {
-	if len(text) > maxWSFrame {
-		return invalid("a WebSocket frame may be at most %d bytes", maxWSFrame)
+// enqueueText queues a text frame (see enqueue).
+func (c *wsConn) enqueueText(text string) error {
+	frame, err := newWSFrame(&text, nil)
+	if err != nil {
+		return err
 	}
-	if !utf8.ValidString(text) {
-		return invalid("WebSocket text must be UTF-8")
-	}
+	return c.enqueue(frame)
+}
+
+// enqueue queues a checked frame without blocking the caller (a guest
+// call). A connection whose queue passes its byte budget is closed (1008);
+// a frame that would pass the server's budget is refused.
+func (c *wsConn) enqueue(frame wsFrame) error {
 	select {
 	case <-c.ctx.Done():
 		return &hostError{Code: "NotFound", Message: "the connection is closed"}
 	default:
 	}
-	size := int64(len(text))
+	size := int64(len(frame.data))
 	if c.queued.Load()+size > wsConnQueueBytes {
 		c.close(websocket.StatusPolicyViolation)
 		return &hostError{Code: "Busy", Message: "the client is not reading; the connection was closed"}
@@ -148,7 +196,7 @@ func (c *wsConn) enqueue(text string) error {
 	}
 	c.queued.Add(size)
 	select {
-	case c.send <- text:
+	case c.send <- frame:
 		return nil
 	default:
 		c.dequeued(size)
@@ -171,9 +219,11 @@ func (h *hostAPI) wsOp(op string, payload json.RawMessage) (any, error) {
 		return nil, &hostError{Code: "Unavailable", Message: "WebSockets are not running"}
 	}
 	var args struct {
-		ConnID string      `json:"connId"`
-		Text   *string     `json:"text"`
-		Code   json.Number `json:"code"`
+		ConnID  string      `json:"connId"`
+		ConnIDs []string    `json:"connIds"`
+		Text    *string     `json:"text"`
+		Bytes   *string     `json:"bytes"`
+		Code    json.Number `json:"code"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -190,15 +240,19 @@ func (h *hostAPI) wsOp(op string, payload json.RawMessage) (any, error) {
 		sort.Strings(ids)
 		return ids, nil
 	}
+	if op == "ws.sendMany" {
+		return h.ws.sendMany(args.ConnIDs, args.Text, args.Bytes)
+	}
 	conn := h.ws.get(args.ConnID)
 	if conn == nil {
 		return nil, &hostError{Code: "NotFound", Message: "no such connection"}
 	}
 	if op == "ws.send" {
-		if args.Text == nil {
-			return nil, invalid("text must be a string")
+		frame, err := newWSFrame(args.Text, args.Bytes)
+		if err != nil {
+			return nil, err
 		}
-		return nil, conn.enqueue(*args.Text)
+		return nil, conn.enqueue(frame)
 	}
 	code := int64(websocket.StatusNormalClosure)
 	if args.Code != "" {
@@ -214,9 +268,50 @@ func (h *hostAPI) wsOp(op string, payload json.RawMessage) (any, error) {
 	return nil, nil
 }
 
+// sendMany queues one frame to each listed connection. Per-connection
+// budgets apply; the ids that could not take the frame (closed, unknown,
+// over budget) are returned instead of failing the call.
+func (h *wsHub) sendMany(ids []string, text, encoded *string) ([]string, error) {
+	if len(ids) > maxWSConnections {
+		return nil, invalid("connIds may list at most %d connections", maxWSConnections)
+	}
+	frame, err := newWSFrame(text, encoded)
+	if err != nil {
+		return nil, err
+	}
+	failed := []string{}
+	for _, id := range ids {
+		conn := h.get(id)
+		if conn == nil || conn.enqueue(frame) != nil {
+			failed = append(failed, id)
+		}
+	}
+	return failed, nil
+}
+
 type wsReply struct {
 	Accept bool     `json:"accept"`
 	Send   []string `json:"send"`
+	// SendBinary holds base64 binary frames, queued after Send.
+	SendBinary []string `json:"sendBinary"`
+}
+
+// queueReply queues the frames a ws reply carries.
+func (s *server) queueReply(c *wsConn, reply wsReply) {
+	for _, text := range reply.Send {
+		if err := c.enqueueText(text); err != nil {
+			s.log.Addf("warn", "WebSocket send dropped: %v", err)
+		}
+	}
+	for _, encoded := range reply.SendBinary {
+		frame, err := newWSFrame(nil, &encoded)
+		if err == nil {
+			err = c.enqueue(frame)
+		}
+		if err != nil {
+			s.log.Addf("warn", "WebSocket send dropped: %v", err)
+		}
+	}
 }
 
 // serveWebSocket runs one connection on a declared path.
@@ -260,24 +355,22 @@ func (s *server) serveWebSocket(w http.ResponseWriter, r *http.Request, request,
 	}
 	conn.SetReadLimit(maxWSFrame)
 	connCtx, cancel := context.WithCancel(context.Background())
-	c := &wsConn{id: id, conn: conn, send: make(chan string, wsSendQueue), ctx: connCtx, cancel: cancel, hub: hub}
+	c := &wsConn{id: id, conn: conn, send: make(chan wsFrame, wsSendQueue), ctx: connCtx, cancel: cancel, hub: hub}
 	if !hub.attach(c) {
 		cancel()
 		_ = conn.Close(websocket.StatusGoingAway, "")
 		return
 	}
 	attached = true
-	for _, text := range reply.Send {
-		_ = c.enqueue(text)
-	}
+	s.queueReply(c, reply)
 	go s.wsWriter(c)
 	s.wsReader(c)
 	hub.remove(id)
 	c.close(websocket.StatusNormalClosure)
 	for drained := false; !drained; {
 		select {
-		case text := <-c.send:
-			c.dequeued(int64(len(text)))
+		case frame := <-c.send:
+			c.dequeued(int64(len(frame.data)))
 		default:
 			drained = true
 		}
@@ -291,28 +384,28 @@ func (s *server) wsClosed(id string) {
 	}
 }
 
-// wsReader delivers text frames to the guest until the connection ends.
+// wsReader delivers frames to the guest until the connection ends: text
+// as "text", binary as base64 "binary".
 func (s *server) wsReader(c *wsConn) {
 	for {
 		kind, data, err := c.conn.Read(context.Background())
 		if err != nil {
 			return
 		}
-		if kind != websocket.MessageText {
-			continue
+		event := map[string]any{"event": "message", "connId": c.id}
+		if kind == websocket.MessageBinary {
+			event["binary"] = base64.StdEncoding.EncodeToString(data)
+		} else {
+			event["text"] = string(data)
 		}
-		raw, err := s.call("ws", map[string]any{"event": "message", "connId": c.id, "text": string(data)})
+		raw, err := s.call("ws", event)
 		if err != nil {
 			s.log.Addf("warn", "WebSocket message failed: %v", err)
 			continue
 		}
 		var reply wsReply
 		if json.Unmarshal(raw, &reply) == nil {
-			for _, text := range reply.Send {
-				if err := c.enqueue(text); err != nil {
-					s.log.Addf("warn", "WebSocket send dropped: %v", err)
-				}
-			}
+			s.queueReply(c, reply)
 		}
 	}
 }
@@ -325,8 +418,8 @@ func (s *server) wsWriter(c *wsConn) {
 		// Give back the budget of frames that will never be written.
 		for {
 			select {
-			case text := <-c.send:
-				c.dequeued(int64(len(text)))
+			case frame := <-c.send:
+				c.dequeued(int64(len(frame.data)))
 			default:
 				return
 			}
@@ -336,11 +429,11 @@ func (s *server) wsWriter(c *wsConn) {
 		select {
 		case <-c.ctx.Done():
 			return
-		case text := <-c.send:
+		case frame := <-c.send:
 			ctx, cancel := context.WithTimeout(c.ctx, wsWriteTimeout)
-			err := c.conn.Write(ctx, websocket.MessageText, []byte(text))
+			err := c.conn.Write(ctx, frame.kind(), frame.data)
 			cancel()
-			c.dequeued(int64(len(text)))
+			c.dequeued(int64(len(frame.data)))
 			if err != nil {
 				c.close(websocket.StatusGoingAway)
 				return

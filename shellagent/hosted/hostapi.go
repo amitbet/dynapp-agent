@@ -148,7 +148,7 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 		return h.mediaOp(ctx, op, payload)
 	case "image.info", "image.resize":
 		return h.imageOp(ctx, op, payload)
-	case "ws.send", "ws.close", "ws.list":
+	case "ws.send", "ws.sendMany", "ws.close", "ws.list":
 		return h.wsOp(op, payload)
 	case "db.exec", "db.query":
 		if !h.spec.Has(PermStore) {

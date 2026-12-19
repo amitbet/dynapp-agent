@@ -85,6 +85,13 @@ const prelude = `(function () {
     },
     ws: {
       send: (connId, text) => { call("ws.send", { connId: String(connId), text: String(text) }); },
+      sendBinary: (connId, base64) => { call("ws.send", { connId: String(connId), bytes: String(base64) }); },
+      sendMany: (connIds, frame) => {
+        const message = frame || {};
+        const args = { connIds: Array.prototype.map.call(connIds || [], String) };
+        if (message.bytes !== undefined && message.bytes !== null) args.bytes = String(message.bytes); else args.text = String(message.text);
+        return call("ws.sendMany", args);
+      },
       close: (connId, code) => { call("ws.close", code === undefined || code === null ? { connId: String(connId) } : { connId: String(connId), code: code }); },
       list: () => call("ws.list", {}),
     },

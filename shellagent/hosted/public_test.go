@@ -41,6 +41,7 @@ globalThis.server = {
   websocket(event) {
     if (event.event === "open") opens++;
     if (event.event === "open") return { accept: event.req.query.deny !== "1", send: ["hello " + event.connId.length] };
+    if (event.event === "message" && event.binary !== undefined) return { sendBinary: [event.binary] };
     if (event.event === "message") return { send: ["echo:" + event.text] };
     return null;
   },
@@ -263,9 +264,14 @@ func TestPublicListener(t *testing.T) {
 	if err := conn.Write(ctx, websocket.MessageText, []byte("hi")); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.Write(ctx, websocket.MessageBinary, []byte{1, 2, 3}) // dropped
+	if err := conn.Write(ctx, websocket.MessageBinary, []byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
 	if text := readText(); text != "echo:hi" {
 		t.Fatalf("echo %q", text)
+	}
+	if kind, data, err := conn.Read(ctx); err != nil || kind != websocket.MessageBinary || !bytes.Equal(data, []byte{1, 2, 3}) {
+		t.Fatalf("binary echo %v %v %v", kind, data, err)
 	}
 	if _, body := get(t, public+"/broadcast", nil); !strings.Contains(string(body), `"n":1`) {
 		t.Fatalf("broadcast %s", body)
@@ -458,16 +464,16 @@ func TestWebSocketQueueBudgets(t *testing.T) {
 	hub := newWSHub()
 	newConn := func() *wsConn {
 		ctx, cancel := context.WithCancel(context.Background())
-		return &wsConn{id: randomID(), send: make(chan string, wsSendQueue), ctx: ctx, cancel: cancel, hub: hub}
+		return &wsConn{id: randomID(), send: make(chan wsFrame, wsSendQueue), ctx: ctx, cancel: cancel, hub: hub}
 	}
 	frame := strings.Repeat("x", maxWSFrame)
 	slow := newConn()
 	for i := 0; i < 4; i++ {
-		if err := slow.enqueue(frame); err != nil {
+		if err := slow.enqueueText(frame); err != nil {
 			t.Fatalf("frame %d: %v", i, err)
 		}
 	}
-	if err := slow.enqueue("more"); err == nil || slow.ctx.Err() == nil {
+	if err := slow.enqueueText("more"); err == nil || slow.ctx.Err() == nil {
 		t.Fatalf("a client past its budget must be closed: %v", err)
 	}
 	var conns []*wsConn
@@ -476,7 +482,7 @@ func TestWebSocketQueueBudgets(t *testing.T) {
 		c := newConn()
 		conns = append(conns, c)
 		for j := 0; j < 3; j++ {
-			if err := c.enqueue(frame); err != nil {
+			if err := c.enqueueText(frame); err != nil {
 				if hub.queued.Load() > wsServerQueueBytes {
 					t.Fatalf("server budget exceeded: %d", hub.queued.Load())
 				}
@@ -492,7 +498,7 @@ done:
 	}
 	for _, c := range append(conns, slow) {
 		for len(c.send) > 0 {
-			c.dequeued(int64(len(<-c.send)))
+			c.dequeued(int64(len((<-c.send).data)))
 		}
 	}
 	if hub.queued.Load() != 0 {
