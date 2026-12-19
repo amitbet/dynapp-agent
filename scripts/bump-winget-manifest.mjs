@@ -21,36 +21,35 @@ function sha256For(suffix) {
   return text.toUpperCase();
 }
 
+// The zip carries the agent, turbojpeg.dll and licenses; winget extracts all
+// of it and links the command to the agent, which loads the DLL beside it.
 const hashes = {
-  "windows-amd64": sha256For("windows-amd64.exe"),
-  "windows-arm64": sha256For("windows-arm64.exe"),
+  "windows-amd64": sha256For("windows-amd64.zip"),
+  "windows-arm64": sha256For("windows-arm64.zip"),
 };
+
+function installerEntry(architecture, goarch, scope) {
+  const name = `dynapp-shell-agent-${version}-windows-${goarch}`;
+  return `  - Architecture: ${architecture}
+    Scope: ${scope}
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v${version}/${name}.zip
+    InstallerSha256: ${hashes[`windows-${goarch}`]}
+    NestedInstallerFiles:
+      - RelativeFilePath: ${name}\\dynapp-shell-agent.exe
+        PortableCommandAlias: dynapp-shell-agent
+`;
+}
 
 const installer = `# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: ${identifier}
 PackageVersion: ${version}
-InstallerType: portable
+InstallerType: zip
+NestedInstallerType: portable
 Commands:
   - dynapp-shell-agent
 UpgradeBehavior: install
 Installers:
-  - Architecture: x64
-    Scope: user
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-windows-amd64.exe
-    InstallerSha256: ${hashes["windows-amd64"]}
-  - Architecture: x64
-    Scope: machine
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-windows-amd64.exe
-    InstallerSha256: ${hashes["windows-amd64"]}
-  - Architecture: arm64
-    Scope: user
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-windows-arm64.exe
-    InstallerSha256: ${hashes["windows-arm64"]}
-  - Architecture: arm64
-    Scope: machine
-    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-windows-arm64.exe
-    InstallerSha256: ${hashes["windows-arm64"]}
-ManifestType: installer
+${installerEntry("x64", "amd64", "user")}${installerEntry("x64", "amd64", "machine")}${installerEntry("arm64", "arm64", "user")}${installerEntry("arm64", "arm64", "machine")}ManifestType: installer
 ManifestVersion: ${manifestVersion}
 `;
 

@@ -189,10 +189,40 @@ jobs:
             -o "$asset" .
           sha256sum "$asset" > "$asset.sha256"
           echo "asset=$asset" >> "$GITHUB_ENV"
-      - name: Sign release asset
+      - name: Package with libjpeg-turbo
+        # The pinned official libjpeg-turbo build ships beside the agent:
+        # a .tar.gz/.zip for installers and package managers, and the library
+        # alone for the self-updater. Linux arm64 and Windows binaries cannot
+        # run here; their archives are checked for contents and architecture.
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GOOS" = windows ] && ! command -v 7z >/dev/null; then
+            sudo apt-get update -y && sudo apt-get install -y p7zip-full
+          fi
+          scripts/package-turbojpeg.sh "$GOOS" "$GOARCH" "$RUNNER_TEMP/turbojpeg"
+          scripts/package-release.sh "$asset" "$GOOS" "$GOARCH" "$VERSION" . "$RUNNER_TEMP/turbojpeg"
+          name="dynapp-shell-agent-${VERSION}-${GOOS}-${GOARCH}"
+          archive="$name.tar.gz"
+          library="$name.libturbojpeg.so"
+          if [ "$GOOS" = windows ]; then
+            archive="$name.zip"
+            library="$name.turbojpeg.dll"
+          fi
+          scripts/verify-release-archive.sh "$archive" "$GOOS" "$GOARCH"
+          echo "archive=$archive" >> "$GITHUB_ENV"
+          echo "library=$library" >> "$GITHUB_ENV"
+      - name: Sign release assets
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-        run: node scripts/sign-release-asset.mjs "$asset"
+        run: |
+          set -euo pipefail
+          for file in "$asset" "$archive" "$library"; do
+            node scripts/sign-release-asset.mjs "$file"
+          done
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -200,8 +230,13 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          test -s "$asset.sig"
-          gh release upload "v${VERSION}" "$asset" "$asset.sha256" "$asset.sig" --repo "$REPOSITORY" --clobber
+          files=()
+          for file in "$asset" "$archive" "$library"; do
+            test -s "$file.sha256"
+            test -s "$file.sig"
+            files+=("$file" "$file.sha256" "$file.sig")
+          done
+          gh release upload "v${VERSION}" "${files[@]}" --repo "$REPOSITORY" --clobber
 
   linux-host:
     # dynapp-app-host links GTK 3 and WebKitGTK 4.1 with cgo, so it builds
@@ -301,10 +336,33 @@ jobs:
           codesign --verify --strict --verbose=2 "$asset"
           shasum -a 256 "$asset" > "$asset.sha256"
           echo "asset=$asset" >> "$GITHUB_ENV"
-      - name: Sign release asset
+      - name: Package and codesign libjpeg-turbo
+        # The official universal dylib is thinned to this architecture and
+        # signed with the agent's identity under its own identifier, which
+        # the self-updater checks before installing it.
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          scripts/package-turbojpeg.sh darwin "$GOARCH" "$RUNNER_TEMP/turbojpeg"
+          MACOS_CODESIGN_IDENTIFIER="com.amitbet.dynapp.shell-agent.turbojpeg" \
+            node scripts/sign-macos-binary.mjs "$RUNNER_TEMP/turbojpeg/libturbojpeg.dylib"
+          codesign --verify --strict --verbose=2 "$RUNNER_TEMP/turbojpeg/libturbojpeg.dylib"
+          scripts/package-release.sh "$asset" darwin "$GOARCH" "$VERSION" . "$RUNNER_TEMP/turbojpeg"
+          name="dynapp-shell-agent-${VERSION}-darwin-${GOARCH}"
+          # arm64 runs natively; amd64 runs under Rosetta when it is present.
+          scripts/verify-release-archive.sh "$name.tar.gz" darwin "$GOARCH"
+          echo "archive=$name.tar.gz" >> "$GITHUB_ENV"
+          echo "library=$name.libturbojpeg.dylib" >> "$GITHUB_ENV"
+      - name: Sign release assets
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-        run: node scripts/sign-release-asset.mjs "$asset"
+        run: |
+          set -euo pipefail
+          for file in "$asset" "$archive" "$library"; do
+            node scripts/sign-release-asset.mjs "$file"
+          done
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -312,8 +370,13 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          test -s "$asset.sig"
-          gh release upload "v${VERSION}" "$asset" "$asset.sha256" "$asset.sig" --repo "$REPOSITORY" --clobber
+          files=()
+          for file in "$asset" "$archive" "$library"; do
+            test -s "$file.sha256"
+            test -s "$file.sig"
+            files+=("$file" "$file.sha256" "$file.sig")
+          done
+          gh release upload "v${VERSION}" "${files[@]}" --repo "$REPOSITORY" --clobber
 
   packages:
     needs: [version, binaries, macos, linux-host]
@@ -366,7 +429,8 @@ jobs:
           sudo apt-get install -y dpkg-dev
           chmod +x scripts/package-deb.sh scripts/package-host-deb.sh scripts/publish-apt-repo.sh
           for arch in amd64 arm64; do
-            ./scripts/package-deb.sh "dist/dynapp-shell-agent-${VERSION}-linux-${arch}" "$VERSION" "$arch"
+            # The release archive carries libturbojpeg.so beside the agent.
+            ./scripts/package-deb.sh "dist/dynapp-shell-agent-${VERSION}-linux-${arch}.tar.gz" "$VERSION" "$arch"
             ./scripts/package-host-deb.sh "dist/dynapp-app-host-${VERSION}-linux-${arch}" "$VERSION" "$arch"
           done
           mv dynapp-shell-agent_"${VERSION}"_amd64.deb dynapp-shell-agent_"${VERSION}"_arm64.deb apt-repo/

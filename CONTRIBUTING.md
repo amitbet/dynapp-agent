@@ -36,11 +36,36 @@ or push a `v*.*.*` tag. Each release also uploads `.deb` packages, publishes
 an apt repo and winget manifests to GitHub Pages, and updates
 `Formula/dynapp-shell-agent.rb` plus `winget/`.
 
+Each macOS, Linux and Windows target ships the official libjpeg-turbo
+TurboJPEG library beside the agent (the only place `shellagent/imaging`
+loads it from). `scripts/package-turbojpeg.sh` pins version 3.2.0 and the
+SHA-256 of each upstream artifact. A release has, per target:
+
+- `dynapp-shell-agent-<v>-<os>-<arch>[.exe]`: the bare binary, as before
+- `dynapp-shell-agent-<v>-<os>-<arch>.tar.gz` (`.zip` on Windows): the
+  agent, `libturbojpeg.dylib`/`libturbojpeg.so`/`turbojpeg.dll`,
+  `licenses/libjpeg-turbo/` and `THIRD-PARTY-NOTICES.md`, used by Homebrew,
+  winget, the `.deb` and the install scripts
+- `dynapp-shell-agent-<v>-<os>-<arch>.<library>`: the library alone, which
+  the self-updater installs and rolls back together with the binary
+
+To check a target locally (macOS needs a signed or ad-hoc-signed agent and
+library):
+
+```sh
+scripts/package-turbojpeg.sh darwin arm64 /tmp/tj
+codesign --force --sign - --identifier com.amitbet.dynapp.shell-agent.turbojpeg /tmp/tj/libturbojpeg.dylib
+go build -o /tmp/dynapp-shell-agent . && codesign --force --sign - /tmp/dynapp-shell-agent
+scripts/package-release.sh /tmp/dynapp-shell-agent darwin arm64 0.0.0 /tmp/release /tmp/tj
+scripts/verify-release-archive.sh /tmp/release/dynapp-shell-agent-0.0.0-darwin-arm64.tar.gz darwin arm64
+```
+
 Release signing uses these repository secrets:
 
 - `RELEASE_SIGNING_KEY` — Ed25519 private key; every asset gets a `.sig`
 - `MACOS_CODESIGN_P12_BASE64` / `MACOS_CODESIGN_P12_PASSWORD` — persistent
-  `DynApp Local Signing` identity for macOS binaries
+  `DynApp Local Signing` identity for macOS binaries; the TurboJPEG dylib is
+  signed with it under `com.amitbet.dynapp.shell-agent.turbojpeg`
 
 Do not commit tokens, keys, or personal paths.
 

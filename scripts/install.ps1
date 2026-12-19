@@ -57,22 +57,35 @@ $release = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'dynapp-agent-
 $tag = [string]$release.tag_name
 if (-not $tag) { throw 'could not resolve the latest GitHub release' }
 $version = $tag.TrimStart('v')
-$assetName = "dynapp-shell-agent-${version}-windows-${arch}.exe"
-$asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
-$hashAsset = $release.assets | Where-Object { $_.name -eq "${assetName}.sha256" } | Select-Object -First 1
-if (-not $asset -or -not $hashAsset) {
-  throw "release $tag has no $assetName and checksum"
+$name = "dynapp-shell-agent-${version}-windows-${arch}"
+$work = Join-Path ([IO.Path]::GetTempPath()) "dynapp-agent-install-$PID"
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+function Get-VerifiedAsset([string]$assetName) {
+  $asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+  $hashAsset = $release.assets | Where-Object { $_.name -eq "${assetName}.sha256" } | Select-Object -First 1
+  if (-not $asset -or -not $hashAsset) { return $null }
+  $file = Join-Path $work $assetName
+  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $file -UseBasicParsing
+  Invoke-WebRequest -Uri $hashAsset.browser_download_url -OutFile "${file}.sha256" -UseBasicParsing
+  $expected = ((Get-Content -Path "${file}.sha256" -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+  $actual = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+  if ($expected -ne $actual) { Remove-Item -Recurse -Force $work; throw "checksum mismatch for $assetName" }
+  return $file
 }
 
-$tmp = Join-Path ([IO.Path]::GetTempPath()) $assetName
-$tmpHash = "${tmp}.sha256"
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmp -UseBasicParsing
-Invoke-WebRequest -Uri $hashAsset.browser_download_url -OutFile $tmpHash -UseBasicParsing
-
-$expected = ((Get-Content -Path $tmpHash -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-$actual = (Get-FileHash -Algorithm SHA256 -Path $tmp).Hash.ToLowerInvariant()
-if ($expected -ne $actual) {
-  throw "checksum mismatch for $assetName"
+# The zip carries the agent, turbojpeg.dll (loaded only from beside the agent)
+# and its licenses. Older releases ship only the .exe.
+$zip = Get-VerifiedAsset "${name}.zip"
+if ($zip) {
+  Expand-Archive -Path $zip -DestinationPath $work -Force
+  $payload = Join-Path $work $name
+} else {
+  $exe = Get-VerifiedAsset "${name}.exe"
+  if (-not $exe) { throw "release $tag has no ${name}.zip or ${name}.exe with a checksum" }
+  $payload = Join-Path $work 'payload'
+  New-Item -ItemType Directory -Force -Path $payload | Out-Null
+  Move-Item -Force -Path $exe -Destination (Join-Path $payload $BinaryName)
 }
 
 $installDir = Join-Path (Get-ProgramFilesDir) 'DynApp'
@@ -82,7 +95,8 @@ $service = Get-Service -Name 'dynapp-shell-agent' -ErrorAction SilentlyContinue
 if ($service -and $service.Status -ne 'Stopped') {
   Stop-Service -Name 'dynapp-shell-agent' -Force
 }
-Copy-Item -Force -Path $tmp -Destination $destination
+Copy-Item -Force -Recurse -Path (Join-Path $payload '*') -Destination $installDir
+Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 if (-not $machinePath) { $machinePath = '' }

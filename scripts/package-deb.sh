@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-binary=${1:?usage: package-deb.sh <linux-binary> <version> <goarch>}
+# <release> is the release archive from scripts/package-release.sh
+# (dynapp-shell-agent-<version>-linux-<goarch>.tar.gz), which carries the
+# TurboJPEG library, or a bare agent binary (no library).
+release=${1:?usage: package-deb.sh <release.tar.gz|linux-binary> <version> <goarch>}
 version=${2:?}
 goarch=${3:?}
 
@@ -15,9 +18,29 @@ case "$goarch" in
 esac
 
 root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+unpacked=$(mktemp -d)
+trap 'rm -rf "$root" "$unpacked"' EXIT
 mkdir -p "$root/usr/bin" "$root/usr/lib/dynapp-agent" "$root/lib/systemd/system" "$root/DEBIAN"
-install -m 0755 "$binary" "$root/usr/bin/dynapp-shell-agent"
+case "$release" in
+  *.tar.gz)
+    tar -xzf "$release" -C "$unpacked"
+    dir="$unpacked/dynapp-shell-agent-${version}-linux-${goarch}"
+    for entry in dynapp-shell-agent libturbojpeg.so THIRD-PARTY-NOTICES.md licenses/libjpeg-turbo/LICENSE.md; do
+      [ -f "$dir/$entry" ] || { echo "$release is missing $entry" >&2; exit 1; }
+    done
+    # shellagent/imaging loads libturbojpeg.so only from beside the resolved
+    # executable, so the agent and its library live together in
+    # /usr/lib/dynapp-agent and /usr/bin holds a symlink.
+    install -m 0755 "$dir/dynapp-shell-agent" "$root/usr/lib/dynapp-agent/dynapp-shell-agent"
+    install -m 0644 "$dir/libturbojpeg.so" "$root/usr/lib/dynapp-agent/libturbojpeg.so"
+    ln -s ../lib/dynapp-agent/dynapp-shell-agent "$root/usr/bin/dynapp-shell-agent"
+    mkdir -p "$root/usr/share/doc/dynapp-shell-agent"
+    cp -R "$dir/licenses" "$dir/THIRD-PARTY-NOTICES.md" "$root/usr/share/doc/dynapp-shell-agent/"
+    ;;
+  *)
+    install -m 0755 "$release" "$root/usr/bin/dynapp-shell-agent"
+    ;;
+esac
 
 # The agent runs as the user and cannot replace a binary dpkg owns, so the
 # package upgrades itself: a root timer runs apt for the DynApp packages only,

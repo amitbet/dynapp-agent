@@ -99,6 +99,37 @@ install_file() {
   echo "$dest"
 }
 
+# install_dir_file copies src to dest_dir/name, as root when dest_dir is not
+# writable.
+# (POSIX sh has no locals, so its variables are prefixed.)
+install_dir_file() {
+  idf_src=$1
+  idf_dir=$2
+  idf_mode=$3
+  idf_dest="${idf_dir}/$(basename "$idf_src")"
+  if mkdir -p "$idf_dir" 2>/dev/null && [ -w "$idf_dir" ]; then
+    install -m "$idf_mode" "$idf_src" "$idf_dest"
+  else
+    run_root mkdir -p "$idf_dir"
+    run_root install -m "$idf_mode" "$idf_src" "$idf_dest"
+  fi
+}
+
+# download_verified fetches a release asset and its .sha256 into dir.
+download_verified() {
+  dv_url="https://github.com/${REPO}/releases/download/$1/$2"
+  dv_file="$3/$2"
+  curl -fsSL "$dv_url" -o "$dv_file" || return 1
+  curl -fsSL "${dv_url}.sha256" -o "${dv_file}.sha256" || return 1
+  dv_expected=$(awk '{print tolower($1); exit}' "${dv_file}.sha256")
+  dv_actual=$(file_sha256 "$dv_file")
+  if [ -z "$dv_expected" ] || [ "$dv_expected" != "$dv_actual" ]; then
+    rm -rf "$3"
+    echo "checksum mismatch for $2" >&2
+    exit 1
+  fi
+}
+
 install_from_github() {
   arch=$(cpu)
   goos=$(github_os)
@@ -108,18 +139,27 @@ install_from_github() {
     exit 1
   fi
   version="${tag#v}"
-  asset="dynapp-shell-agent-${version}-${goos}-${arch}"
+  name="dynapp-shell-agent-${version}-${goos}-${arch}"
   tmpdir=$(mktemp -d)
-  curl -fsSL "https://github.com/${REPO}/releases/download/${tag}/${asset}" -o "${tmpdir}/${asset}"
-  curl -fsSL "https://github.com/${REPO}/releases/download/${tag}/${asset}.sha256" -o "${tmpdir}/${asset}.sha256"
-  expected=$(awk '{print tolower($1); exit}' "${tmpdir}/${asset}.sha256")
-  actual=$(file_sha256 "${tmpdir}/${asset}")
-  if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
-    rm -rf "$tmpdir"
-    echo "checksum mismatch for ${asset}" >&2
-    exit 1
+  if download_verified "$tag" "${name}.tar.gz" "$tmpdir"; then
+    # The archive carries the agent, its TurboJPEG library (loaded only from
+    # beside the agent) and the library's licenses.
+    tar -xzf "${tmpdir}/${name}.tar.gz" -C "$tmpdir"
+    library=libturbojpeg.so
+    [ "$goos" = darwin ] && library=libturbojpeg.dylib
+    dest=$(install_file "${tmpdir}/${name}/dynapp-shell-agent" "$(bin_dir)")
+    install_dir_file "${tmpdir}/${name}/${library}" "$(bin_dir)" 0644
+    docs="$(dirname "$(bin_dir)")/share/doc/dynapp-shell-agent"
+    install_dir_file "${tmpdir}/${name}/THIRD-PARTY-NOTICES.md" "$docs" 0644
+    for license in LICENSE.md README.ijg README.md; do
+      install_dir_file "${tmpdir}/${name}/licenses/libjpeg-turbo/${license}" "${docs}/licenses/libjpeg-turbo" 0644
+    done
+  else
+    # Releases before the archive shipped only the binary.
+    rm -f "${tmpdir}/${name}.tar.gz" "${tmpdir}/${name}.tar.gz.sha256"
+    download_verified "$tag" "$name" "$tmpdir"
+    dest=$(install_file "${tmpdir}/${name}" "$(bin_dir)")
   fi
-  dest=$(install_file "${tmpdir}/${asset}" "$(bin_dir)")
   rm -rf "$tmpdir"
   echo "installed ${dest} from ${tag}"
   if want_app_host; then

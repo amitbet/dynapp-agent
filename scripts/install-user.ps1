@@ -27,16 +27,33 @@ $releaseUrl = if ($env:DYNAPP_AGENT_VERSION) {
 }
 $release = Invoke-RestMethod -Uri $releaseUrl -Headers @{ 'User-Agent' = 'dynapp-agent-installer' }
 $version = ([string]$release.tag_name).TrimStart('v')
-$assetName = "dynapp-shell-agent-${version}-windows-${arch}.exe"
-$asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
-$hashAsset = $release.assets | Where-Object { $_.name -eq "${assetName}.sha256" } | Select-Object -First 1
-if (-not $asset -or -not $hashAsset) { throw "release $($release.tag_name) has no $assetName and checksum" }
+$name = "dynapp-shell-agent-${version}-windows-${arch}"
+$work = Join-Path ([IO.Path]::GetTempPath()) "dynapp-agent-setup-$PID"
+New-Item -ItemType Directory -Force -Path $work | Out-Null
 
-$download = Join-Path ([IO.Path]::GetTempPath()) 'dynapp-shell-agent-setup.exe'
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $download -UseBasicParsing
-$expected = ((Invoke-RestMethod -Uri $hashAsset.browser_download_url).Trim() -split '\s+')[0].ToLowerInvariant()
-$actual = (Get-FileHash -Algorithm SHA256 -Path $download).Hash.ToLowerInvariant()
-if ($expected -ne $actual) { Remove-Item -Force $download; throw "checksum mismatch for $assetName" }
+function Get-VerifiedAsset([string]$assetName) {
+  $asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+  $hashAsset = $release.assets | Where-Object { $_.name -eq "${assetName}.sha256" } | Select-Object -First 1
+  if (-not $asset -or -not $hashAsset) { return $null }
+  $file = Join-Path $work $assetName
+  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $file -UseBasicParsing
+  $expected = ((Invoke-RestMethod -Uri $hashAsset.browser_download_url).Trim() -split '\s+')[0].ToLowerInvariant()
+  $actual = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+  if ($expected -ne $actual) { Remove-Item -Recurse -Force $work; throw "checksum mismatch for $assetName" }
+  return $file
+}
+
+# The zip carries the agent, turbojpeg.dll (loaded only from beside the agent)
+# and its licenses; install-user copies them all. Older releases ship only
+# the .exe.
+$zip = Get-VerifiedAsset "${name}.zip"
+if ($zip) {
+  Expand-Archive -Path $zip -DestinationPath $work -Force
+  $download = Join-Path $work "${name}\dynapp-shell-agent.exe"
+} else {
+  $download = Get-VerifiedAsset "${name}.exe"
+  if (-not $download) { throw "release $($release.tag_name) has no ${name}.zip or ${name}.exe with a checksum" }
+}
 
 Write-Host "Installing DynApp agent $version..."
 $installArgs = @('install-user')
@@ -44,6 +61,6 @@ $installArgs = @('install-user')
 # its standard output instead of returning while installation is still running.
 & $download @installArgs | Out-Host
 $code = $LASTEXITCODE
-Remove-Item -Force $download -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 if ($code -ne 0) { throw "The DynApp agent installer failed (exit code $code)." }
 Write-Host "To remove it later, run scripts/uninstall-user.ps1 from https://github.com/${Repo}."

@@ -19,11 +19,12 @@ function sha256For(suffix) {
   return text.toLowerCase();
 }
 
+// The release archives carry the agent, its TurboJPEG library and licenses.
 const hashes = {
-  "darwin-arm64": sha256For("darwin-arm64"),
-  "darwin-amd64": sha256For("darwin-amd64"),
-  "linux-arm64": sha256For("linux-arm64"),
-  "linux-amd64": sha256For("linux-amd64"),
+  "darwin-arm64": sha256For("darwin-arm64.tar.gz"),
+  "darwin-amd64": sha256For("darwin-amd64.tar.gz"),
+  "linux-arm64": sha256For("linux-arm64.tar.gz"),
+  "linux-amd64": sha256For("linux-amd64.tar.gz"),
 };
 
 const formula = `class DynappShellAgent < Formula
@@ -39,28 +40,32 @@ const formula = `class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-darwin-arm64"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-darwin-arm64.tar.gz"
       sha256 "${hashes["darwin-arm64"]}"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-darwin-amd64"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-darwin-amd64.tar.gz"
       sha256 "${hashes["darwin-amd64"]}"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-linux-arm64"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-linux-arm64.tar.gz"
       sha256 "${hashes["linux-arm64"]}"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-linux-amd64"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v${version}/dynapp-shell-agent-${version}-linux-amd64.tar.gz"
       sha256 "${hashes["linux-amd64"]}"
     end
   end
 
   def install
-    bin.install Dir["dynapp-shell-agent*"].first => "dynapp-shell-agent"
+    # The agent loads TurboJPEG only from beside its resolved executable, so
+    # both stay together in libexec.
+    libexec.install "dynapp-shell-agent", OS.mac? ? "libturbojpeg.dylib" : "libturbojpeg.so"
+    bin.install_symlink libexec/"dynapp-shell-agent"
+    doc.install "THIRD-PARTY-NOTICES.md", "licenses"
   end
 
   def caveats
@@ -73,6 +78,7 @@ const formula = `class DynappShellAgent < Formula
 
   test do
     assert_predicate bin/"dynapp-shell-agent", :executable?
+    assert_match '"imageDecoder":"turbojpeg"', shell_output("#{bin}/dynapp-shell-agent --runtime-info")
   end
 end
 `;

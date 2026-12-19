@@ -28,6 +28,19 @@ jobs:
           (cd wasmserver-rust && cargo test && cargo build --release --target wasm32-wasip1 --example items)
       - name: Native host bridge
         run: node --test shellagent/*.test.mjs
+      - name: Release archive with libjpeg-turbo
+        # Packages the pinned libjpeg-turbo like a release and requires the
+        # agent from the archive (and from the .deb) to report it loaded.
+        run: |
+          set -euo pipefail
+          tj="$RUNNER_TEMP/turbojpeg"
+          scripts/package-turbojpeg.sh linux amd64 "$tj"
+          DYNAPP_TURBOJPEG="$tj/libturbojpeg.so" go test ./shellagent/imaging -run TurboJPEG -count=1
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/dynapp-shell-agent" .
+          scripts/package-release.sh "$RUNNER_TEMP/dynapp-shell-agent" linux amd64 0.0.0 "$RUNNER_TEMP/release" "$tj"
+          REQUIRE_RUNTIME_CHECK=1 scripts/verify-release-archive.sh "$RUNNER_TEMP/release/dynapp-shell-agent-0.0.0-linux-amd64.tar.gz" linux amd64
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/scripts/package-deb.sh" release/dynapp-shell-agent-0.0.0-linux-amd64.tar.gz 0.0.0 amd64)
+          dpkg-deb -c "$RUNNER_TEMP/dynapp-shell-agent_0.0.0_amd64.deb" | grep -q './usr/lib/dynapp-agent/libturbojpeg.so$'
       - name: Windows build
         env:
           GOOS: windows
@@ -62,6 +75,17 @@ jobs:
         run: |
           go test ./shellagent/winhost -run '^TestNativeWindowsDropWebView2$' -count=1 -timeout 90s
           go test ./shellagent/winhost -run '^TestNativeWindowsTitlebarWebView2$' -count=1 -timeout 90s
+      - name: libjpeg-turbo DLL loads beside the agent
+        shell: bash
+        run: |
+          set -euo pipefail
+          tj="$RUNNER_TEMP/turbojpeg"
+          scripts/package-turbojpeg.sh windows amd64 "$tj"
+          DYNAPP_TURBOJPEG="$(cygpath -w "$tj/turbojpeg.dll")" go test ./shellagent/imaging -run TurboJPEG -count=1
+          go build -o "$tj/dynapp-shell-agent.exe" .
+          info=$("$tj/dynapp-shell-agent.exe" --runtime-info)
+          echo "$info"
+          case "$info" in *'"imageDecoder":"turbojpeg"'*) ;; *) echo "turbojpeg.dll did not load" >&2; exit 1 ;; esac
       - name: Console trace script smoke test
         if: always()
         run: ./scripts/trace-windows-consoles.ps1 -DurationSeconds 1
@@ -94,6 +118,18 @@ jobs:
         run: go test . ./shellagent -run 'SelfUpdate|UnixSelfUpdate|UpdateHelper|ReplaceExecutable|ResolveInstallPath|CleanupStaleUpdate|ReleaseSigning|UnfinishedUpdate|CompletedUpdate|StagedUpdate|BeginUpdate' -count=1 -timeout 3m
       - name: macOS trash AppleScript
         run: go test ./shellagent/fs -count=1
+      - name: Release archive with libjpeg-turbo
+        # Ad-hoc signatures stand in for the release identity here.
+        run: |
+          set -euo pipefail
+          tj="$RUNNER_TEMP/turbojpeg"
+          scripts/package-turbojpeg.sh darwin arm64 "$tj"
+          codesign --force --sign - --identifier com.amitbet.dynapp.shell-agent.turbojpeg "$tj/libturbojpeg.dylib"
+          DYNAPP_TURBOJPEG="$tj/libturbojpeg.dylib" go test ./shellagent/imaging -run TurboJPEG -count=1
+          go build -o "$RUNNER_TEMP/dynapp-shell-agent" .
+          codesign --force --sign - --identifier com.amitbet.dynapp.shell-agent "$RUNNER_TEMP/dynapp-shell-agent"
+          scripts/package-release.sh "$RUNNER_TEMP/dynapp-shell-agent" darwin arm64 0.0.0 "$RUNNER_TEMP/release" "$tj"
+          REQUIRE_RUNTIME_CHECK=1 scripts/verify-release-archive.sh "$RUNNER_TEMP/release/dynapp-shell-agent-0.0.0-darwin-arm64.tar.gz" darwin arm64
 
   linux-native:
     runs-on: ubuntu-22.04
