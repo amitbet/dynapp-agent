@@ -33,6 +33,10 @@ type AssetBody struct {
 // host-managed HLS job keyed by JobID. "hls-remux" serves a native fMP4
 // fragment using the keyframe durations returned by media.remuxPlan.
 // "hls-audio" uses that planner to copy video and convert audio to AAC.
+// Both planner modes require distinct absolute VideoStream and AudioStream
+// indexes, identical on the plan, initialization and segment requests.
+// Matroska supports AVC and HEVC Main/Main 10 with AAC-LC for native copy.
+// Check client support and select ordinary HLS when planning fails.
 type TranscodeBody struct {
 	JobID         string  `json:"jobId"`
 	Path          string  `json:"path"`

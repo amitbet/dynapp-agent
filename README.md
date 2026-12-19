@@ -669,16 +669,25 @@ connection with `appShell.servers.websocket` (`servers.websocketOpen`,
 
 For native fragmented MP4 playback, call `media.remuxPlan` with a transcode
 body using `output: "hls-remux"`, container and segment format `mp4`, both
-codecs `copy`, video stream 0 and audio stream 1. This requires the same
-file grants and `server.media` transcode permission as HLS. Use the returned
+codecs `copy`, and explicit, distinct zero-based video and audio stream
+indexes from the probe. This requires the same file grants and
+`server.media` transcode permission as HLS. Use the returned
 durations in seconds for the playlist and the same body with segment index
 -1 for initialization or a zero-based media index for streaming. The agent
-indexes compatible two-track AVC/AAC MP4 and Matroska files and uses
-sync samples for cuts. Matroska indexing has a two-second budget and
-supports up to 600,000 packets and 24 MiB per fragment.
+indexes two-track AVC/AAC MP4 (video 0, audio 1) and Matroska with
+selected AVC or HEVC Main/Main 10 video and AAC-LC audio, including 5.1.
+Matroska preserves the selected tracks and skips other audio, video and
+subtitle tracks. Check player codec and channel support before requesting
+copy, and deliver compatible subtitles separately. Matroska supports
+fixed, Xiph and EBML AAC lacing, with a two-second indexing budget,
+600,000 selected packets and a 24 MiB/60 second limit per fragment.
+Cuts skip HEVC CRA pictures with leading frames. Files without enough
+independent boundaries or with changing video parameters fall back.
+
 For audio conversion, request `hls-audio` from the same planner with
-video stream 0 copied and an explicit audio stream encoded as AAC. The
-agent cuts at source keyframes and seeks using that index. This path uses
+the selected video stream copied (stream 0 for MP4) and an explicit
+audio stream encoded as AAC. The agent cuts at source keyframes and
+seeks using that index. This path uses
 the existing FFmpeg job lifecycle. If planning fails, select the ordinary
 encoder before issuing the playlist.
 

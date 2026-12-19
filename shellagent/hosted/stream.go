@@ -227,7 +227,7 @@ func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *ho
 		if err != nil {
 			return writeHostError(w, err)
 		}
-		plan, err := host.media.remux.get(r.Context(), input.files[0], 0)
+		plan, err := host.media.remux.get(r.Context(), input.files[0], spec)
 		input.close()
 		if err != nil || spec.SegmentIndex >= len(plan.durations) {
 			return writeHostError(w, &hostError{Code: "NotFound", Message: "unavailable audio conversion segment"})

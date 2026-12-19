@@ -24,7 +24,7 @@ globalThis.server = {
     const p = req.query.p;
     if (req.path === "/native") {
       const spec = { jobId: "native", path: p, output: "hls-remux", container:"mp4", segmentFormat:"mp4",
-        videoCodec:"copy", audioCodec:"copy", videoStream:0, audioStream:1, segmentSeconds:6, segmentIndex:Number(req.query.i || 0) };
+        videoCodec:"copy", audioCodec:"copy", videoStream:Number(req.query.v || 0), audioStream:Number(req.query.a || 1), segmentSeconds:6, segmentIndex:Number(req.query.i || 0) };
       if (req.query.audio) Object.assign(spec,{output:"hls-audio",jobId:req.query.job,audioCodec:"aac",audioChannels:2,audioBitrate:128000});
       return req.query.plan ? { json: host.media.remuxPlan(spec) } : { transcode: spec };
     }
@@ -527,5 +527,124 @@ func TestAudioOnlyHLS(t *testing.T) {
 		if math.Abs(v-16.667) > .05 || math.Abs(v-a) > .05 {
 			t.Fatalf("%s seek drift: %v %v", ext, v, a)
 		}
+	}
+}
+
+// Exercise the guest API including plan caching, init and out-of-order delivery.
+// The first subtitle precedes the video. Another 35 follow the audio tracks.
+func TestSelectedMKVRemux(t *testing.T) {
+	tools := locateMediaTools("")
+	if tools.FFmpeg == "" || tools.FFprobe == "" || testing.Short() {
+		t.Skip("requires ffmpeg")
+	}
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "captions.srt")
+	if err := os.WriteFile(sub, []byte("1\n00:00:00,000 --> 00:00:02,000\nHello\n\n2\n00:00:08,000 --> 00:00:09,000\nAgain\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := newTestManager(t, newFakeDyner(t, mediaManifest(), mediaSource), t.TempDir(), nil)
+	if _, err := m.Install(context.Background(), "acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetConfig("acme/notes-server", map[string]any{"mediaFolders": []any{dir}}); err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := m.Status("acme/notes-server")
+	type packet struct {
+		PTS  float64 `json:"pts_time,string"`
+		Hash string  `json:"data_hash"`
+	}
+	packets := func(t *testing.T, path string, stream int) []packet {
+		t.Helper()
+		out, err := exec.Command(tools.FFprobe, "-v", "error", "-select_streams", fmt.Sprint(stream), "-show_packets", "-show_data_hash", "sha256", "-show_entries", "packet=pts_time,data_hash", "-of", "json", path).Output()
+		var data struct{ Packets []packet }
+		if err != nil || json.Unmarshal(out, &data) != nil || len(data.Packets) == 0 || data.Packets[0].Hash == "" {
+			t.Fatalf("missing packets %s track %d: %v", path, stream, err)
+		}
+		return data.Packets
+	}
+	for _, test := range []struct{ encoder, pixel, tag string }{
+		{"libx265", "yuv420p10le", "hvc1"}, {"libx265", "yuv420p", "hvc1"}, {"libx264", "yuv420p", "avc1"},
+	} {
+		t.Run(test.encoder+"-"+test.pixel, func(t *testing.T) {
+			path := filepath.Join(dir, test.encoder+test.pixel+".mkv")
+			args := []string{"-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:duration=14", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=14", "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=14", "-i", sub,
+				"-map", "3:s", "-map", "0:v", "-map", "1:a", "-map", "2:a"}
+			for range 35 {
+				args = append(args, "-map", "3:s")
+			}
+			args = append(args, "-c:s", "srt", "-c:v", test.encoder, "-pix_fmt", test.pixel, "-preset", "ultrafast", "-g", "144", "-bf", "3", "-c:a", "aac", "-ac:a:0", "6", "-ac:a:1", "2", "-metadata:s:a:0", "language=eng")
+			if test.encoder == "libx265" {
+				args = append(args, "-x265-params", "open-gop=0:scenecut=0:log-level=error:pools=1")
+			}
+			if out, err := exec.Command(tools.FFmpeg, append(args, path)...).CombinedOutput(); err != nil {
+				t.Skipf("fixture unavailable: %s", out)
+			}
+			base := fmt.Sprintf("http://127.0.0.1:%d/native?p=%s&v=1", entry.PublicPort, path)
+			for _, a := range []int{2, 3, 2} {
+				url := fmt.Sprintf("%s&a=%d", base, a)
+				_, body := get(t, url+"&plan=1", nil)
+				var durations []float64
+				if json.Unmarshal(body, &durations) != nil || len(durations) != 3 || math.Abs(durations[0]-6) > .05 {
+					t.Fatalf("plan: %s", body)
+				}
+				_, init := get(t, url+"&i=-1", nil)
+				var parts [3][]byte
+				for _, i := range []int{2, 0, 1} {
+					resp, part := get(t, fmt.Sprintf("%s&i=%d", url, i), nil)
+					if resp.StatusCode != 200 {
+						t.Fatalf("segment %d: %s", i, part)
+					}
+					parts[i] = part
+					cmd := exec.Command(tools.FFmpeg, "-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-")
+					cmd.Stdin = io.MultiReader(bytes.NewReader(init), bytes.NewReader(part))
+					if out, err := cmd.CombinedOutput(); err != nil {
+						t.Fatalf("seek segment %d: %v %s", i, err, out)
+					}
+				}
+				joined := filepath.Join(dir, "joined.mp4")
+				if err := os.WriteFile(joined, append(init, bytes.Join(parts[:], nil)...), 0600); err != nil {
+					t.Fatal(err)
+				}
+				out, err := exec.Command(tools.FFprobe, "-v", "error", "-show_entries", "stream=codec_tag_string,pix_fmt,channels", "-of", "json", joined).Output()
+				var result struct {
+					Streams []struct {
+						Tag      string `json:"codec_tag_string"`
+						Pixel    string `json:"pix_fmt"`
+						Channels int
+					}
+				}
+				channels := 6
+				if a == 3 {
+					channels = 2
+				}
+				if err != nil || json.Unmarshal(out, &result) != nil || len(result.Streams) != 2 ||
+					result.Streams[0].Tag != test.tag || result.Streams[0].Pixel != test.pixel ||
+					result.Streams[1].Tag != "mp4a" || result.Streams[1].Channels != channels {
+					t.Fatalf("streams: %s", out)
+				}
+				for outIndex, inIndex := range []int{1, a} {
+					src, dst := packets(t, path, inIndex), packets(t, joined, outIndex)
+					if len(src) != len(dst) {
+						t.Fatalf("stream %d: %d vs %d packets", inIndex, len(src), len(dst))
+					}
+					for i, p := range src {
+						if p.Hash != dst[i].Hash || math.Abs(p.PTS-dst[i].PTS) > .001001 {
+							t.Fatalf("stream %d packet %d: %+v vs %+v", inIndex, i, p, dst[i])
+						}
+					}
+				}
+			}
+			for _, bad := range []string{"&a=0", "&a=1", "&a=4", "&a=999"} {
+				if resp, _ := get(t, base+bad+"&i=-1", nil); resp.StatusCode == 200 {
+					t.Fatalf("wrong track accepted: %s", bad)
+				}
+			}
+			_, body := get(t, base+"&a=2&audio=1&job=downmix&plan=1", nil)
+			var durations []float64
+			if json.Unmarshal(body, &durations) != nil || len(durations) != 3 {
+				t.Fatalf("audio plan: %s", body)
+			}
+		})
 	}
 }

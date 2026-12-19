@@ -27,10 +27,15 @@ type remuxCache struct {
 	entries [2]remuxEntry
 }
 
+type remuxKey struct {
+	seconds      float64 // zero for the FFmpeg audio conversion path
+	video, audio int
+}
+
 type remuxEntry struct {
-	info    os.FileInfo
-	seconds float64
-	plan    *remuxPlan
+	info os.FileInfo
+	key  remuxKey
+	plan *remuxPlan
 }
 
 type remuxPlan struct {
@@ -61,18 +66,18 @@ func (h *hostAPI) remuxDurations(ctx context.Context, payload json.RawMessage) (
 		return nil, err
 	}
 	defer input.close()
-	seconds := spec.SegmentSeconds
-	if spec.Output == "hls-audio" {
-		seconds = 0
-	}
-	plan, err := h.media.remux.get(ctx, input.files[0], seconds)
+	plan, err := h.media.remux.get(ctx, input.files[0], &spec)
 	if err != nil {
 		return nil, &hostError{Code: "MediaError", Message: errRemux.Error()}
 	}
 	return plan.durations, nil
 }
 
-func (c *remuxCache) get(ctx context.Context, file *os.File, seconds float64) (plan *remuxPlan, err error) {
+func (c *remuxCache) get(ctx context.Context, file *os.File, spec *transcodeSpec) (plan *remuxPlan, err error) {
+	key := remuxKey{seconds: spec.SegmentSeconds, video: *spec.VideoStream, audio: *spec.AudioStream}
+	if spec.Output == "hls-audio" {
+		key.seconds = 0
+	}
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
@@ -83,7 +88,7 @@ func (c *remuxCache) get(ctx context.Context, file *os.File, seconds float64) (p
 		return nil, err
 	}
 	for i, entry := range c.entries {
-		if entry.info == nil || entry.seconds != seconds || !os.SameFile(info, entry.info) || info.Size() != entry.info.Size() || !info.ModTime().Equal(entry.info.ModTime()) {
+		if entry.info == nil || entry.key != key || !os.SameFile(info, entry.info) || info.Size() != entry.info.Size() || !info.ModTime().Equal(entry.info.ModTime()) {
 			continue
 		}
 		c.entries[0], c.entries[i] = entry, c.entries[0]
@@ -98,30 +103,35 @@ func (c *remuxCache) get(ctx context.Context, file *os.File, seconds float64) (p
 			plan, err = nil, errRemux
 		}
 	}()
-	plan, err = indexRemux(ctx, file, info.Size(), seconds)
+	plan, err = indexRemux(ctx, file, info.Size(), key)
 	if ctx.Err() == nil {
 		c.entries[1] = c.entries[0]
-		c.entries[0] = remuxEntry{info: info, seconds: seconds, plan: plan}
+		c.entries[0] = remuxEntry{info: info, key: key, plan: plan}
 	}
 	return plan, err
 }
 
-func indexRemux(ctx context.Context, file *os.File, size int64, seconds float64) (*remuxPlan, error) {
+func indexRemux(ctx context.Context, file *os.File, size int64, key remuxKey) (*remuxPlan, error) {
 	var magic [4]byte
 	if _, err := file.ReadAt(magic[:], 0); err != nil {
 		return nil, err
 	}
 	matroska := magic == [4]byte{0x1a, 0x45, 0xdf, 0xa3}
-	if seconds == 0 {
+	// MP4 indexing currently assumes the first movie track is video and
+	// the second is AAC for native remux. Never substitute another track.
+	if !matroska && (key.video != 0 || (key.seconds != 0 && key.audio != 1)) {
+		return nil, errRemux
+	}
+	if key.seconds == 0 {
 		scan, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		return audioPlan(scan, file, size, matroska)
+		return audioPlan(scan, file, size, matroska, key)
 	}
 	if matroska {
 		// A scan on slow storage must leave time for the guest to fall back.
 		scan, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		mkv, err := mkvremux.Open(scan, file, seconds)
+		mkv, err := mkvremux.Open(scan, file, key.seconds, key.video, key.audio)
 		if err != nil {
 			return nil, err
 		}
@@ -131,7 +141,7 @@ func indexRemux(ctx context.Context, file *os.File, size int64, seconds float64)
 	if err != nil {
 		return nil, err
 	}
-	return planRemux(ctx, movie, seconds)
+	return planRemux(ctx, movie, key.seconds)
 }
 
 // Skip media payloads. Only parse a bounded movie box, never follow data references.
@@ -347,7 +357,7 @@ func (h *hostAPI) serveRemux(w http.ResponseWriter, r *http.Request, status int,
 	}
 	defer input.close()
 	file := input.files[0]
-	plan, err := h.media.remux.get(r.Context(), file, spec.SegmentSeconds)
+	plan, err := h.media.remux.get(r.Context(), file, spec)
 	if err != nil {
 		return writeHostError(w, &hostError{Code: "MediaError", Message: errRemux.Error()})
 	}
@@ -401,11 +411,11 @@ func (h *hostAPI) serveRemux(w http.ResponseWriter, r *http.Request, status int,
 
 // The audio encoder writes one fMP4 segment for every video keyframe.
 // Use the same timestamps for playlist lengths and seek restarts.
-func audioPlan(ctx context.Context, file *os.File, size int64, matroska bool) (*remuxPlan, error) {
+func audioPlan(ctx context.Context, file *os.File, size int64, matroska bool, key remuxKey) (*remuxPlan, error) {
 	var boundaries []float64
 	var err error
 	if matroska {
-		boundaries, err = mkvremux.VideoBoundaries(ctx, file, size)
+		boundaries, err = mkvremux.VideoBoundaries(ctx, file, size, key.video, key.audio)
 	} else {
 		boundaries, err = mp4VideoBoundaries(file, size)
 	}

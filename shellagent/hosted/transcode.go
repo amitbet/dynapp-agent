@@ -108,14 +108,14 @@ func (t *transcodeSpec) validate() error {
 	if t.Path == "" {
 		return invalid("transcode.path is required")
 	}
-	if t.Output == "hls-remux" {
-		if t.VideoCodec != "copy" || t.AudioCodec != "copy" || t.SegmentFormat != "mp4" || t.VideoStream == nil || *t.VideoStream != 0 || t.AudioStream == nil || *t.AudioStream != 1 {
-			return invalid("hls-remux requires fMP4 and copy of video 0 and audio 1")
+	if t.Output == "hls-remux" || t.Output == "hls-audio" {
+		wantAudio := "copy"
+		if t.Output == "hls-audio" {
+			wantAudio = "aac"
 		}
-	}
-	if t.Output == "hls-audio" {
-		if t.VideoCodec != "copy" || t.AudioCodec != "aac" || t.SegmentFormat != "mp4" || t.VideoStream == nil || *t.VideoStream != 0 || t.AudioStream == nil || *t.AudioStream == 0 {
-			return invalid("hls-audio requires copied video 0 and AAC output in fMP4")
+		if t.VideoCodec != "copy" || t.AudioCodec != wantAudio || t.SegmentFormat != "mp4" ||
+			t.VideoStream == nil || t.AudioStream == nil || *t.VideoStream == *t.AudioStream {
+			return invalid("%s requires fMP4, copied video, %s audio and distinct stream indexes", t.Output, wantAudio)
 		}
 	}
 	if t.Output != "progressive" && t.Output != "hls" && t.Output != "hls-remux" && t.Output != "hls-audio" {

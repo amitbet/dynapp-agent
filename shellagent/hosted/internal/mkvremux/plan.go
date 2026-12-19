@@ -10,6 +10,7 @@ import (
 
 	"github.com/Eyevinn/mp4ff/aac"
 	"github.com/Eyevinn/mp4ff/avc"
+	"github.com/Eyevinn/mp4ff/hevc"
 	"github.com/Eyevinn/mp4ff/mp4"
 )
 
@@ -33,7 +34,7 @@ type segment struct {
 }
 
 // Open validates the complete packet layout before exposing any HLS boundary.
-func Open(ctx context.Context, file *os.File, seconds float64) (*Plan, error) {
+func Open(ctx context.Context, file *os.File, seconds float64, video, audio int) (*Plan, error) {
 	if !(seconds >= 1 && seconds <= 30) {
 		return nil, unsupported
 	}
@@ -46,7 +47,7 @@ func Open(ctx context.Context, file *os.File, seconds float64) (*Plan, error) {
 	}
 	reader := indexer{ctx: ctx, file: file, size: info.Size()}
 	var s source
-	if err := reader.parse(&s); err != nil {
+	if err := reader.parse(&s, video, audio); err != nil {
 		return nil, err
 	}
 	p := &Plan{info: info, video: s.video, audio: s.audio, lastAudio: 1024}
@@ -82,7 +83,13 @@ func (p *Plan) videoClock(t track) error {
 			return unsupported
 		}
 		if b.sync && b.pts != d[i] {
-			return unsupported
+			// A CRA picture can precede RASL pictures in decode order.
+			// Keep that open GOP with its references in the same fragment.
+			// The byte and duration limits still apply to the larger segment.
+			if !b.cra || i == 0 || b.pts < d[i] {
+				return unsupported
+			}
+			v[i].sync = false
 		}
 		if d[i] > b.pts {
 			p.shift = max(p.shift, d[i]-b.pts)
@@ -104,12 +111,64 @@ func edit(t *mp4.TrakBox, trim int64) {
 	t.AddChild(edits)
 }
 
-func (p *Plan) prepare(s *source, seconds float64) error {
-	v, a := s.tracks[0], s.tracks[1]
-	avcc, err := avc.DecodeAVCDecConfRec(v.config)
-	if err != nil || len(avcc.SPSnalus) != 1 || len(avcc.PPSnalus) != 1 || len(avcc.SPSnalus[0]) < 4 || len(avcc.PPSnalus[0]) < 2 {
+// hvc1 needs complete out-of-band parameter sets. Preserve the original
+// profile, level, bit depth and SEI arrays from Matroska CodecPrivate.
+func videoDescriptor(video *mp4.TrakBox, v track) error {
+	if v.codec == avcCodec {
+		avcc, err := avc.DecodeAVCDecConfRec(v.config)
+		if err != nil || len(avcc.SPSnalus) != 1 || len(avcc.PPSnalus) != 1 || len(avcc.SPSnalus[0]) < 4 || len(avcc.PPSnalus[0]) < 2 {
+			return unsupported
+		}
+		return video.SetAVCDescriptor("avc1", avcc.SPSnalus, avcc.PPSnalus, true)
+	}
+	conf, err := hevc.DecodeHEVCDecConfRec(v.config)
+	if err != nil || conf.Size() != uint64(len(v.config)) || conf.GeneralProfileSpace != 0 ||
+		(conf.GeneralProfileIDC != 1 && conf.GeneralProfileIDC != 2) || conf.ChromaFormatIDC != 1 ||
+		conf.BitDepthChromaMinus8 != conf.BitDepthLumaMinus8 || (conf.BitDepthLumaMinus8 != 0 && (conf.GeneralProfileIDC != 2 || conf.BitDepthLumaMinus8 != 2)) {
 		return unsupported
 	}
+	var seen [64]bool
+	for i, arr := range conf.NaluArrays {
+		typ := arr.NaluType()
+		if seen[typ] || len(arr.Nalus) == 0 {
+			return unsupported
+		}
+		seen[typ] = true
+		for _, n := range arr.Nalus {
+			if len(n) < 3 || n[0]&0x81 != 0 || n[1] != 1 || hevc.GetNaluType(n[0]) != typ {
+				return unsupported
+			}
+		}
+		switch typ {
+		case hevc.NALU_VPS, hevc.NALU_SPS, hevc.NALU_PPS:
+			if len(arr.Nalus) != 1 {
+				return unsupported
+			}
+			conf.NaluArrays[i] = hevc.NewNaluArray(true, typ, arr.Nalus)
+		case hevc.NALU_SEI_PREFIX, hevc.NALU_SEI_SUFFIX:
+		default:
+			return unsupported
+		}
+	}
+	if !seen[hevc.NALU_VPS] || !seen[hevc.NALU_SPS] || !seen[hevc.NALU_PPS] {
+		return unsupported
+	}
+	sps, err := hevc.ParseSPSNALUnit(conf.GetNalusForType(hevc.NALU_SPS)[0])
+	if err != nil || sps.ProfileTierLevel.GeneralProfileIDC != conf.GeneralProfileIDC ||
+		sps.BitDepthLumaMinus8 != conf.BitDepthLumaMinus8 || sps.BitDepthChromaMinus8 != conf.BitDepthChromaMinus8 || sps.ChromaFormatIDC != conf.ChromaFormatIDC {
+		return unsupported
+	}
+	width, height := sps.ImageSize()
+	if width == 0 || height == 0 || width > 7680 || height > 4320 {
+		return unsupported
+	}
+	video.Tkhd.Width, video.Tkhd.Height = mp4.Fixed32(width<<16), mp4.Fixed32(height<<16)
+	video.Mdia.Minf.Stbl.Stsd.AddChild(mp4.CreateVisualSampleEntryBox("hvc1", uint16(width), uint16(height), &mp4.HvcCBox{DecConfRec: conf}))
+	return nil
+}
+
+func (p *Plan) prepare(s *source, seconds float64) error {
+	v, a := s.tracks[0], s.tracks[1]
 	if len(a.config) < 2 || a.config[0]>>3 != aac.AAClc {
 		return unsupported
 	}
@@ -130,6 +189,11 @@ func (p *Plan) prepare(s *source, seconds float64) error {
 		return unsupported
 	}
 	for i, b := range p.audio {
+		if b.laced {
+			// Only the first packet in a lace has a timestamp. Remaining
+			// durations follow the AAC-LC 1024-sample clock.
+			continue
+		}
 		// Allow half-tick rounding at each end, but never mask a gap or discontinuity.
 		delta := int64(b.pts)*rate - (p.audioBase+int64(i)*1024)*1000
 		if delta > rate || delta < -rate {
@@ -150,7 +214,7 @@ func (p *Plan) prepare(s *source, seconds float64) error {
 	}
 	init := mp4.CreateEmptyInit()
 	video := init.AddEmptyTrack(1000, "video", "und")
-	if err := video.SetAVCDescriptor("avc1", avcc.SPSnalus, avcc.PPSnalus, true); err != nil {
+	if err := videoDescriptor(video, v); err != nil {
 		return err
 	}
 	audio := init.AddEmptyTrack(uint32(rate), "audio", "und")

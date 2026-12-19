@@ -70,7 +70,7 @@ func TestRemux(t *testing.T) {
 			}
 			defer file.Close()
 			ctx := context.Background()
-			p, err := Open(ctx, file, 6)
+			p, err := Open(ctx, file, 6, 0, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -126,7 +126,7 @@ func TestRemux(t *testing.T) {
 			seeks.Wait()
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()
-			if _, err := Open(canceled, file, 6); !errors.Is(err, context.Canceled) {
+			if _, err := Open(canceled, file, 6, 0, 1); !errors.Is(err, context.Canceled) {
 				t.Fatal(err)
 			}
 			if _, err := p.Fragment(canceled, file, 0); !errors.Is(err, context.Canceled) {
@@ -141,7 +141,7 @@ func TestRemux(t *testing.T) {
 			if _, err := p.Fragment(ctx, file, 0); err == nil {
 				t.Fatal("accepted changed source")
 			}
-			if _, err := Open(ctx, file, 6); err == nil {
+			if _, err := Open(ctx, file, 6, 0, 1); err == nil {
 				t.Fatal("accepted truncated source")
 			}
 		})
@@ -157,13 +157,13 @@ func BenchmarkRemux(b *testing.B) {
 	}
 	defer f.Close()
 	ctx := context.Background()
-	p, err := Open(ctx, f, 6)
+	p, err := Open(ctx, f, 6, 0, 1)
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.Run("index", func(b *testing.B) {
 		for b.Loop() {
-			if _, err := Open(ctx, f, 6); err != nil {
+			if _, err := Open(ctx, f, 6, 0, 1); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -177,7 +177,7 @@ func BenchmarkRemux(b *testing.B) {
 	})
 	b.Run("full_go", func(b *testing.B) {
 		for b.Loop() {
-			plan, err := Open(ctx, f, 6)
+			plan, err := Open(ctx, f, 6, 0, 1)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -222,7 +222,7 @@ func TestRejectUnsupported(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.Close()
-			if _, err := Open(context.Background(), f, 6); !errors.Is(err, unsupported) {
+			if _, err := Open(context.Background(), f, 6, 0, 1); !errors.Is(err, unsupported) {
 				t.Fatal(err)
 			}
 		})
@@ -238,6 +238,74 @@ func TestRejectAmbiguousVideoClock(t *testing.T) {
 		p := Plan{video: v}
 		if err := p.videoClock(track{defaultNS: 33_333_333}); err == nil {
 			t.Errorf("accepted malformed timestamps %v", raw)
+		}
+	}
+}
+
+// An open GOP with leading pictures cannot be an independent HLS cut.
+// It can still be copied intact as part of a bounded previous fragment.
+func TestHEVCOpenGOP(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires ffmpeg")
+	}
+	for _, name := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skip(err)
+		}
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "open.mkv")
+	args := []string{"-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=9", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=9", "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast", "-x265-params", "open-gop=1:keyint=72:bframes=3:b-adapt=0:scenecut=0:log-level=error:pools=1", "-c:a", "aac", path}
+	if out, err := exec.Command("ffmpeg", args...).CombinedOutput(); err != nil {
+		t.Skipf("fixture unavailable: %s", out)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ctx := context.Background()
+	p, err := Open(ctx, f, 2, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leading int
+	for i, b := range p.video {
+		if b.cra && b.pts != p.decode[i] {
+			leading++
+			if b.sync {
+				t.Fatal("unsafe CRA cut")
+			}
+		}
+	}
+	if leading == 0 {
+		t.Fatal("fixture lacks reordered CRA")
+	}
+	t.Logf("segments %v, suppressed %d unsafe boundaries", p.Durations, leading)
+	var joined bytes.Buffer
+	for i := -1; i < len(p.Durations); i++ {
+		data, err := p.Fragment(ctx, f, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined.Write(data)
+	}
+	result := filepath.Join(dir, "open.mp4")
+	if err := os.WriteFile(result, joined.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-xerror", "-i", result, "-f", "null", "-").CombinedOutput(); err != nil {
+		t.Fatalf("decode %v: %s", err, out)
+	}
+	src, dst := probe(t, path), probe(t, result)
+	for i := range src {
+		if len(src[i]) != len(dst[i]) {
+			t.Fatalf("track %d lost packets", i)
+		}
+		for j, b := range src[i] {
+			if b.Hash != dst[i][j].Hash || math.Abs(b.PTS-dst[i][j].PTS) > .001001 {
+				t.Fatalf("track %d changed packet %d", i, j)
+			}
 		}
 	}
 }
