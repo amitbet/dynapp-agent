@@ -3,6 +3,7 @@ module github.com/amitbet/dynapp-agent
 go 1.25.0
 
 require (
+	github.com/Eyevinn/mp4ff v0.65.0
 	github.com/Microsoft/go-winio v0.6.2
 	github.com/aymanbagabas/go-pty v0.2.3
 	github.com/ebitengine/purego v0.10.1

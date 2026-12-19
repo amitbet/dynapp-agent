@@ -144,6 +144,8 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 		return h.workOp(op, payload)
 	case "fs.roots", "fs.list", "fs.stat", "fs.read":
 		return h.fsOp(op, payload)
+	case "media.remuxPlan":
+		return h.remuxDurations(ctx, payload)
 	case "media.probe", "media.extractImage", "media.extractSubtitle", "media.stopTranscode":
 		return h.mediaOp(ctx, op, payload)
 	case "image.info", "image.resize":

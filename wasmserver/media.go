@@ -27,14 +27,15 @@ type AssetBody struct {
 	Path    string `json:"path"`
 }
 
-// TranscodeBody asks the host to run ffmpeg (server.media with
+// TranscodeBody asks the host to process media (server.media with
 // "transcode": true) on a file under a media root and stream the result.
 // Output "progressive" streams one file; "hls" serves one segment of a
-// host-managed HLS job keyed by JobID.
+// host-managed HLS job keyed by JobID. "hls-remux" serves a native fMP4
+// fragment using the keyframe durations returned by media.remuxPlan.
 type TranscodeBody struct {
 	JobID         string  `json:"jobId"`
 	Path          string  `json:"path"`
-	Output        string  `json:"output"`    // "progressive" | "hls"
+	Output        string  `json:"output"`    // "progressive" | "hls" | "hls-remux"
 	Container     string  `json:"container"` // mp4, mkv, webm, ts, mp3, aac, flac, ogg, opus
 	StartSeconds  float64 `json:"startSeconds,omitempty"`
 	VideoCodec    string  `json:"videoCodec,omitempty"` // copy, h264, hevc, vp9, av1; empty = no video

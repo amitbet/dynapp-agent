@@ -667,6 +667,17 @@ DynApp-token listener, and browser apps reach them through their agent
 connection with `appShell.servers.websocket` (`servers.websocketOpen`,
 `websocketSend`, `websocketClose`, relayed as `rpc-event` frames).
 
+For native fragmented MP4 playback, call `media.remuxPlan` with a transcode
+body using `output: "hls-remux"`, container and segment format `mp4`, both
+codecs `copy`, video stream 0 and audio stream 1. This requires the same
+file grants and `server.media` transcode permission as HLS. Use the returned
+durations in seconds for the playlist and the same body with segment index
+-1 for initialization or a zero-based media index for streaming. The agent
+indexes compatible two-track AVC/AAC MP4 and Matroska files and uses
+sync samples for cuts. Matroska indexing has a two-second budget and
+supports up to 600,000 packets and 24 MiB per fragment.
+If planning fails, select the ordinary encoder before issuing the playlist.
+
 Real-time servers can declare `server.tick` (`{hz}` 1–60) for a fixed-rate
 `onTick` hook that drops late ticks and can pause until the next request or
 WebSocket event, exchange binary WebSocket frames (base64 on the wire) and

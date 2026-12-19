@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,11 @@ const mediaSource = `
 globalThis.server = {
   handle(req, ctx) {
     const p = req.query.p;
+    if (req.path === "/native") {
+      const spec = { jobId: "native", path: p, output: "hls-remux", container:"mp4", segmentFormat:"mp4",
+        videoCodec:"copy", audioCodec:"copy", videoStream:0, audioStream:1, segmentSeconds:6, segmentIndex:Number(req.query.i || 0) };
+      return req.query.plan ? { json: host.media.remuxPlan(spec) } : { transcode: spec };
+    }
     if (req.path === "/probe") return { json: host.media.probe(p) };
     if (req.path === "/thumb") return { json: host.media.extractImage({ path: p, atSeconds: 1, stream: -1, maxWidth: 80 }) };
     if (req.path === "/subs") return { json: host.media.extractSubtitle({ path: p, stream: -1, format: "vtt" }) };
@@ -378,4 +384,77 @@ func TestHLSRestartTimestamps(t *testing.T) {
 	video, audio = firstPTS(t, tools.FFprobe, ts)
 	near("TS video (relative to segment 0)", video-video0)
 	near("TS audio (relative to segment 0)", audio-audio0)
+}
+
+func TestNativeRemux(t *testing.T) {
+	tools := locateMediaTools("")
+	if tools.FFmpeg == "" || testing.Short() {
+		t.Skip("needs ffmpeg for fixtures")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.mp4")
+	if out, err := exec.Command(tools.FFmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=30", "-f", "lavfi", "-i", "sine=duration=30", "-c:v", "libx264", "-g", "250", "-sc_threshold", "0", "-c:a", "aac", path).CombinedOutput(); err != nil {
+		t.Skipf("fixture: %s", out)
+	}
+	m := newTestManager(t, newFakeDyner(t, mediaManifest(), mediaSource), t.TempDir(), nil)
+	if _, err := m.Install(context.Background(), "acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetConfig("acme/notes-server", map[string]any{"mediaFolders": []any{dir}}); err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := m.Status("acme/notes-server")
+	url := fmt.Sprintf("http://127.0.0.1:%d/native?p=%s", entry.PublicPort, path)
+	_, data := get(t, url+"&plan=1", nil)
+	var durations []float64
+	if json.Unmarshal(data, &durations) != nil || len(durations) != 4 || durations[0] != 250.0/30 || durations[3] != 5 {
+		t.Fatalf("unexpected plan %s", data)
+	}
+	_, init := get(t, url+"&i=-1", nil)
+	var joined bytes.Buffer
+	joined.Write(init)
+	for requestIndex, i := range []int{3, 0, 1, 2, 3} {
+		resp, part := get(t, fmt.Sprintf("%s&i=%d", url, i), nil)
+		if resp.StatusCode != 200 {
+			t.Fatalf("segment %d: %s", i, part)
+		}
+		cmd := exec.Command(tools.FFmpeg, "-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-")
+		cmd.Stdin = io.MultiReader(bytes.NewReader(init), bytes.NewReader(part))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("segment %d: %s", i, out)
+		}
+		if requestIndex > 0 {
+			joined.Write(part)
+		}
+	}
+	if resp, _ := get(t, url+"&i=4", nil); resp.StatusCode == 200 {
+		t.Fatal("extra segment")
+	}
+	if tools.FFprobe != "" {
+		combined := filepath.Join(dir, "remux.mp4")
+		if err := os.WriteFile(combined, joined.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, stream := range []string{"v", "a"} {
+			packets := func(file string) string {
+				out, err := exec.Command(tools.FFprobe, "-v", "error", "-select_streams", stream, "-show_packets", "-show_data_hash", "sha256", "-show_entries", "packet=pts,dts,data_hash", "-of", "json", file).Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var result struct {
+					Packets []struct {
+						PTS, DTS int64
+						Hash     string `json:"data_hash"`
+					}
+				}
+				if err := json.Unmarshal(out, &result); err != nil || len(result.Packets) == 0 || result.Packets[0].Hash == "" {
+					t.Fatal("missing packet data")
+				}
+				return fmt.Sprint(result.Packets)
+			}
+			if packets(path) != packets(combined) {
+				t.Errorf("changed %s packet timestamps or payload", stream)
+			}
+		}
+	}
 }

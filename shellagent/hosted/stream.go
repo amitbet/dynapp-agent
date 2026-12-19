@@ -212,6 +212,9 @@ func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *ho
 	if err != nil {
 		return writeHostError(w, notFoundHostError(err))
 	}
+	if spec.Output == "hls-remux" {
+		return host.serveRemux(w, r, status, spec)
+	}
 	tools := host.tools()
 	if tools.FFmpeg == "" {
 		return writeHostError(w, errMediaUnavailable("ffmpeg"))

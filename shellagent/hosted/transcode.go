@@ -107,10 +107,15 @@ func (t *transcodeSpec) validate() error {
 	if t.Path == "" {
 		return invalid("transcode.path is required")
 	}
-	if t.Output != "progressive" && t.Output != "hls" {
-		return invalid(`transcode.output must be "progressive" or "hls"`)
+	if t.Output == "hls-remux" {
+		if t.VideoCodec != "copy" || t.AudioCodec != "copy" || t.SegmentFormat != "mp4" || t.VideoStream == nil || *t.VideoStream != 0 || t.AudioStream == nil || *t.AudioStream != 1 {
+			return invalid("hls-remux requires fMP4 and copy of video 0 and audio 1")
+		}
 	}
-	if t.Output == "hls" {
+	if t.Output != "progressive" && t.Output != "hls" && t.Output != "hls-remux" {
+		return invalid(`transcode.output must be "progressive", "hls" or "hls-remux"`)
+	}
+	if t.Output == "hls" || t.Output == "hls-remux" {
 		if t.SegmentFormat == "" {
 			t.SegmentFormat = t.Container
 		}
@@ -447,6 +452,7 @@ func (j *mediaJob) releaseSlot() {
 
 // mediaJobs owns one server's transcode processes.
 type mediaJobs struct {
+	remux  remuxCache
 	mu     sync.Mutex
 	root   string
 	jobs   map[string]*mediaJob
