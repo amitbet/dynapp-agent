@@ -23,6 +23,7 @@ var errRemux = errors.New("unsupported input for native HLS")
 // Cache two indexes per server, including unsupported results. Reopen the
 // authorized file even on cache hits. Never retain file handles or payloads.
 type remuxCache struct {
+	disk    *indexStore
 	mu      sync.Mutex
 	entries [2]remuxEntry
 }
@@ -33,9 +34,11 @@ type remuxKey struct {
 }
 
 type remuxEntry struct {
-	info os.FileInfo
-	key  remuxKey
-	plan *remuxPlan
+	path    string
+	info    os.FileInfo
+	key     remuxKey
+	plan    *remuxPlan
+	failure error
 }
 
 type remuxPlan struct {
@@ -93,7 +96,7 @@ func (c *remuxCache) get(ctx context.Context, file *os.File, spec *transcodeSpec
 		}
 		c.entries[0], c.entries[i] = entry, c.entries[0]
 		if entry.plan == nil {
-			return nil, errRemux
+			return nil, entry.failure
 		}
 		return entry.plan, nil
 	}
@@ -103,10 +106,34 @@ func (c *remuxCache) get(ctx context.Context, file *os.File, spec *transcodeSpec
 			plan, err = nil, errRemux
 		}
 	}()
-	plan, err = indexRemux(ctx, file, info.Size(), key)
+	start := time.Now()
+	var saved bool
+	plan, saved, err = c.disk.lookup(ctx, spec.Path, file, info, key)
+	if !saved {
+		plan, err = indexRemux(ctx, file, info.Size(), key)
+	}
+	if c.disk != nil {
+		source := "live"
+		if saved {
+			source = "persistent"
+		}
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && c.disk.work != nil {
+				c.disk.enqueue([]indexRequest{{Path: spec.Path, Size: info.Size(), Modified: info.ModTime().UnixMilli()}})
+			}
+			var pe *os.PathError
+			reason := err
+			if errors.As(err, &pe) {
+				reason = pe.Err
+			}
+			c.disk.log.Addf("warn", "HLS index %s %s video=%d audio=%d source=%s elapsed=%v fallback=%v", indexName(spec.Path)[:12], spec.Output, key.video, key.audio, source, time.Since(start), reason)
+		} else {
+			c.disk.log.Addf("info", "HLS index %s %s video=%d audio=%d source=%s elapsed=%v segments=%d", indexName(spec.Path)[:12], spec.Output, key.video, key.audio, source, time.Since(start), len(plan.durations))
+		}
+	}
 	if ctx.Err() == nil {
 		c.entries[1] = c.entries[0]
-		c.entries[0] = remuxEntry{info: info, key: key, plan: plan}
+		c.entries[0] = remuxEntry{path: spec.Path, info: info, key: key, plan: plan, failure: err}
 	}
 	return plan, err
 }
@@ -125,13 +152,20 @@ func indexRemux(ctx context.Context, file *os.File, size int64, key remuxKey) (*
 	if key.seconds == 0 {
 		scan, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		return audioPlan(scan, file, size, matroska, key)
+		plan, err := audioPlan(scan, file, size, matroska, key)
+		if scan.Err() != nil {
+			return nil, fmt.Errorf("audio keyframe scan: %w", scan.Err())
+		}
+		return plan, err
 	}
 	if matroska {
 		// A scan on slow storage must leave time for the guest to fall back.
 		scan, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		mkv, err := mkvremux.Open(scan, file, key.seconds, key.video, key.audio)
+		if scan.Err() != nil {
+			return nil, fmt.Errorf("native MKV scan: %w", scan.Err())
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -419,14 +453,20 @@ func audioPlan(ctx context.Context, file *os.File, size int64, matroska bool, ke
 	} else {
 		boundaries, err = mp4VideoBoundaries(file, size)
 	}
-	if err != nil || len(boundaries) < 2 {
+	if err != nil {
+		return nil, fmt.Errorf("keyframe scan: %w", err)
+	}
+	return planAudioBoundaries(boundaries)
+}
+func planAudioBoundaries(boundaries []float64) (*remuxPlan, error) {
+	if len(boundaries) < 2 || boundaries[0] != 0 {
 		return nil, errRemux
 	}
 	plan := &remuxPlan{boundaries: boundaries}
 	for i, start := range boundaries[:len(boundaries)-1] {
 		duration := boundaries[i+1] - start
-		if duration <= 0 || duration > 60 || (duration < 0.75 && i < len(boundaries)-2) {
-			return nil, errRemux
+		if !(duration > 0 && duration <= 60) || (duration < 0.75 && i < len(boundaries)-2) {
+			return nil, fmt.Errorf("unsafe keyframe interval %d: %.3fs", i, duration)
 		}
 		plan.durations = append(plan.durations, duration)
 	}

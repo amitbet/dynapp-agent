@@ -672,6 +672,7 @@ func (m *mediaJobs) close() {
 	}
 	m.closed = true
 	m.mu.Unlock()
+	m.remux.disk.close()
 	m.reset()
 	close(m.stopCh)
 	<-m.done

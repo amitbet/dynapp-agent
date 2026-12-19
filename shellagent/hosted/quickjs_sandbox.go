@@ -74,6 +74,7 @@ const prelude = `(function () {
       read: (path, offset, length) => call("fs.read", length === undefined || length === null ? { path: String(path), offset: offset || 0 } : { path: String(path), offset: offset || 0, length: length }),
     },
     media: {
+      indexKeyframes: (files) => call("media.indexKeyframes", { files }),
       remuxPlan: (options) => call("media.remuxPlan", options || {}),
       probe: (path) => call("media.probe", { path: String(path) }),
       extractImage: (options) => call("media.extractImage", options || {}),

@@ -187,6 +187,22 @@ type mediaAPI struct{}
 // Media runs host media tools on files under a media root (server.media).
 var Media mediaAPI
 
+// IndexFile describes one local media file. Size and Modified (Unix ms)
+// are optional directory-listing hints, checked independently by the host.
+type IndexFile struct {
+	Path     string `json:"path"`
+	Size     int64  `json:"size"`
+	Modified int64  `json:"modified"`
+}
+
+// IndexKeyframes queues up to 128 files without blocking on media reads.
+// The count is the number newly queued, not completed.
+func (mediaAPI) IndexKeyframes(files []IndexFile) (int, error) {
+	var count int
+	err := Call("media.indexKeyframes", map[string]any{"files": files}, &count)
+	return count, err
+}
+
 // Probe returns ffprobe's JSON (-show_format -show_streams -show_chapters)
 // as raw JSON. Code "Unavailable" when ffprobe is not installed.
 func (mediaAPI) Probe(path string) ([]byte, error) {

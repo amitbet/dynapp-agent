@@ -3,6 +3,7 @@ package mkvremux
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"slices"
@@ -50,6 +51,10 @@ func Open(ctx context.Context, file *os.File, seconds float64, video, audio int)
 	if err := reader.parse(&s, video, audio); err != nil {
 		return nil, err
 	}
+	return preparePlan(ctx, info, seconds, &s)
+}
+
+func preparePlan(ctx context.Context, info os.FileInfo, seconds float64, s *source) (*Plan, error) {
 	p := &Plan{info: info, video: s.video, audio: s.audio, lastAudio: 1024}
 	if err := p.videoClock(s.tracks[0]); err != nil {
 		return nil, err
@@ -57,7 +62,7 @@ func Open(ctx context.Context, file *os.File, seconds float64, video, audio int)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := p.prepare(&s, seconds); err != nil {
+	if err := p.prepare(s, seconds); err != nil {
 		return nil, err
 	}
 	return p, ctx.Err()
@@ -248,7 +253,7 @@ func (p *Plan) split(rate, trim int64, seconds float64) error {
 			start = 0
 		}
 		if end-start > 60_000 || len(p.segments) >= 20000 {
-			return unsupported
+			return fmt.Errorf("%w: independent segment exceeds 60s or segment count limit", unsupported)
 		}
 		ae := len(p.audio)
 		if i < len(p.video) {
@@ -268,7 +273,7 @@ func (p *Plan) split(rate, trim int64, seconds float64) error {
 			n += int64(b.size)
 		}
 		if n > maxSegmentBytes {
-			return unsupported
+			return fmt.Errorf("%w: independent segment exceeds 24 MiB", unsupported)
 		}
 		p.segments = append(p.segments, segment{vs, i, as, ae, int(n)})
 		p.Durations = append(p.Durations, float64(end-start)/1000)

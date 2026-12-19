@@ -684,6 +684,18 @@ fixed, Xiph and EBML AAC lacing, with a two-second indexing budget,
 Cuts skip HEVC CRA pictures with leading frames. Files without enough
 independent boundaries or with changing video parameters fall back.
 
+During library scans, `media.indexKeyframes` accepts `{files: [{path, size, modified}]}`
+in batches of up to 128. The JavaScript helper takes the files array directly.
+Size in bytes and modification time in Unix milliseconds are deduplication hints.
+The call returns the newly queued count. One background worker per server
+opens authorized files and writes versioned indexes under its private data
+directory. Existing `server.files` and `server.media` transcode grants apply.
+Playback checks file identity, size, mtime, stream indexes and the checksum.
+The cache holds keyframe clocks and, for supported MKV tracks, sample offsets
+for independent native cuts. The default track pair is precomputed. Other
+pairs retain live planning. Old entries are pruned near 2 GiB. A timeout
+during live planning also queues a background retry for the next play.
+
 For audio conversion, request `hls-audio` from the same planner with
 the selected video stream copied (stream 0 for MP4) and an explicit
 audio stream encoded as AAC. The agent cuts at source keyframes and

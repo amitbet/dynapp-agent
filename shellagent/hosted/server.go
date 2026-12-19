@@ -223,6 +223,7 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 	}
 	if pkg.Server.MediaTranscode() {
 		host.media = newMediaJobs(filepath.Join(dataDir, "transcode"), s.log)
+		host.media.remux.disk = newIndexStore(host)
 	}
 	if pkg.Server.hasWebSockets() {
 		host.ws = newWSHub()
