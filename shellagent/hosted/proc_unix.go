@@ -7,8 +7,6 @@ import (
 	"syscall"
 )
 
-func hideToolWindow(*exec.Cmd) {}
-
 // pauseProcess and resumeProcess throttle an HLS encoder that runs far ahead
 // of its client.
 func pauseProcess(command *exec.Cmd) {
@@ -22,3 +20,6 @@ func resumeProcess(command *exec.Cmd) {
 		_ = command.Process.Signal(syscall.SIGCONT)
 	}
 }
+
+// openNonblock keeps opening a FIFO from blocking.
+const openNonblock = syscall.O_NONBLOCK

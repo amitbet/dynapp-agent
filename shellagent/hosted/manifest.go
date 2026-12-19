@@ -441,6 +441,27 @@ func parseConfigField(item any) (ConfigField, error) {
 		}
 		field.Default = normalized
 	}
+	if !field.ownerOnly() {
+		return field, nil
+	}
+	// Grants that only the machine owner may make: folder access and the
+	// media tool binary. A package may declare these keys but never
+	// pre-fill them.
+	if field.Key == FFmpegPathConfigKey && field.Type != "string" {
+		return ConfigField{}, fmt.Errorf("server.config %s must be a string", field.Key)
+	}
+	switch value := field.Default.(type) {
+	case nil:
+	case string:
+		if value != "" {
+			return ConfigField{}, fmt.Errorf("server.config %s may not have a default; the machine owner sets it", field.Key)
+		}
+	case []string:
+		if len(value) > 0 {
+			return ConfigField{}, fmt.Errorf("server.config %s may not have a default; the machine owner chooses the folders", field.Key)
+		}
+	}
+	field.Default = nil
 	return field, nil
 }
 

@@ -76,7 +76,7 @@ func (m *Manager) RuntimeInfo() RuntimeInfo {
 		names = append(names, PermSecrets)
 	}
 	slices.Sort(names)
-	return RuntimeInfo{AgentVersion: m.opts.AgentVersion, Capabilities: names, MediaTools: mediaToolsFound(nil), ImageDecoder: imaging.Native()}
+	return RuntimeInfo{AgentVersion: m.opts.AgentVersion, Capabilities: names, MediaTools: mediaToolsFound(), ImageDecoder: imaging.Native()}
 }
 func versionParts(v string) []int {
 	var result []int

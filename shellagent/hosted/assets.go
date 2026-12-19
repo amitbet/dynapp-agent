@@ -72,7 +72,9 @@ func openAssets(codeDir string, specs []AssetSpec) (*assetStore, error) {
 // archive root become "".
 func cleanArchiveName(name string) string {
 	name = strings.ReplaceAll(name, "\\", "/")
-	if strings.HasPrefix(name, "/") {
+	// Absolute, UNC and drive-qualified names (C:/x, C:x) are refused on
+	// every OS.
+	if strings.HasPrefix(name, "/") || len(name) >= 2 && isLetter(name[0]) && name[1] == ':' {
 		return ""
 	}
 	for _, part := range strings.Split(name, "/") {
@@ -118,13 +120,13 @@ func (a *assetStore) serveMount(w http.ResponseWriter, r *http.Request) bool {
 		}
 		name := cleanArchiveName(rel)
 		if entry := archive.files[name]; entry != nil {
-			serveZipEntry(w, r, entry, archive.file, "")
+			serveZipEntry(w, r, http.StatusOK, entry, archive.file, "")
 			return true
 		}
 		if archive.spec.SPA {
 			if entry := archive.files[archive.spec.Index]; entry != nil {
 				w.Header().Set("Cache-Control", "no-cache")
-				serveZipEntry(w, r, entry, archive.file, "")
+				serveZipEntry(w, r, http.StatusOK, entry, archive.file, "")
 				return true
 			}
 		}
@@ -134,7 +136,7 @@ func (a *assetStore) serveMount(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // serveFile serves one named entry of an archive ({asset:{archive,path}}).
-func (a *assetStore) serveFile(w http.ResponseWriter, r *http.Request, archiveName, name, contentType string) error {
+func (a *assetStore) serveFile(w http.ResponseWriter, r *http.Request, status int, archiveName, name, contentType string) error {
 	if a == nil {
 		return &hostError{Code: "NotFound", Message: "the server has no assets"}
 	}
@@ -146,7 +148,7 @@ func (a *assetStore) serveFile(w http.ResponseWriter, r *http.Request, archiveNa
 	if entry == nil {
 		return &hostError{Code: "NotFound", Message: "no such asset: " + name}
 	}
-	serveZipEntry(w, r, entry, archive.file, contentType)
+	serveZipEntry(w, r, status, entry, archive.file, contentType)
 	return nil
 }
 
@@ -171,15 +173,12 @@ func contentTypeFor(name string) string {
 	return mime.TypeByExtension(ext)
 }
 
-func serveZipEntry(w http.ResponseWriter, r *http.Request, entry *zip.File, archive *os.File, contentType string) {
+// serveZipEntry serves one entry. A guest Content-Type wins; a status
+// other than 200 sends the whole entry without Range.
+func serveZipEntry(w http.ResponseWriter, r *http.Request, status int, entry *zip.File, archive *os.File, contentType string) {
 	if contentType == "" {
 		contentType = contentTypeFor(entry.Name)
 	}
-	if contentType != "" {
-		w.Header().Set("Content-Type", contentType)
-	}
-	w.Header().Set("ETag", fmt.Sprintf(`"%08x-%x"`, entry.CRC32, entry.UncompressedSize64))
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	content, err := zipEntryReader(entry, archive)
 	if err != nil {
 		http.Error(w, "the asset could not be read", http.StatusInternalServerError)
@@ -190,7 +189,7 @@ func serveZipEntry(w http.ResponseWriter, r *http.Request, entry *zip.File, arch
 	if modified.IsZero() || modified.Before(time.Unix(1, 0)) {
 		modified = time.Time{}
 	}
-	http.ServeContent(w, r, "", modified, content)
+	serveContent(w, r, status, contentType, fmt.Sprintf(`"%08x-%x"`, entry.CRC32, entry.UncompressedSize64), modified, int64(entry.UncompressedSize64), content)
 }
 
 type readSeekCloser interface {

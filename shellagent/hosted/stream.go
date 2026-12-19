@@ -1,6 +1,7 @@
 package hosted
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"mime"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"time"
 )
@@ -109,20 +109,19 @@ func (s *server) writeStreamed(w http.ResponseWriter, r *http.Request, raw json.
 		serveContent(w, r, status, contentType, fileETag(info.Size(), info.ModTime()), info.ModTime(), info.Size(), file)
 		return true, nil
 	case response.Asset != nil:
-		if status != http.StatusOK {
-			w.Header().Set("Cache-Control", "no-store")
-		}
-		return true, writeHostError(w, host.assets.serveFile(w, r, response.Asset.Archive, response.Asset.Path, response.Asset.ContentType))
+		return true, writeHostError(w, host.assets.serveFile(w, r, status, response.Asset.Archive, response.Asset.Path, response.Asset.ContentType))
 	}
-	return true, s.serveTranscode(w, r, host, response.Transcode)
+	return true, s.serveTranscode(w, r, host, status, response.Transcode)
 }
 
 // serveContent uses http.ServeContent (Range, If-Range, HEAD, ETag) for a
 // 200; another guest status sends the whole body with that status.
+// A Content-Type the guest set wins over contentType.
 func serveContent(w http.ResponseWriter, r *http.Request, status int, contentType, etag string, modified time.Time, size int64, content io.ReadSeeker) {
-	if contentType != "" {
+	if contentType != "" && w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", contentType)
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if status == http.StatusOK {
 		if w.Header().Get("ETag") == "" {
 			w.Header().Set("ETag", etag)
@@ -130,10 +129,12 @@ func serveContent(w http.ResponseWriter, r *http.Request, status int, contentTyp
 		http.ServeContent(w, r, "", modified, content)
 		return
 	}
+	// No Range, validators or 304 on another status: the whole body.
+	w.Header().Del("Accept-Ranges")
 	w.Header().Set("Content-Length", fmt.Sprint(size))
 	w.WriteHeader(status)
 	if r.Method != http.MethodHead {
-		_, _ = io.Copy(w, content)
+		_, _ = io.Copy(w, io.LimitReader(content, size))
 	}
 }
 
@@ -198,15 +199,16 @@ func (h *hostAPI) openBlob(key string) (*os.File, os.FileInfo, string, error) {
 	return file, info, mimeType, nil
 }
 
-// serveTranscode runs ffmpeg for a transcode body.
-func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *hostAPI, spec *transcodeSpec) error {
+// serveTranscode runs ffmpeg for a transcode body. The job slot is
+// reserved before the file is opened or probed.
+func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *hostAPI, status int, spec *transcodeSpec) error {
 	if !host.spec.Has(PermMedia) || !host.spec.MediaTranscode() || host.media == nil {
 		return writeHostError(w, &hostError{Code: "PermissionDenied", Message: "this server does not declare server.media with transcode"})
 	}
 	if err := spec.validate(); err != nil {
 		return writeHostError(w, err)
 	}
-	_, real, err := host.resolveFile(spec.Path)
+	path, err := host.resolveFile(spec.Path)
 	if err != nil {
 		return writeHostError(w, notFoundHostError(err))
 	}
@@ -214,24 +216,35 @@ func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *ho
 	if tools.FFmpeg == "" {
 		return writeHostError(w, errMediaUnavailable("ffmpeg"))
 	}
-	var burn *subtitleBurn
-	if spec.BurnSubtitle != nil {
-		if tools.FFprobe == "" {
-			return writeHostError(w, errMediaUnavailable("ffprobe"))
-		}
-		streams, err := probeStreams(r.Context(), tools.FFprobe, real)
+	if spec.BurnSubtitle != nil && tools.FFprobe == "" {
+		return writeHostError(w, errMediaUnavailable("ffprobe"))
+	}
+	key := spec.key(filepath.Join(path.root.real, path.rel))
+	source := func(ctx context.Context, job *mediaJob) error {
+		input, err := host.openMediaInput(spec.Path, spec.BurnSubtitle != nil)
 		if err != nil {
-			return writeHostError(w, err)
+			return err
 		}
-		if burn, err = planBurn(streams, *spec.BurnSubtitle); err != nil {
-			return writeHostError(w, err)
+		if !job.setInput(input) {
+			return &hostError{Code: "MediaError", Message: "the transcode was stopped"}
 		}
+		if spec.BurnSubtitle != nil && !job.planned {
+			streams, err := probeStreams(ctx, tools.FFprobe, input)
+			if err != nil {
+				return err
+			}
+			if job.burn, err = planBurn(streams, *spec.BurnSubtitle); err != nil {
+				return err
+			}
+			job.planned = true
+		}
+		return nil
 	}
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", spec.mime())
 	}
 	if spec.Output == "hls" {
-		segment, err := host.media.segment(r.Context(), tools.FFmpeg, real, spec, burn)
+		segment, err := host.media.segment(r.Context(), tools.FFmpeg, key, spec, source)
 		if err != nil {
 			return writeHostError(w, err)
 		}
@@ -247,23 +260,23 @@ func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *ho
 		if w.Header().Get("Cache-Control") == "" {
 			w.Header().Set("Cache-Control", "no-cache")
 		}
-		http.ServeContent(w, r, filepath.Base(segment), info.ModTime(), file)
+		serveContent(w, r, status, "", fileETag(info.Size(), info.ModTime()), info.ModTime(), info.Size(), file)
 		return nil
 	}
 	w.Header().Set("Accept-Ranges", "none")
 	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		return nil
 	}
 	started := false
-	err = host.media.progressive(r.Context(), tools.FFmpeg, real, spec, burn, func(stdout *os.File, cmd *exec.Cmd) error {
+	err = host.media.progressive(r.Context(), tools.FFmpeg, key, spec, source, func(stdout *os.File) error {
 		buffer := make([]byte, 64<<10)
 		flusher, _ := w.(http.Flusher)
 		for {
 			n, readErr := stdout.Read(buffer)
 			if n > 0 {
 				if !started {
-					w.WriteHeader(http.StatusOK)
+					w.WriteHeader(status)
 					started = true
 				}
 				if _, err := w.Write(buffer[:n]); err != nil {

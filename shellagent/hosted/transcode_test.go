@@ -104,11 +104,29 @@ func TestBuildTranscodeArgs(t *testing.T) {
 		if err := spec.validate(); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		got := strings.Join(buildTranscodeArgs(&spec, "file:/m.mkv", c.burn, c.start), " ")
+		got := guardless(t, strings.Join(buildTranscodeArgs(&spec, "file:/m.mkv", c.burn, c.start), " "))
 		if got != c.want {
 			t.Errorf("%s:\n got %s\nwant %s", c.name, got, c.want)
 		}
 	}
+}
+
+// guardless checks that the input guard sits right before -i and the
+// output whitelist right before the output, then removes both.
+func guardless(t *testing.T, args string) string {
+	t.Helper()
+	guard := strings.Join(inputGuard, " ") + " -i "
+	if strings.Count(args, " -i ") != 1 || !strings.Contains(args, guard) {
+		t.Errorf("missing input guard: %s", args)
+	}
+	args = strings.Replace(args, guard, "-i ", 1)
+	for _, output := range []string{" -protocol_whitelist pipe pipe:1", " -protocol_whitelist file index.m3u8"} {
+		if strings.HasSuffix(args, output) {
+			return strings.TrimSuffix(args, output) + output[strings.LastIndex(output, " "):]
+		}
+	}
+	t.Errorf("missing output whitelist: %s", args)
+	return args
 }
 
 func TestPlanBurn(t *testing.T) {
@@ -126,16 +144,16 @@ func TestPlanBurn(t *testing.T) {
 }
 
 func TestExtractArgs(t *testing.T) {
-	if got := strings.Join(extractImageArgs("/m.mkv", 30, -1, 320), " "); got != "-nostdin -hide_banner -loglevel error -ss 30.000 -i file:/m.mkv -map 0:v:0 -frames:v 1 -an -sn -dn -vf scale=w='min(iw,320)':h=-2 -c:v mjpeg -q:v 3 -f image2 -update 1 pipe:1" {
+	if got := guardless(t, strings.Join(extractImageArgs("file:/m.mkv", 30, -1, 320), " ")); got != "-nostdin -hide_banner -loglevel error -ss 30.000 -i file:/m.mkv -map 0:v:0 -frames:v 1 -an -sn -dn -vf scale=w='min(iw,320)':h=-2 -c:v mjpeg -q:v 3 -f image2 -update 1 pipe:1" {
 		t.Errorf("frame: %s", got)
 	}
-	if got := strings.Join(extractImageArgs("/m.mp3", 0, 1, 0), " "); got != "-nostdin -hide_banner -loglevel error -i file:/m.mp3 -map 0:1 -frames:v 1 -an -sn -dn -c:v mjpeg -q:v 3 -f image2 -update 1 pipe:1" {
+	if got := guardless(t, strings.Join(extractImageArgs("file:/m.mp3", 0, 1, 0), " ")); got != "-nostdin -hide_banner -loglevel error -i file:/m.mp3 -map 0:1 -frames:v 1 -an -sn -dn -c:v mjpeg -q:v 3 -f image2 -update 1 pipe:1" {
 		t.Errorf("attached picture: %s", got)
 	}
 	if _, err := extractSubtitleArgs("/m", 2, "sup"); err == nil {
 		t.Error("unknown subtitle format accepted")
 	}
-	if got, _ := extractSubtitleArgs("/m.srt", -1, "vtt"); strings.Join(got, " ") != "-nostdin -hide_banner -loglevel error -i file:/m.srt -map 0:s:0 -an -vn -dn -f webvtt pipe:1" {
+	if got, _ := extractSubtitleArgs("file:/m.srt", -1, "vtt"); guardless(t, strings.Join(got, " ")) != "-nostdin -hide_banner -loglevel error -i file:/m.srt -map 0:s:0 -an -vn -dn -f webvtt pipe:1" {
 		t.Errorf("subtitle: %v", got)
 	}
 }

@@ -550,6 +550,14 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 		go s.stop(StatusCrashed, "crash loop: "+err.Error())
 		return nil, err
 	}
+	// Transcodes and WebSocket connections belonged to the runtime that
+	// failed; the new one knows nothing about them.
+	if host := s.currentHost(); host != nil {
+		if host.media != nil {
+			host.media.reset()
+		}
+		host.ws.closeConns()
+	}
 	if restartErr := s.bootSandbox(pkg, false); restartErr != nil {
 		s.log.Add("error", "restart failed: "+restartErr.Error())
 		go s.stop(StatusCrashed, restartErr.Error())

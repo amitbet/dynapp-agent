@@ -1,6 +1,8 @@
 package hosted
 
 import (
+	"github.com/amitbet/dynapp-agent/shellagent/proc"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -210,8 +212,9 @@ func (t transcodeSpec) mime() string {
 }
 
 // subtitleBurn says how to burn a subtitle stream: overlay for bitmap
-// subtitles, the subtitles filter (reading a link named link in the job
-// folder) for text ones.
+// subtitles, the subtitles filter for text ones. Link is the name the
+// filter opens: an inherited descriptor (/dev/fd/4) or, on Windows, a
+// link in the job folder; never a guest-influenced path.
 type subtitleBurn struct {
 	Index    int
 	Bitmap   bool
@@ -233,7 +236,7 @@ func planBurn(streams map[int][2]string, index int) (*subtitleBurn, error) {
 			relative++
 		}
 	}
-	return &subtitleBurn{Index: index, Bitmap: bitmapSubtitleCodecs[info[1]], Relative: relative, Link: "subtitle-source"}, nil
+	return &subtitleBurn{Index: index, Bitmap: bitmapSubtitleCodecs[info[1]], Relative: relative}, nil
 }
 
 // buildTranscodeArgs builds the ffmpeg command line. input is the ffmpeg
@@ -248,7 +251,7 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 	if start > 0 {
 		args = append(args, "-ss", formatSeconds(start))
 	}
-	args = append(args, "-i", input)
+	args = append(append(args, inputGuard...), "-i", input)
 
 	videoRef := "0:v:0"
 	if t.VideoStream != nil {
@@ -341,13 +344,13 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 		} else {
 			args = append(args, "-hls_segment_type", "mpegts", "-hls_segment_filename", "seg%d.ts")
 		}
-		return append(args, "index.m3u8")
+		return append(args, "-protocol_whitelist", "file", "index.m3u8")
 	}
 	args = append(args, "-f", containers[t.Container].muxer)
 	if t.Container == "mp4" {
 		args = append(args, "-movflags", "frag_keyframe+empty_moov+default_base_moof")
 	}
-	return append(args, "pipe:1")
+	return append(args, "-protocol_whitelist", "pipe", "pipe:1")
 }
 
 // ---- jobs ----
@@ -358,12 +361,48 @@ type mediaJob struct {
 	ext           string
 	cmd           *exec.Cmd
 	done          chan struct{}
+	doneOnce      sync.Once
+	slot          bool
 	stderr        *tailBuffer
 	start         int
-	lastRequest   time.Time
-	lastSegment   int
-	segmentSecs   float64
-	paused        bool
+	// earliest is the pruning cursor: segments below it were deleted.
+	earliest    int
+	lastRequest time.Time
+	lastSegment int
+	segmentSecs float64
+	paused      bool
+	// input is the opened source (guarded by inputMu with killed); burn is
+	// the cached subtitle plan.
+	inputMu sync.Mutex
+	input   *mediaInput
+	killed  bool
+	burn    *subtitleBurn
+	planned bool
+}
+
+// setInput attaches the opened source unless the job was already killed.
+func (j *mediaJob) setInput(in *mediaInput) bool {
+	j.inputMu.Lock()
+	defer j.inputMu.Unlock()
+	if j.killed {
+		in.close()
+		return false
+	}
+	j.input.close()
+	j.input = in
+	return true
+}
+
+func (j *mediaJob) finish() { j.doneOnce.Do(func() { close(j.done) }) }
+
+func (j *mediaJob) releaseSlot() {
+	j.inputMu.Lock()
+	held := j.slot
+	j.slot = false
+	j.inputMu.Unlock()
+	if held {
+		releaseMediaProcess()
+	}
 }
 
 // mediaJobs owns one server's transcode processes.
@@ -399,21 +438,34 @@ func (m *mediaJobs) loop() {
 }
 
 // tick stops idle jobs, throttles HLS encoders that run far ahead and
-// removes old segments.
+// removes old segments. Folder scans, kills and deletes happen outside
+// the lock.
 func (m *mediaJobs) tick() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	for id, job := range m.jobs {
-		if job.kind != "hls" {
+	var jobs []*mediaJob
+	for _, job := range m.jobs {
+		if job.kind == "hls" && job.cmd != nil {
+			jobs = append(jobs, job)
+		}
+	}
+	m.mu.Unlock()
+	highest := make(map[*mediaJob]int, len(jobs))
+	for _, job := range jobs {
+		highest[job] = job.highestSegment()
+	}
+	var stale []*mediaJob
+	var prune []string
+	m.mu.Lock()
+	for _, job := range jobs {
+		if m.jobs[job.id] != job {
 			continue
 		}
 		if time.Since(job.lastRequest) > transcodeIdle {
-			m.log.Addf("info", "transcode %s stopped after %v idle", id, transcodeIdle)
-			m.stopLocked(id)
+			m.log.Addf("info", "transcode %s stopped after %v idle", job.id, transcodeIdle)
+			stale = append(stale, m.detachLocked(job.id))
 			continue
 		}
-		highest := job.highestSegment()
-		ahead := float64(highest-job.lastSegment) * job.segmentSecs
+		ahead := float64(highest[job]-job.lastSegment) * job.segmentSecs
 		if ahead > pauseAheadSeconds && !job.paused {
 			pauseProcess(job.cmd)
 			job.paused = true
@@ -421,10 +473,18 @@ func (m *mediaJobs) tick() {
 			resumeProcess(job.cmd)
 			job.paused = false
 		}
-		behind := int(keepBehindSeconds / job.segmentSecs)
-		for n := job.start; n < job.lastSegment-behind; n++ {
-			_ = os.Remove(filepath.Join(job.dir, "seg"+strconv.Itoa(n)+job.ext))
+		keepFrom := job.lastSegment - int(keepBehindSeconds/job.segmentSecs)
+		for n := job.earliest; n < keepFrom; n++ {
+			prune = append(prune, job.segmentPath(n))
 		}
+		job.earliest = max(job.earliest, keepFrom)
+	}
+	m.mu.Unlock()
+	for _, job := range stale {
+		killJob(job)
+	}
+	for _, path := range prune {
+		_ = os.Remove(path)
 	}
 }
 
@@ -464,28 +524,53 @@ func (j *mediaJob) highestSegment() int {
 	return highest
 }
 
+// stop ends a job (media.stopTranscode).
 func (m *mediaJobs) stop(id string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.stopLocked(id)
-}
-
-func (m *mediaJobs) stopLocked(id string) {
-	job := m.jobs[id]
-	if job == nil {
-		return
-	}
-	delete(m.jobs, id)
+	job := m.detachLocked(id)
+	m.mu.Unlock()
 	killJob(job)
 }
 
+// detachLocked removes a job from the table; the caller kills it after
+// unlocking.
+func (m *mediaJobs) detachLocked(id string) *mediaJob {
+	job := m.jobs[id]
+	delete(m.jobs, id)
+	return job
+}
+
 func killJob(job *mediaJob) {
-	if job.cmd != nil && job.cmd.Process != nil && !job.exited() {
-		resumeProcess(job.cmd)
-		_ = job.cmd.Process.Kill()
-		<-job.done
+	if job == nil {
+		return
 	}
+	if job.cmd != nil && job.cmd.Process != nil {
+		if !job.exited() {
+			proc.KillChild(job.cmd)
+			<-job.done
+		}
+	} else {
+		job.finish()
+	}
+	job.inputMu.Lock()
+	job.killed = true
+	job.input.close()
+	job.inputMu.Unlock()
+	job.releaseSlot()
 	_ = os.RemoveAll(job.dir)
+}
+
+// reset stops every job; the runtime restarted, so nobody owns them.
+func (m *mediaJobs) reset() {
+	m.mu.Lock()
+	var jobs []*mediaJob
+	for id := range m.jobs {
+		jobs = append(jobs, m.detachLocked(id))
+	}
+	m.mu.Unlock()
+	for _, job := range jobs {
+		killJob(job)
+	}
 }
 
 func (m *mediaJobs) close() {
@@ -495,10 +580,8 @@ func (m *mediaJobs) close() {
 		return
 	}
 	m.closed = true
-	for id := range m.jobs {
-		m.stopLocked(id)
-	}
 	m.mu.Unlock()
+	m.reset()
 	close(m.stopCh)
 	<-m.done
 	_ = os.RemoveAll(m.root)
@@ -506,106 +589,184 @@ func (m *mediaJobs) close() {
 
 var errTooManyJobs = &hostError{Code: "TooManyJobs", Message: fmt.Sprintf("at most %d transcodes may run at once", maxTranscodeJobs)}
 
-// newJobLocked reserves a job slot and its private folder.
-func (m *mediaJobs) newJobLocked(t *transcodeSpec, kind, key string) (*mediaJob, error) {
+// newJobLocked reserves a job slot and its private folder before anything
+// expensive (probing, opening) runs. A job with the same id is detached
+// and returned in old for the caller to kill.
+func (m *mediaJobs) newJobLocked(t *transcodeSpec, kind, key string) (job, old *mediaJob, err error) {
 	if m.closed {
-		return nil, errSandboxStopped
+		return nil, nil, errSandboxStopped
 	}
-	if old := m.jobs[t.JobID]; old != nil {
-		m.stopLocked(t.JobID)
-	}
+	old = m.detachLocked(t.JobID)
 	if len(m.jobs) >= maxTranscodeJobs {
-		return nil, errTooManyJobs
+		return nil, old, errTooManyJobs
 	}
 	if err := os.MkdirAll(m.root, 0o700); err != nil {
-		return nil, err
+		return nil, old, err
 	}
 	dir, err := os.MkdirTemp(m.root, "job-")
 	if err != nil {
-		return nil, err
+		return nil, old, err
 	}
-	job := &mediaJob{id: t.JobID, kind: kind, key: key, dir: dir, ext: ".ts", lastRequest: time.Now(), segmentSecs: t.SegmentSeconds, done: make(chan struct{})}
+	job = &mediaJob{id: t.JobID, kind: kind, key: key, dir: dir, ext: ".ts", lastRequest: time.Now(), segmentSecs: t.SegmentSeconds, done: make(chan struct{})}
 	if t.SegmentFormat == "mp4" {
 		job.ext = ".m4s"
 	}
 	m.jobs[t.JobID] = job
-	return job, nil
+	return job, old, nil
 }
 
-// launch starts ffmpeg for job. Text subtitles are read through a link in
-// the job folder so no host path appears inside a filter graph.
-func (job *mediaJob) launch(ffmpeg, real string, t *transcodeSpec, burn *subtitleBurn, startSegment int, stdout bool) error {
+// jobSource opens a job's input and plans subtitle burning. It runs after
+// the job slot is reserved and outside the jobs lock.
+type jobSource func(ctx context.Context, job *mediaJob) error
+
+// prepare opens the input (unless already open), plans burning once per
+// job and claims a global media process slot.
+func (job *mediaJob) prepare(ctx context.Context, source jobSource) error {
+	if err := source(ctx, job); err != nil {
+		return err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := acquireMediaProcess(waitCtx, 5*time.Second); err != nil {
+		if ctx.Err() == nil {
+			return errTooManyJobs
+		}
+		return err
+	}
+	job.inputMu.Lock()
+	defer job.inputMu.Unlock()
+	if job.killed {
+		releaseMediaProcess()
+		return &hostError{Code: "MediaError", Message: "the transcode was stopped"}
+	}
+	job.slot = true
+	return nil
+}
+
+// command builds ffmpeg for job. Text subtitles on Windows are read through
+// a link in the job folder so no host path appears inside a filter graph.
+func (job *mediaJob) command(ffmpeg string, t *transcodeSpec, startSegment int) (*exec.Cmd, error) {
+	burn := job.burn
 	if burn != nil && !burn.Bitmap {
-		link := filepath.Join(job.dir, burn.Link)
-		_ = os.Remove(link)
-		if err := os.Symlink(real, link); err != nil {
-			if err := os.Link(real, link); err != nil {
-				return &hostError{Code: "Unavailable", Message: "could not prepare the subtitle source: " + err.Error()}
+		copied := *burn
+		copied.Link = job.input.subtitle
+		burn = &copied
+		if !fdInputs {
+			link := filepath.Join(job.dir, copied.Link)
+			_ = os.Remove(link)
+			if err := os.Symlink(job.input.real, link); err != nil {
+				if err := os.Link(job.input.real, link); err != nil {
+					return nil, &hostError{Code: "Unavailable", Message: "could not prepare the subtitle source: " + err.Error()}
+				}
 			}
 		}
 	}
-	job.start, job.lastSegment = startSegment, startSegment
-	job.cmd = exec.Command(ffmpeg, buildTranscodeArgs(t, ffmpegInput(real), burn, startSegment)...)
-	job.cmd.Dir = job.dir
-	hideToolWindow(job.cmd)
+	job.start, job.lastSegment, job.earliest = startSegment, startSegment, startSegment
+	cmd := exec.Command(ffmpeg, buildTranscodeArgs(t, job.input.arg, burn, startSegment)...)
+	cmd.Dir = job.dir
+	cmd.ExtraFiles = job.input.extraFiles()
+	proc.ConfigureChild(cmd)
 	job.stderr = &tailBuffer{}
-	job.cmd.Stderr = job.stderr
-	job.done = make(chan struct{})
-	if !stdout {
-		if err := job.cmd.Start(); err != nil {
-			return &hostError{Code: "Unavailable", Message: err.Error()}
-		}
-		go func(cmd *exec.Cmd, done chan struct{}) {
-			_ = cmd.Wait()
-			close(done)
-		}(job.cmd, job.done)
+	cmd.Stderr = job.stderr
+	return cmd, nil
+}
+
+func (job *mediaJob) startProcess(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return &hostError{Code: "Unavailable", Message: err.Error()}
 	}
+	proc.AttachChild(cmd)
+	job.cmd = cmd
+	go func() {
+		_ = cmd.Wait()
+		job.releaseSlot()
+		job.finish()
+	}()
 	return nil
 }
 
 // segment returns the path of HLS segment t.SegmentIndex, starting or
 // restarting the job as needed and waiting up to 30 s for the encoder.
-func (m *mediaJobs) segment(ctx context.Context, ffmpeg, real string, t *transcodeSpec, burn *subtitleBurn) (string, error) {
-	key := t.key(real)
+func (m *mediaJobs) segment(ctx context.Context, ffmpeg string, key string, t *transcodeSpec, source jobSource) (string, error) {
 	want := t.SegmentIndex
 	m.mu.Lock()
 	job := m.jobs[t.JobID]
+	var retired []*mediaJob
+	defer func() {
+		for _, old := range retired {
+			killJob(old)
+		}
+	}()
 	if job != nil && (job.key != key || job.kind != "hls") {
-		m.stopLocked(t.JobID)
+		retired = append(retired, m.detachLocked(t.JobID))
 		job = nil
 	}
-	if job != nil {
+	var carried *mediaJob
+	if job != nil && job.cmd != nil {
 		job.lastRequest = time.Now()
 		if want >= 0 {
 			job.lastSegment = want
 		}
-		if _, err := os.Stat(job.segmentPath(want)); err == nil {
-			m.mu.Unlock()
-			return job.segmentPath(want), nil
+		target := job.segmentPath(want)
+		m.mu.Unlock()
+		if _, err := os.Stat(target); err == nil {
+			return target, nil
 		}
-		next := job.highestSegment() + 1
-		far := int(math.Ceil(restartAheadSeconds / t.SegmentSeconds))
-		if want >= 0 && (want < job.start || want > next+far || job.exited() && want >= next) {
-			m.log.Addf("info", "transcode %s restarts at segment %d (encoder at %d)", t.JobID, want, next)
-			m.stopLocked(t.JobID)
+		highest := job.highestSegment()
+		m.mu.Lock()
+		if m.jobs[t.JobID] != job {
 			job = nil
-		} else if job.paused {
-			resumeProcess(job.cmd)
-			job.paused = false
+		} else {
+			far := int(math.Ceil(restartAheadSeconds / t.SegmentSeconds))
+			evicted := want >= 0 && (want < job.earliest || want <= highest)
+			if want >= 0 && (want < job.start || evicted || want > highest+1+far || job.exited() && want > highest) {
+				m.log.Addf("info", "transcode %s restarts at segment %d (encoder at %d)", t.JobID, want, highest+1)
+				carried = job
+				retired = append(retired, m.detachLocked(t.JobID))
+				job = nil
+			} else if job.paused {
+				resumeProcess(job.cmd)
+				job.paused = false
+			}
 		}
 	}
 	if job == nil {
-		var err error
-		if job, err = m.newJobLocked(t, "hls", key); err != nil {
+		created, old, err := m.newJobLocked(t, "hls", key)
+		if old != nil {
+			retired = append(retired, old)
+		}
+		if err != nil {
 			m.mu.Unlock()
 			return "", err
 		}
-		if err := job.launch(ffmpeg, real, t, burn, max(want, 0), false); err != nil {
-			m.stopLocked(t.JobID)
+		job = created
+		if carried != nil {
+			job.burn, job.planned = carried.burn, carried.planned
+		}
+		m.mu.Unlock()
+		err = job.prepare(ctx, source)
+		var cmd *exec.Cmd
+		if err == nil {
+			cmd, err = job.command(ffmpeg, t, max(want, 0))
+		}
+		m.mu.Lock()
+		if err == nil && m.jobs[t.JobID] != job {
+			err = &hostError{Code: "MediaError", Message: "the transcode was replaced"}
+		}
+		if err == nil {
+			err = job.startProcess(cmd)
+		}
+		if err != nil {
+			if m.jobs[t.JobID] == job {
+				m.detachLocked(t.JobID)
+			}
+			retired = append(retired, job)
 			m.mu.Unlock()
 			return "", err
 		}
 	}
+	// A job another request is still preparing is waited on like a running
+	// one.
 	target, done := job.segmentPath(want), job.done
 	m.mu.Unlock()
 
@@ -637,61 +798,57 @@ func (m *mediaJobs) segment(ctx context.Context, ffmpeg, real string, t *transco
 }
 
 // progressive runs a request-bound ffmpeg that writes to stdout and calls
-// copy with the stream. The job ends with the request.
-func (m *mediaJobs) progressive(ctx context.Context, ffmpeg, real string, t *transcodeSpec, burn *subtitleBurn, copyOut func(*os.File, *exec.Cmd) error) error {
+// copyOut with the stream. The job ends with the request.
+func (m *mediaJobs) progressive(ctx context.Context, ffmpeg, key string, t *transcodeSpec, source jobSource, copyOut func(*os.File) error) error {
 	m.mu.Lock()
-	job, err := m.newJobLocked(t, "progressive", t.key(real))
-	if err == nil {
-		err = job.launch(ffmpeg, real, t, burn, 0, true)
-	}
-	if err != nil {
-		if job != nil {
-			m.stopLocked(t.JobID)
-		}
-		m.mu.Unlock()
-		return err
-	}
-	cmd := job.cmd
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		m.stopLocked(t.JobID)
-		m.mu.Unlock()
-		return err
-	}
-	cmd.Stdout = writer
-	if err := cmd.Start(); err != nil {
-		reader.Close()
-		writer.Close()
-		m.stopLocked(t.JobID)
-		m.mu.Unlock()
-		return &hostError{Code: "Unavailable", Message: err.Error()}
-	}
-	writer.Close()
-	go func() {
-		_ = cmd.Wait()
-		close(job.done)
-	}()
+	job, old, err := m.newJobLocked(t, "progressive", key)
 	m.mu.Unlock()
-	defer func() {
-		reader.Close()
+	killJob(old)
+	if err != nil {
+		return err
+	}
+	cleanup := func() {
 		m.mu.Lock()
 		if m.jobs[t.JobID] == job {
-			m.stopLocked(t.JobID)
-		} else {
-			killJob(job)
+			m.detachLocked(t.JobID)
 		}
 		m.mu.Unlock()
-	}()
+		killJob(job)
+	}
+	defer cleanup()
+	if err := job.prepare(ctx, source); err != nil {
+		return err
+	}
+	cmd, err := job.command(ffmpeg, t, 0)
+	if err != nil {
+		return err
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	cmd.Stdout = writer
+	m.mu.Lock()
+	if m.jobs[t.JobID] != job {
+		m.mu.Unlock()
+		writer.Close()
+		return &hostError{Code: "MediaError", Message: "the transcode was stopped"}
+	}
+	err = job.startProcess(cmd)
+	m.mu.Unlock()
+	writer.Close()
+	if err != nil {
+		return err
+	}
 	stopped := make(chan struct{})
 	defer close(stopped)
 	go func() {
 		select {
 		case <-ctx.Done():
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
+			proc.KillChild(cmd)
 		case <-stopped:
 		}
 	}()
-	return copyOut(reader, cmd)
+	return copyOut(reader)
 }

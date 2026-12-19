@@ -1,6 +1,8 @@
 package hosted
 
 import (
+	"github.com/amitbet/dynapp-agent/shellagent/proc"
+
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -69,6 +71,8 @@ func mediaToolDirs() []string {
 		}
 		return append(dirs, `C:\ffmpeg\bin`)
 	}
+	// Homebrew (Apple silicon, Intel), a Linux distribution package that
+	// installs its own ffmpeg build under /usr/lib, the system and snaps.
 	return []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/lib/jellyfin-ffmpeg", "/usr/bin", "/snap/bin"}
 }
 
@@ -81,31 +85,18 @@ func executableName(name string) string {
 
 func isExecutable(path string) bool {
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
 	return runtime.GOOS == "windows" || info.Mode().Perm()&0o111 != 0
 }
 
-// findMediaTool locates ffmpeg or ffprobe: the configured path (a binary or
-// a folder), then PATH, then the well-known folders.
-func findMediaTool(name, configured string) string {
+// findMediaTool locates ffmpeg or ffprobe on PATH or in the well-known
+// install folders. The owner's ffmpegPath is handled by configuredTools.
+func findMediaTool(name string) string {
 	exe := executableName(name)
-	if configured = strings.TrimSpace(configured); configured != "" && filepath.IsAbs(configured) {
-		dir := configured
-		if info, err := os.Stat(configured); err != nil || !info.IsDir() {
-			// A binary (or a missing path): look next to it.
-			dir = filepath.Dir(configured)
-			if strings.EqualFold(filepath.Base(configured), exe) && isExecutable(configured) {
-				return configured
-			}
-		}
-		if candidate := filepath.Join(dir, exe); isExecutable(candidate) {
-			return candidate
-		}
-	}
 	if found, err := exec.LookPath(name); err == nil {
-		if abs, err := filepath.Abs(found); err == nil {
+		if abs, err := filepath.Abs(found); err == nil && isExecutable(abs) {
 			return abs
 		}
 	}
@@ -117,30 +108,56 @@ func findMediaTool(name, configured string) string {
 	return ""
 }
 
-// locateMediaTools finds both tools; the default search is cached briefly.
+// validToolPath accepts an owner-set ffmpegPath: an absolute local path
+// (no UNC, device or alternate-stream names) to a regular, executable
+// file named ffmpeg; ffprobe must sit beside it.
+func validToolPath(configured string) (mediaToolPaths, error) {
+	configured = strings.TrimSpace(configured)
+	if configured == "" || !filepath.IsAbs(configured) {
+		return mediaToolPaths{}, errors.New("ffmpegPath must be an absolute path to the ffmpeg executable")
+	}
+	if err := validateNamespace(configured, nil, runtime.GOOS); err != nil {
+		return mediaToolPaths{}, err
+	}
+	if !strings.EqualFold(filepath.Base(configured), executableName("ffmpeg")) {
+		return mediaToolPaths{}, errors.New("ffmpegPath must name the ffmpeg executable")
+	}
+	paths := mediaToolPaths{FFmpeg: filepath.Clean(configured), FFprobe: filepath.Join(filepath.Dir(filepath.Clean(configured)), executableName("ffprobe"))}
+	for _, tool := range []string{paths.FFmpeg, paths.FFprobe} {
+		if !isExecutable(tool) {
+			return mediaToolPaths{}, fmt.Errorf("%s is not an executable file", tool)
+		}
+	}
+	return paths, nil
+}
+
+// locateMediaTools finds both tools: an owner-set ffmpegPath when it is
+// valid, else discovery (cached briefly).
 func locateMediaTools(configured string) mediaToolPaths {
 	if strings.TrimSpace(configured) != "" {
-		return mediaToolPaths{FFmpeg: findMediaTool("ffmpeg", configured), FFprobe: findMediaTool("ffprobe", configured)}
+		if paths, err := validToolPath(configured); err == nil {
+			return paths
+		}
 	}
 	mediaToolCache.Lock()
 	defer mediaToolCache.Unlock()
 	if time.Since(mediaToolCache.at) < mediaToolsCacheTTL {
 		return mediaToolCache.paths
 	}
-	mediaToolCache.paths = mediaToolPaths{FFmpeg: findMediaTool("ffmpeg", ""), FFprobe: findMediaTool("ffprobe", "")}
+	mediaToolCache.paths = mediaToolPaths{FFmpeg: findMediaTool("ffmpeg"), FFprobe: findMediaTool("ffprobe")}
 	mediaToolCache.at = time.Now()
 	return mediaToolCache.paths
 }
 
-// mediaToolsFound reports whether the default search finds both tools.
-func mediaToolsFound(config map[string]any) bool {
-	configured, _ := config[FFmpegPathConfigKey].(string)
-	paths := locateMediaTools(configured)
+// mediaToolsFound reports whether discovery finds both tools.
+func mediaToolsFound() bool {
+	paths := locateMediaTools("")
 	return paths.FFmpeg != "" && paths.FFprobe != ""
 }
 
-// tools returns the tool paths for this server, honoring its ffmpegPath
-// config key when the package declares one.
+// tools returns the tool paths for this server. ffmpegPath is honored only
+// as the owner stored it (packages cannot give it a default) and only when
+// it names a valid local executable; otherwise discovery applies.
 func (h *hostAPI) tools() mediaToolPaths {
 	configured := ""
 	for _, field := range h.spec.Config {
@@ -148,21 +165,138 @@ func (h *hostAPI) tools() mediaToolPaths {
 			configured, _ = h.config()[FFmpegPathConfigKey].(string)
 		}
 	}
+	if configured != "" {
+		if _, err := validToolPath(configured); err != nil {
+			h.log.Addf("warn", "ignoring ffmpegPath: %v", err)
+		}
+	}
 	return locateMediaTools(configured)
 }
 
-// ffmpegInput names a resolved local file for ffmpeg. The file: protocol
-// keeps ffmpeg from reading a protocol prefix out of the name.
-func ffmpegInput(real string) string { return "file:" + real }
+// demuxerAllowlist lists the only demuxers ffmpeg and ffprobe may use on
+// guest-named files: media containers and subtitle formats. Anything that
+// opens other files or URLs by reference (concat, hls, dash, image2
+// patterns, vobsub, …) is absent, so a crafted file cannot pull in data
+// from outside the roots.
+var demuxerAllowlist = strings.Join([]string{
+	"mov", "mp4", "m4a", "3gp", "matroska", "webm", "avi", "mpegts", "mpeg", "mpegvideo", "flv", "ogg", "wav", "w64",
+	"mp3", "flac", "aac", "ac3", "eac3", "dts", "truehd", "mlp", "asf", "wtv", "nut", "mxf", "dv", "rm", "ivf", "caf",
+	"aiff", "ape", "wv", "tta", "dsf", "mpc", "mpc8", "amr", "au", "h264", "hevc", "m4v", "obu",
+	"srt", "ass", "webvtt", "subviewer", "subviewer1", "microdvd", "mpl2", "sami", "realtext", "vplayer", "pjs",
+	"jacosub", "stl", "lrc", "mpsub", "scc", "sup",
+}, ",")
+
+// inputGuard goes before every -i: local files and pipes only, allowed
+// demuxers only.
+var inputGuard = []string{"-protocol_whitelist", "file,pipe", "-format_whitelist", demuxerAllowlist}
+
+// fdInputs reports whether ffmpeg gets the already-opened file as an
+// inherited descriptor (/dev/fd/N). Windows cannot pass descriptors, so
+// there the path is re-checked with os.SameFile right before launch.
+var fdInputs = runtime.GOOS != "windows"
+
+// mediaInput is a confined media file handed to ffmpeg.
+type mediaInput struct {
+	// arg is the ffmpeg input name.
+	arg string
+	// subtitle names a second, independent handle for the subtitles
+	// filter ("" when not opened).
+	subtitle string
+	// files are inherited as fds 3, 4, … (Unix) or just held open.
+	files []*os.File
+	// real is the resolved path ffmpeg opens on Windows.
+	real string
+}
+
+func (in *mediaInput) close() {
+	if in == nil {
+		return
+	}
+	for _, file := range in.files {
+		file.Close()
+	}
+	in.files = nil
+}
+
+// extraFiles returns the descriptors to inherit (none on Windows).
+func (in *mediaInput) extraFiles() []*os.File {
+	if !fdInputs || in == nil {
+		return nil
+	}
+	return in.files
+}
+
+// openMediaInput opens a confined regular file for ffmpeg. With
+// subtitle, a second handle is opened for the subtitles filter so it does
+// not share a file offset with the demuxer.
+func (h *hostAPI) openMediaInput(p string, subtitle bool) (*mediaInput, error) {
+	path, err := h.resolveFile(p)
+	if err != nil {
+		return nil, notFoundHostError(err)
+	}
+	file, info, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	in := &mediaInput{files: []*os.File{file}}
+	if fdInputs {
+		in.arg = "file:/dev/fd/3"
+		if subtitle {
+			second, _, err := openRegular(path)
+			if err != nil {
+				in.close()
+				return nil, err
+			}
+			in.files = append(in.files, second)
+			in.subtitle = "/dev/fd/4"
+		}
+		return in, nil
+	}
+	real := filepath.Join(path.root.real, path.rel)
+	check, err := os.Stat(real)
+	if err != nil || !os.SameFile(check, info) {
+		in.close()
+		return nil, errOutsideRoots
+	}
+	in.real, in.arg = real, "file:"+real
+	if subtitle {
+		in.subtitle = "subtitle-source"
+	}
+	return in, nil
+}
+
+// mediaProcesses bounds concurrent ffmpeg/ffprobe processes across every
+// hosted server.
+var mediaProcesses = make(chan struct{}, 8)
+
+func acquireMediaProcess(ctx context.Context, wait time.Duration) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case mediaProcesses <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return &hostError{Code: "TooManyJobs", Message: "too many media tools are running"}
+	}
+}
+
+func releaseMediaProcess() { <-mediaProcesses }
 
 // runTool runs a media tool with a deadline and returns stdout (at most
 // limit bytes). Stderr's tail becomes the error message.
-func runTool(ctx context.Context, timeout time.Duration, limit int64, tool string, args ...string) ([]byte, error) {
+func runTool(ctx context.Context, timeout time.Duration, limit int64, tool string, files []*os.File, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if err := acquireMediaProcess(ctx, timeout); err != nil {
+		return nil, err
+	}
+	defer releaseMediaProcess()
 	command := exec.CommandContext(ctx, tool, args...)
-	command.Stdin = nil
-	hideToolWindow(command)
+	proc.ConfigureChild(command)
+	command.Cancel = func() error { proc.KillChild(command); return nil }
+	command.ExtraFiles = files
 	var stderr tailBuffer
 	command.Stderr = &stderr
 	stdout, err := command.StdoutPipe()
@@ -172,9 +306,10 @@ func runTool(ctx context.Context, timeout time.Duration, limit int64, tool strin
 	if err := command.Start(); err != nil {
 		return nil, &hostError{Code: "Unavailable", Message: err.Error()}
 	}
+	proc.AttachChild(command)
 	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
 	if int64(len(data)) > limit {
-		_ = command.Process.Kill()
+		proc.KillChild(command)
 		_ = command.Wait()
 		return nil, &hostError{Code: "TooLarge", Message: fmt.Sprintf("%s output is larger than %d MiB", filepath.Base(tool), limit>>20)}
 	}
@@ -243,11 +378,18 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		}
 		return nil, nil
 	}
-	_, real, err := h.resolveFile(args.Path)
+	input, err := h.openMediaInput(args.Path, false)
 	if err != nil {
-		return nil, notFoundHostError(err)
+		return nil, err
 	}
+	defer input.close()
 	tools := h.tools()
+	if op == "media.probe" && tools.FFprobe == "" {
+		return nil, errMediaUnavailable("ffprobe")
+	}
+	if op != "media.probe" && tools.FFmpeg == "" {
+		return nil, errMediaUnavailable("ffmpeg")
+	}
 	stream := -1
 	if args.Stream != "" {
 		value, err := optionalInt(args.Stream, -1, 10000)
@@ -258,11 +400,7 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 	}
 	switch op {
 	case "media.probe":
-		if tools.FFprobe == "" {
-			return nil, errMediaUnavailable("ffprobe")
-		}
-		data, err := runTool(ctx, probeTimeout, maxProbeOutput, tools.FFprobe, "-v", "error", "-print_format", "json",
-			"-show_format", "-show_streams", "-show_chapters", ffmpegInput(real))
+		data, err := runTool(ctx, probeTimeout, maxProbeOutput, tools.FFprobe, input.extraFiles(), probeArgs(input.arg, "-show_format", "-show_streams", "-show_chapters")...)
 		if err != nil {
 			return nil, err
 		}
@@ -271,9 +409,6 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		}
 		return json.RawMessage(data), nil
 	case "media.extractImage":
-		if tools.FFmpeg == "" {
-			return nil, errMediaUnavailable("ffmpeg")
-		}
 		at := 0.0
 		if args.AtSeconds != "" {
 			if at, err = args.AtSeconds.Float64(); err != nil || at < 0 || at > 1e7 {
@@ -284,7 +419,7 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		if err != nil {
 			return nil, invalid("maxWidth must be 0 to 7680")
 		}
-		data, err := runTool(ctx, extractTimeout, maxExtractedImage, tools.FFmpeg, extractImageArgs(real, at, stream, maxWidth)...)
+		data, err := runTool(ctx, extractTimeout, maxExtractedImage, tools.FFmpeg, input.extraFiles(), extractImageArgs(input.arg, at, stream, maxWidth)...)
 		if err != nil {
 			return nil, err
 		}
@@ -293,14 +428,11 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		}
 		return map[string]any{"base64": base64.StdEncoding.EncodeToString(data)}, nil
 	case "media.extractSubtitle":
-		if tools.FFmpeg == "" {
-			return nil, errMediaUnavailable("ffmpeg")
-		}
-		subtitleArgs, err := extractSubtitleArgs(real, stream, args.Format)
+		subtitleArgs, err := extractSubtitleArgs(input.arg, stream, args.Format)
 		if err != nil {
 			return nil, err
 		}
-		data, err := runTool(ctx, subtitleTimeout, maxSubtitleOutput, tools.FFmpeg, subtitleArgs...)
+		data, err := runTool(ctx, subtitleTimeout, maxSubtitleOutput, tools.FFmpeg, input.extraFiles(), subtitleArgs...)
 		if err != nil {
 			return nil, err
 		}
@@ -311,14 +443,21 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 
 var baseToolArgs = []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
 
+// probeArgs is an ffprobe command line for input with the input guard.
+func probeArgs(input string, show ...string) []string {
+	args := append([]string{"-v", "error", "-print_format", "json"}, inputGuard...)
+	args = append(args, show...)
+	return append(args, input)
+}
+
 // extractImageArgs grabs one JPEG frame at seconds, or an attached picture
 // when stream >= 0.
-func extractImageArgs(real string, seconds float64, stream, maxWidth int) []string {
+func extractImageArgs(input string, seconds float64, stream, maxWidth int) []string {
 	args := append([]string{}, baseToolArgs...)
 	if stream < 0 && seconds > 0 {
 		args = append(args, "-ss", formatSeconds(seconds))
 	}
-	args = append(args, "-i", ffmpegInput(real))
+	args = append(append(args, inputGuard...), "-i", input)
 	if stream >= 0 {
 		args = append(args, "-map", "0:"+strconv.Itoa(stream))
 	} else {
@@ -328,32 +467,31 @@ func extractImageArgs(real string, seconds float64, stream, maxWidth int) []stri
 	if maxWidth > 0 {
 		args = append(args, "-vf", "scale=w='min(iw,"+strconv.Itoa(maxWidth)+")':h=-2")
 	}
-	return append(args, "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "pipe:1")
+	return append(args, "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "-protocol_whitelist", "pipe", "pipe:1")
 }
 
 var subtitleMuxers = map[string]string{"vtt": "webvtt", "srt": "srt", "ass": "ass"}
 
 // extractSubtitleArgs converts subtitle stream (or the whole external file
 // when stream < 0) to format.
-func extractSubtitleArgs(real string, stream int, format string) ([]string, error) {
+func extractSubtitleArgs(input string, stream int, format string) ([]string, error) {
 	muxer, ok := subtitleMuxers[format]
 	if !ok {
 		return nil, invalid(`format must be "vtt", "srt" or "ass"`)
 	}
 	args := append([]string{}, baseToolArgs...)
-	args = append(args, "-i", ffmpegInput(real))
+	args = append(append(args, inputGuard...), "-i", input)
 	if stream >= 0 {
 		args = append(args, "-map", "0:"+strconv.Itoa(stream))
 	} else {
 		args = append(args, "-map", "0:s:0")
 	}
-	return append(args, "-an", "-vn", "-dn", "-f", muxer, "pipe:1"), nil
+	return append(args, "-an", "-vn", "-dn", "-f", muxer, "-protocol_whitelist", "pipe", "pipe:1"), nil
 }
 
 // probeStreams returns each stream's codec type and name by absolute index.
-func probeStreams(ctx context.Context, ffprobe, real string) (map[int][2]string, error) {
-	data, err := runTool(ctx, probeTimeout, maxProbeOutput, ffprobe, "-v", "error", "-print_format", "json",
-		"-show_entries", "stream=index,codec_type,codec_name", ffmpegInput(real))
+func probeStreams(ctx context.Context, ffprobe string, input *mediaInput) (map[int][2]string, error) {
+	data, err := runTool(ctx, probeTimeout, maxProbeOutput, ffprobe, input.extraFiles(), probeArgs(input.arg, "-show_entries", "stream=index,codec_type,codec_name")...)
 	if err != nil {
 		return nil, err
 	}

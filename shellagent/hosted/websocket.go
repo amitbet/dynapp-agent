@@ -82,6 +82,16 @@ func (h *wsHub) closeAll() {
 	}
 	h.mu.Lock()
 	h.closed = true
+	h.mu.Unlock()
+	h.closeConns()
+}
+
+// closeConns ends every connection (the runtime restarted).
+func (h *wsHub) closeConns() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
 	conns := make([]*wsConn, 0, len(h.conns))
 	for _, c := range h.conns {
 		if c != nil {

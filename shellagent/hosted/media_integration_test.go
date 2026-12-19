@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ globalThis.server = {
     if (req.path === "/audio") return { transcode: { jobId: "a1", path: p, output: "progressive", container: "mp3", audioCodec: "mp3", audioBitrate: 64000 } };
     if (req.path === "/hls") return { headers: { "Cache-Control": "max-age=5" }, transcode: { jobId: req.query.job || "h1", path: p, output: "hls", segmentFormat: req.query.f || "ts",
       videoCodec: "h264", audioCodec: "aac", segmentSeconds: 2, segmentIndex: Number(req.query.i) } };
+    if (req.path === "/burn") return { transcode: { jobId: "b1", path: p, output: "progressive", container: "mkv", videoCodec: "h264", burnSubtitle: 0 } };
     if (req.path === "/stop") { host.media.stopTranscode(req.query.job || "h1"); return { json: {} }; }
     return { status: 404, json: {} };
   },
@@ -74,6 +76,27 @@ func TestMediaToolsWithFFmpeg(t *testing.T) {
 	public := fmt.Sprintf("http://127.0.0.1:%d", entry.PublicPort)
 	q := "?p=" + movie
 
+	// Files that make ffmpeg open other files are refused (finding 4).
+	outsideDir := t.TempDir()
+	secret := filepath.Join(outsideDir, "secret.mkv")
+	if out, err := exec.Command(tools.FFmpeg, "-nostdin", "-v", "error", "-i", movie, "-c", "copy", secret).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	crafted := map[string]string{
+		"concat.mkv":   "ffconcat version 1.0\nfile 'file:" + secret + "'\n",
+		"playlist.mkv": "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nfile:" + secret + "\n#EXT-X-ENDLIST\n",
+	}
+	for name, content := range crafted {
+		path := filepath.Join(media, name)
+		_ = os.WriteFile(path, []byte(content), 0o600)
+		if response, body := get(t, public+"/probe?p="+path, nil); response.StatusCode == 200 && strings.Contains(string(body), "streams") && strings.Contains(string(body), "codec_type") {
+			t.Fatalf("%s was followed: %s", name, body)
+		}
+		if response, body := get(t, public+"/progressive?p="+path, nil); response.StatusCode == 200 {
+			t.Fatalf("%s transcoded: %d bytes", name, len(body))
+		}
+	}
+
 	response, body := get(t, public+"/probe"+q, nil)
 	var probe struct {
 		Streams []struct {
@@ -104,7 +127,7 @@ func TestMediaToolsWithFFmpeg(t *testing.T) {
 
 	response, body = get(t, public+"/progressive"+q, map[string]string{"Range": "bytes=0-10"})
 	if response.StatusCode != 200 || response.Header.Get("Content-Type") != "video/mp4" || len(body) < 1000 || string(body[4:8]) != "ftyp" {
-		t.Fatalf("progressive %d %s %d bytes", response.StatusCode, response.Header.Get("Content-Type"), len(body))
+		t.Fatalf("progressive %d %s %d bytes %s", response.StatusCode, response.Header.Get("Content-Type"), len(body), body[:min(len(body), 300)])
 	}
 	response, body = get(t, public+"/audio"+q, nil)
 	if response.StatusCode != 200 || response.Header.Get("Content-Type") != "audio/mpeg" || len(body) < 1000 {
@@ -173,6 +196,12 @@ func TestMediaToolsWithFFmpeg(t *testing.T) {
 	if response, _ := get(t, public+"/hls"+q+"&job=h3&i=0", nil); response.StatusCode != 503 {
 		t.Fatalf("third job = %d, want 503", response.StatusCode)
 	}
+	// The job slot is reserved before a subtitle burn probes the file: a
+	// third job is refused without running ffprobe (stream 0 is video, so
+	// a probe would have answered 400).
+	if response, body := get(t, public+"/burn"+q, nil); response.StatusCode != 503 || !strings.Contains(string(body), "TooManyJobs") {
+		t.Fatalf("burn with no free slot = %d %s", response.StatusCode, body)
+	}
 	// stopTranscode ends a job and removes its folder.
 	jobs := host()
 	jobs.mu.Lock()
@@ -201,29 +230,55 @@ func TestMediaToolsWithFFmpeg(t *testing.T) {
 	}
 }
 
-func TestMediaToolsMissing(t *testing.T) {
-	if got := findMediaTool("ffmpeg-does-not-exist", ""); got != "" {
+func TestFFmpegPathIsOwnerOnly(t *testing.T) {
+	if got := findMediaTool("ffmpeg-does-not-exist"); got != "" {
 		t.Fatalf("found %q", got)
 	}
 	dir := t.TempDir()
-	fake := filepath.Join(dir, executableName("ffprobe"))
-	_ = os.WriteFile(fake, []byte("#!/bin/sh\n"), 0o755)
-	if got := findMediaTool("ffprobe", dir); got != fake {
-		t.Fatalf("configured folder: %q", got)
+	ffmpeg := filepath.Join(dir, executableName("ffmpeg"))
+	ffprobe := filepath.Join(dir, executableName("ffprobe"))
+	_ = os.WriteFile(ffmpeg, []byte("#!/bin/sh\n"), 0o755)
+	_ = os.WriteFile(ffprobe, []byte("#!/bin/sh\n"), 0o644)
+	if _, err := validToolPath(ffmpeg); err == nil && runtime.GOOS != "windows" {
+		t.Fatal("a non-executable ffprobe was accepted")
 	}
-	if got := findMediaTool("ffprobe", filepath.Join(dir, executableName("ffmpeg"))); got != fake {
-		t.Fatalf("configured binary's folder: %q", got)
+	_ = os.Chmod(ffprobe, 0o755)
+	if paths, err := validToolPath(ffmpeg); err != nil || paths.FFmpeg != ffmpeg || paths.FFprobe != ffprobe {
+		t.Fatalf("valid ffmpegPath: %+v %v", paths, err)
 	}
+	for _, bad := range []string{dir, "ffmpeg", filepath.Join(dir, "other"), filepath.Join(dir, "missing", executableName("ffmpeg"))} {
+		if _, err := validToolPath(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	// The owner's value is used; an invalid one falls back to discovery.
 	h := filesHost(t, dir)
-	h.spec.Permissions = append(h.spec.Permissions, Permission{Permission: PermMedia, Reason: "Runs media tools for this test server."})
 	h.spec.Config = append(h.spec.Config, ConfigField{Key: FFmpegPathConfigKey, Type: "string", Label: "ffmpeg"})
 	values := h.config()
-	values[FFmpegPathConfigKey] = filepath.Join(dir, "nowhere")
-	original := os.Getenv("PATH")
-	t.Setenv("PATH", dir)
-	defer os.Setenv("PATH", original)
-	paths := h.tools()
-	if paths.FFprobe != fake {
-		t.Fatalf("PATH lookup: %+v", paths)
+	values[FFmpegPathConfigKey] = ffmpeg
+	if paths := h.tools(); paths.FFmpeg != ffmpeg {
+		t.Fatalf("owner ffmpegPath ignored: %+v", paths)
+	}
+	values[FFmpegPathConfigKey] = dir
+	if paths := h.tools(); paths.FFmpeg == ffmpeg {
+		t.Fatal("a folder must not be accepted as ffmpegPath")
+	}
+	// Packages may declare the key but never default it.
+	for name, field := range map[string]map[string]any{
+		"default": {"key": "ffmpegPath", "type": "string", "label": "ffmpeg", "default": ffmpeg},
+		"type":    {"key": "ffmpegPath", "type": "number", "label": "ffmpeg"},
+	} {
+		if _, err := parseConfigField(field); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := parseConfigField(map[string]any{"key": "ffmpegPath", "type": "string", "label": "ffmpeg", "default": ""}); err != nil {
+		t.Fatal(err)
+	}
+	// Even a default smuggled past validation (an old install record) is ignored.
+	smuggled := []ConfigField{{Key: FFmpegPathConfigKey, Type: "string", Label: "x", Default: ffmpeg}, {Key: "dirs", Type: "paths", Label: "x", Default: []string{"/"}}}
+	effective := effectiveConfig(smuggled, map[string]any{})
+	if effective[FFmpegPathConfigKey] != "" || len(effective["dirs"].([]string)) != 0 {
+		t.Fatalf("defaults applied: %v", effective)
 	}
 }

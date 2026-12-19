@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -38,8 +39,9 @@ type fileRoot struct {
 	real string
 }
 
-// fileRoots returns the configured roots that exist, with their resolved
-// real paths.
+// fileRoots returns the owner's configured roots that exist, with their
+// resolved real paths. The roots come only from the owner's stored value
+// (packages cannot default it; see ConfigField.ownerOnly).
 func (h *hostAPI) fileRoots() []fileRoot {
 	key := h.spec.FilesConfigKey()
 	if key == "" || h.config == nil {
@@ -58,7 +60,7 @@ func (h *hostAPI) fileRoots() []fileRoot {
 	}
 	roots := make([]fileRoot, 0, len(configured))
 	for _, root := range configured {
-		if !filepath.IsAbs(root) {
+		if !filepath.IsAbs(root) || validateNamespace(root, []string{root}, runtime.GOOS) != nil {
 			continue
 		}
 		clean := filepath.Clean(root)
@@ -89,36 +91,111 @@ func within(root, target string) bool {
 
 var errOutsideRoots = &hostError{Code: "PermissionDenied", Message: "the path is outside the server's folders"}
 
-// resolveFile confines p to the roots. It returns the cleaned path (the
-// name the guest uses) and the real path to open. A path that does not
-// exist returns an error wrapping fs.ErrNotExist once its lexical form is
-// inside a root.
-func (h *hostAPI) resolveFile(p string) (clean, real string, err error) {
+// confinedPath is a guest path resolved under one root.
+type confinedPath struct {
+	// clean is the guest's spelling, cleaned.
+	clean string
+	root  fileRoot
+	// rel is the symlink-resolved path relative to root.real.
+	rel string
+}
+
+// resolveFile confines p to the roots. The namespace and the lexical path
+// are checked before anything touches the file system, so paths outside
+// the roots are never even stat-ed. Symlinks are then resolved and the
+// result must stay under a root's real path. Opens go through os.Root, so
+// a component swapped for an escaping symlink after this check still
+// cannot leave the root.
+func (h *hostAPI) resolveFile(p string) (confinedPath, error) {
 	if !h.spec.Has(PermFiles) {
-		return "", "", denied(PermFiles)
+		return confinedPath{}, denied(PermFiles)
 	}
 	if p == "" || strings.ContainsRune(p, 0) || !filepath.IsAbs(p) {
-		return "", "", invalid("path must be an absolute path")
+		return confinedPath{}, invalid("path must be an absolute path")
 	}
-	clean = filepath.Clean(p)
 	roots := h.fileRoots()
-	real, err = filepath.EvalSymlinks(clean)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			for _, root := range roots {
-				if within(root.Path, clean) || within(root.real, clean) {
-					return clean, "", &notFoundError{path: clean}
-				}
-			}
+	rootPaths := make([]string, 0, len(roots))
+	for _, root := range roots {
+		rootPaths = append(rootPaths, root.Path)
+	}
+	if err := validateNamespace(p, rootPaths, runtime.GOOS); err != nil {
+		return confinedPath{}, &hostError{Code: "PermissionDenied", Message: err.Error()}
+	}
+	clean := filepath.Clean(p)
+	lexical := false
+	for _, root := range roots {
+		if within(root.Path, clean) || within(root.real, clean) {
+			lexical = true
 		}
-		return "", "", errOutsideRoots
+	}
+	if !lexical {
+		return confinedPath{}, errOutsideRoots
+	}
+	real, err := filepath.EvalSymlinks(clean)
+	if errors.Is(err, fs.ErrNotExist) {
+		return confinedPath{clean: clean}, &notFoundError{path: clean}
+	}
+	if err != nil {
+		return confinedPath{}, errOutsideRoots
 	}
 	for _, root := range roots {
 		if within(root.real, real) {
-			return clean, real, nil
+			rel, err := filepath.Rel(root.real, real)
+			if err != nil {
+				break
+			}
+			return confinedPath{clean: clean, root: root, rel: rel}, nil
 		}
 	}
-	return "", "", errOutsideRoots
+	return confinedPath{}, errOutsideRoots
+}
+
+// rootError maps an os.Root error: an escape is PermissionDenied.
+func rootError(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return &hostError{Code: "NotFound", Message: err.Error()}
+	}
+	if err != nil && strings.Contains(err.Error(), "escapes") {
+		return errOutsideRoots
+	}
+	if err != nil {
+		return &hostError{Code: "IOError", Message: err.Error()}
+	}
+	return nil
+}
+
+// open opens the path read-only through its root. O_NONBLOCK keeps a FIFO
+// from blocking the open; callers that read require a regular file.
+func (c confinedPath) open() (*os.File, error) {
+	root, err := os.OpenRoot(c.root.real)
+	if err != nil {
+		return nil, rootError(err)
+	}
+	defer root.Close()
+	file, err := root.OpenFile(c.rel, os.O_RDONLY|openNonblock, 0)
+	if err != nil {
+		return nil, rootError(err)
+	}
+	return file, nil
+}
+
+// stat stats the path through its root (following in-root symlinks).
+func (c confinedPath) stat(name string) (fs.FileInfo, error) {
+	root, err := os.OpenRoot(c.root.real)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	target := c.rel
+	if name != "" {
+		target = filepath.Join(c.rel, name)
+	}
+	info, err := root.Stat(target)
+	if err != nil && name != "" {
+		// A link that leaves the root is listed, never opened.
+		return root.Lstat(target)
+	}
+	return info, err
 }
 
 type notFoundError struct{ path string }
@@ -161,30 +238,30 @@ func (h *hostAPI) fsOp(op string, payload json.RawMessage) (any, error) {
 		}
 		return roots, nil
 	case "fs.stat":
-		clean, real, err := h.resolveFile(args.Path)
+		path, err := h.resolveFile(args.Path)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		info, err := os.Stat(real)
+		info, err := path.stat("")
 		if err != nil {
-			return nil, nil
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, rootError(err)
 		}
-		return fileEntry(filepath.Base(clean), clean, info), nil
+		return fileEntry(filepath.Base(path.clean), path.clean, info), nil
 	case "fs.list":
-		clean, real, err := h.resolveFile(args.Path)
+		path, err := h.resolveFile(args.Path)
 		if err != nil {
 			return nil, notFoundHostError(err)
 		}
-		return listDir(clean, real)
+		return listDir(path)
 	case "fs.read":
-		clean, real, err := h.resolveFile(args.Path)
-		if err != nil {
-			return nil, notFoundHostError(err)
-		}
 		offset, length := int64(0), int64(maxFSRead)
+		var err error
 		if args.Offset != "" {
 			if offset, err = args.Offset.Int64(); err != nil || offset < 0 {
 				return nil, invalid("offset must be a non-negative integer")
@@ -195,15 +272,20 @@ func (h *hostAPI) fsOp(op string, payload json.RawMessage) (any, error) {
 				return nil, invalid("length must be 0 to %d", maxFSRead)
 			}
 		}
-		return readRange(clean, real, offset, length)
+		file, info, err := h.openFile(args.Path)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		return readRange(file, info.Size(), offset, length)
 	}
 	return nil, invalid("unknown host function %q", op)
 }
 
-func listDir(clean, real string) (any, error) {
-	dir, err := os.Open(real)
+func listDir(path confinedPath) (any, error) {
+	dir, err := path.open()
 	if err != nil {
-		return nil, notFoundHostError(err)
+		return nil, err
 	}
 	defer dir.Close()
 	info, err := dir.Stat()
@@ -211,7 +293,7 @@ func listDir(clean, real string) (any, error) {
 		return nil, notFoundHostError(err)
 	}
 	if !info.IsDir() {
-		return nil, invalid("%s is not a folder", clean)
+		return nil, invalid("%s is not a folder", path.clean)
 	}
 	names, err := dir.Readdirnames(maxListEntries + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -224,13 +306,11 @@ func listDir(clean, real string) (any, error) {
 	sort.Strings(names)
 	entries := make([]FileEntry, 0, len(names))
 	for _, name := range names {
-		// Stat follows symlinks; a link that leaves the roots is still
-		// listed, but resolveFile refuses to open it.
-		info, err := os.Stat(filepath.Join(real, name))
+		info, err := path.stat(name)
 		if err != nil {
 			continue
 		}
-		entries = append(entries, fileEntry(name, filepath.Join(clean, name), info))
+		entries = append(entries, fileEntry(name, filepath.Join(path.clean, name), info))
 	}
 	result := map[string]any{"entries": entries}
 	if truncated {
@@ -239,45 +319,39 @@ func listDir(clean, real string) (any, error) {
 	return result, nil
 }
 
-func readRange(clean, real string, offset, length int64) (any, error) {
-	file, err := os.Open(real)
-	if err != nil {
-		return nil, notFoundHostError(err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, &hostError{Code: "IOError", Message: err.Error()}
-	}
-	if info.IsDir() {
-		return nil, invalid("%s is a folder", clean)
-	}
-	size := info.Size()
+// readRange reads at most length bytes at offset. size is the size when
+// the file was opened; a file that grows meanwhile is still read only up
+// to length.
+func readRange(file *os.File, size, offset, length int64) (any, error) {
 	if offset >= size {
 		return map[string]any{"size": size, "base64": ""}, nil
 	}
-	buffer := make([]byte, min(length, size-offset))
-	n, err := file.ReadAt(buffer, offset)
-	if err != nil && !errors.Is(err, io.EOF) {
+	data, err := io.ReadAll(io.LimitReader(io.NewSectionReader(file, offset, min(length, size-offset)), length))
+	if err != nil {
 		return nil, &hostError{Code: "IOError", Message: err.Error()}
 	}
-	return map[string]any{"size": size, "base64": base64.StdEncoding.EncodeToString(buffer[:n])}, nil
+	return map[string]any{"size": size, "base64": base64.StdEncoding.EncodeToString(data)}, nil
 }
 
-// openFile opens a confined regular file for streaming.
+// openFile opens a confined regular file (FIFOs, devices and folders are
+// refused) for reading or streaming.
 func (h *hostAPI) openFile(p string) (*os.File, fs.FileInfo, error) {
-	_, real, err := h.resolveFile(p)
+	path, err := h.resolveFile(p)
 	if err != nil {
 		return nil, nil, notFoundHostError(err)
 	}
-	file, err := os.Open(real)
+	return openRegular(path)
+}
+
+func openRegular(path confinedPath) (*os.File, fs.FileInfo, error) {
+	file, err := path.open()
 	if err != nil {
-		return nil, nil, notFoundHostError(err)
+		return nil, nil, err
 	}
 	info, err := file.Stat()
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		file.Close()
-		return nil, nil, invalid("%s is not a file", p)
+		return nil, nil, invalid("%s is not a regular file", path.clean)
 	}
 	return file, info, nil
 }

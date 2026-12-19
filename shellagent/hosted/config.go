@@ -54,7 +54,7 @@ func effectiveConfig(schema []ConfigField, stored map[string]any) map[string]any
 				continue
 			}
 		}
-		if field.Default != nil {
+		if field.Default != nil && !field.ownerOnly() {
 			result[field.Key] = field.Default
 		} else {
 			switch field.Type {
@@ -72,6 +72,12 @@ func effectiveConfig(schema []ConfigField, stored map[string]any) map[string]any
 		}
 	}
 	return result
+}
+
+// ownerOnly reports config entries whose value only the machine owner may
+// set (never a package default): `paths` folder grants and ffmpegPath.
+func (field ConfigField) ownerOnly() bool {
+	return field.Type == "paths" || field.Key == FFmpegPathConfigKey
 }
 
 // ConfigView is the getConfig / setConfig result.
