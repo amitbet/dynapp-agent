@@ -457,11 +457,36 @@ does not count against the 10 s budget; the 3-minute wall clock still
 applies. The agent passes LAN addresses only while its own LAN listener is
 on (`ListenerMode` `lan`); otherwise the public listener is loopback-only.
 
+### Safety rules
+
+- Folder access (`paths` config) and `ffmpegPath` come only from the
+  owner: packages cannot give them defaults, and `ffmpegPath` must be an
+  absolute local path to a regular executable named `ffmpeg` with
+  `ffprobe` beside it (`validToolPath`).
+- `pathcheck.go` rejects Windows device, UNC (unless a root is UNC),
+  alternate-stream and reserved names before any file system access;
+  `fsops.go` checks the lexical path against the roots, resolves
+  symlinks, and opens through `os.Root`. Reads require regular files and
+  open with `O_NONBLOCK` so a FIFO never blocks.
+- ffmpeg/ffprobe get the opened file as `/dev/fd/3` (Windows: the path,
+  re-checked with `os.SameFile`), `-protocol_whitelist file,pipe` and a
+  demuxer allowlist on every input, and a protocol whitelist on every
+  output. At most 8 run at once (`mediaProcesses`), as supervised children
+  (`proc.ConfigureChild`/`AttachChild`/`KillChild`: process group, Linux
+  parent-death signal, Windows kill-on-close job object).
+- The public listener admits 16 requests and 64 MiB of bodies at a time,
+  allows a DynApp bearer only as the sole Authorization credential, checks
+  the WebSocket handshake and origin before the guest, bounds queued
+  WebSocket text (4 MiB per connection, 32 MiB per server), and closes LAN
+  connections when their address is revoked.
+- A runtime restart stops transcodes and closes WebSockets.
+
 ### Image resizing and TurboJPEG
 
 `shellagent/imaging` is a reusable package (`imaging.Resize`,
 `imaging.Info`). The pure-Go path always works: it checks the pixel limit
-from the header, decodes JPEG/PNG/GIF/WebP/BMP, scales with CatmullRom
+from the header, refuses a working set over 256 MiB, runs two decodes at
+a time, decodes JPEG/PNG/GIF/WebP/BMP, scales with CatmullRom
 before applying EXIF orientation, composites alpha over white for JPEG,
 and falls back from WebP output to JPEG. For JPEG sources it uses
 libjpeg-turbo through purego (no cgo) when `libturbojpeg.dylib`,
