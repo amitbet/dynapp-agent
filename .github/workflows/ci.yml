@@ -40,7 +40,8 @@ jobs:
           scripts/package-release.sh "$RUNNER_TEMP/dynapp-shell-agent" linux amd64 0.0.0 "$RUNNER_TEMP/release" "$tj"
           REQUIRE_RUNTIME_CHECK=1 scripts/verify-release-archive.sh "$RUNNER_TEMP/release/dynapp-shell-agent-0.0.0-linux-amd64.tar.gz" linux amd64
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/scripts/package-deb.sh" release/dynapp-shell-agent-0.0.0-linux-amd64.tar.gz 0.0.0 amd64)
-          dpkg-deb -c "$RUNNER_TEMP/dynapp-shell-agent_0.0.0_amd64.deb" | grep -q './usr/lib/dynapp-agent/libturbojpeg.so$'
+          dpkg-deb -c "$RUNNER_TEMP/dynapp-shell-agent_0.0.0_amd64.deb" > "$RUNNER_TEMP/deb-contents.txt"
+          grep -q './usr/lib/dynapp-agent/libturbojpeg.so$' "$RUNNER_TEMP/deb-contents.txt"
       - name: Windows build
         env:
           GOOS: windows
