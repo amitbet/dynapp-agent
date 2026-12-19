@@ -342,13 +342,34 @@ pub mod image {
     }
 }
 
-/// Open WebSocket connections on the public listener (`server.http`).
-/// Usable from any call, including jobs.
+/// Open WebSocket connections on either listener (`server.websocket`,
+/// `server.http.websocket`). Usable from any call, including jobs and ticks.
 pub mod ws {
     use super::*;
 
+    /// Queues one text frame.
     pub fn send(conn_id: &str, text: &str) -> Result<(), Error> {
         call::<Value>("ws.send", &json!({ "connId": conn_id, "text": text })).map(|_| ())
+    }
+
+    /// Queues one binary frame.
+    pub fn send_binary(conn_id: &str, data: &[u8]) -> Result<(), Error> {
+        call::<Value>("ws.send", &json!({ "connId": conn_id, "bytes": base64::encode(data) })).map(|_| ())
+    }
+
+    /// Queues one frame to each connection in one host call: `text`, or
+    /// `bytes` for a binary frame (pass exactly one). Returns the ids that
+    /// could not take it (closed, unknown or over their send budget).
+    pub fn send_many(conn_ids: &[&str], text: Option<&str>, bytes: Option<&[u8]>) -> Result<Vec<String>, Error> {
+        let mut args = json!({ "connIds": conn_ids });
+        if let Some(text) = text {
+            args["text"] = json!(text);
+        }
+        if let Some(bytes) = bytes {
+            args["bytes"] = json!(base64::encode(bytes));
+        }
+        let failed: Option<Vec<String>> = call("ws.sendMany", &args)?;
+        Ok(failed.unwrap_or_default())
     }
 
     /// `code` is 1000 or 3000–4999 (0 = 1000).

@@ -138,3 +138,64 @@ func TestWebSocketEventCarriesContext(t *testing.T) {
 		t.Fatal(check)
 	}
 }
+
+func TestTickDispatch(t *testing.T) {
+	defer Serve(nil)
+	Serve(&Server{Handle: func(*Request, *Context) (*Response, error) { return JSON(200, nil), nil }})
+	ctx := map[string]any{"storeId": "acme/game", "now": 1000, "dtMs": 50, "tick": 7}
+	if got := string(Dispatch("hook", map[string]any{"name": "onTick", "ctx": ctx})); got != `{"ok":true,"result":{"pause":true}}` {
+		t.Fatalf("without Tick: %s", got)
+	}
+	var seen *TickContext
+	pause := false
+	Serve(&Server{Tick: func(ctx *TickContext) (bool, error) { seen = ctx; return pause, nil }})
+	if got := string(Dispatch("hook", map[string]any{"name": "onTick", "ctx": ctx})); got != `{"ok":true,"result":null}` {
+		t.Fatal(got)
+	}
+	if seen == nil || *seen != (TickContext{StoreID: "acme/game", Now: 1000, DtMs: 50, Tick: 7}) {
+		t.Fatalf("%+v", seen)
+	}
+	pause = true
+	if got := string(Dispatch("hook", map[string]any{"name": "onTick", "ctx": ctx})); got != `{"ok":true,"result":{"pause":true}}` {
+		t.Fatal(got)
+	}
+	Serve(&Server{Tick: func(*TickContext) (bool, error) { return false, &Error{Code: "Boom", Message: "no"} }})
+	if got := string(Dispatch("hook", map[string]any{"name": "onTick", "ctx": ctx})); !strings.Contains(got, `"code":"Boom"`) {
+		t.Fatal(got)
+	}
+}
+
+func TestWebSocketBinary(t *testing.T) {
+	defer Serve(nil)
+	Serve(&Server{WebSocket: func(event *WSEvent) (*WSReply, error) {
+		return &WSReply{Send: []string{event.Text}, SendBinary: [][]byte{event.Binary}}, nil
+	}})
+	reply := string(Dispatch("ws", map[string]any{"event": "message", "connId": "c1", "binary": "AAEC/w=="}))
+	if reply != `{"ok":true,"result":{"send":[""],"sendBinary":["AAEC/w=="]}}` {
+		t.Fatal(reply)
+	}
+
+	defer func() { TestHost = nil }()
+	var calls []string
+	TestHost = func(op string, args []byte) []byte {
+		calls = append(calls, op+" "+string(args))
+		if op == "ws.sendMany" {
+			return []byte(`{"result":["c2"]}`)
+		}
+		return []byte(`{"result":null}`)
+	}
+	if err := WS.SendBinary("c1", []byte{0xde, 0xad}); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := WS.SendMany([]string{"c1", "c2"}, "hi")
+	if err != nil || len(failed) != 1 || failed[0] != "c2" {
+		t.Fatal(failed, err)
+	}
+	if _, err := WS.SendManyBinary([]string{"c1"}, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`ws.send {"bytes":"3q0=","connId":"c1"}`, `ws.sendMany {"connIds":["c1","c2"],"text":"hi"}`, `ws.sendMany {"bytes":"AQ==","connIds":["c1"]}`}
+	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("%q", calls)
+	}
+}

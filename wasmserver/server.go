@@ -13,8 +13,8 @@
 //
 //	func main() {}
 //
-// The DynApp agent runs the module with wazero, 128 MB of memory and a
-// 10-second budget per call. Calls are serialized; package-level state
+// The DynApp agent runs the module with wazero, 128 MB of memory (app.json
+// server.memoryMB raises it to 1024) and a 10-second budget per call. Calls are serialized; package-level state
 // survives between calls until the runtime restarts. Do not start goroutines
 // that must outlive a call. Host APIs (DB, Blobs, Secrets, Net, Config, Log)
 // need the matching server.permissions entry in app.json.
@@ -111,6 +111,17 @@ type Context struct {
 	RequestID string `json:"requestId"`
 }
 
+// TickContext accompanies Tick (app.json server.tick).
+type TickContext struct {
+	StoreID string `json:"storeId"`
+	// Now is the tick's time in ms since the epoch.
+	Now int64 `json:"now"`
+	// DtMs is the time since the previous tick in ms.
+	DtMs int64 `json:"dtMs"`
+	// Tick counts ticks from 1 since the server started.
+	Tick int64 `json:"tick"`
+}
+
 // HookContext accompanies OnInstall and OnStart. It has no user.
 type HookContext struct {
 	Isolated bool   `json:"isolated,omitempty"`
@@ -169,8 +180,12 @@ type Server struct {
 	// Assistant is required when app.json declares server.agent.
 	Assistant *Assistant
 	// WebSocket handles connections on the paths listed in app.json
-	// server.http.websocket. Optional.
+	// server.websocket and server.http.websocket. Optional.
 	WebSocket func(event *WSEvent) (*WSReply, error)
+	// Tick runs at the rate app.json server.tick sets. Return pause true to
+	// stop ticks until the next request or WebSocket event. Without Tick,
+	// the first tick pauses.
+	Tick func(ctx *TickContext) (pause bool, err error)
 }
 
 // Assistant describes the MCP tools a coding agent may use.
@@ -340,6 +355,9 @@ func run(kind string, input json.RawMessage) (any, error) {
 		if err := json.Unmarshal(input, &args); err != nil {
 			return nil, &Error{Code: "Internal", Message: "invalid hook input: " + err.Error()}
 		}
+		if args.Name == "onTick" {
+			return tick(server, input)
+		}
 		var hook func(*HookContext) error
 		switch args.Name {
 		case "onInstall":
@@ -455,6 +473,26 @@ func run(kind string, input json.RawMessage) (any, error) {
 		return tool.Run(args.Args, &args.Ctx)
 	}
 	return nil, &Error{Code: "Internal", Message: "unknown dispatch " + kind}
+}
+
+func tick(server *Server, input json.RawMessage) (any, error) {
+	if server.Tick == nil {
+		return map[string]bool{"pause": true}, nil
+	}
+	var args struct {
+		Ctx TickContext `json:"ctx"`
+	}
+	if err := json.Unmarshal(input, &args); err != nil {
+		return nil, &Error{Code: "Internal", Message: "invalid tick input: " + err.Error()}
+	}
+	pause, err := server.Tick(&args.Ctx)
+	if err != nil {
+		return nil, err
+	}
+	if pause {
+		return map[string]bool{"pause": true}, nil
+	}
+	return nil, nil
 }
 
 func marshalCall(kind string, input any) ([]byte, error) {

@@ -22,8 +22,8 @@
 //! export_server!(Hello::default());
 //! ```
 //!
-//! The DynApp agent runs the module with wazero, 128 MB of memory and a
-//! 10-second budget per call. Calls are serialized and the server value lives
+//! The DynApp agent runs the module with wazero, 128 MB of memory (app.json
+//! `server.memoryMB` raises it to 1024) and a 10-second budget per call. Calls are serialized and the server value lives
 //! until the runtime restarts. A panic aborts the instance (Wasm has no
 //! unwinding); the agent restarts it, so return [`Error`] instead. Host APIs
 //! in [`host`] need the matching `server.permissions` entry in app.json.
@@ -110,6 +110,19 @@ impl Context {
     pub fn sub(&self) -> &str {
         self.user.as_ref().map(|u| u.sub.as_str()).unwrap_or("")
     }
+}
+
+/// Accompanies [`Server::on_tick`] (app.json `server.tick`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TickContext {
+    pub store_id: String,
+    /// The tick's time in ms since the epoch.
+    pub now: i64,
+    /// Time since the previous tick in ms.
+    pub dt_ms: i64,
+    /// Counts ticks from 1 since the server started.
+    pub tick: i64,
 }
 
 /// Accompanies `on_install` and `on_start`. It has no user.
@@ -230,7 +243,7 @@ fn is_zero_i64(value: &i64) -> bool { *value == 0 }
 fn is_zero_f64(value: &f64) -> bool { *value == 0.0 }
 
 /// One WebSocket event: "open" (`req` is set; accept to keep it),
-/// "message" (`text`) or "close".
+/// "message" (`text`, or `binary` for a binary frame) or "close".
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WsEvent {
@@ -238,15 +251,33 @@ pub struct WsEvent {
     pub conn_id: String,
     pub req: Option<Request>,
     pub text: String,
+    /// A binary frame's payload (`None` for text frames).
+    #[serde(deserialize_with = "deserialize_base64")]
+    pub binary: Option<Vec<u8>>,
     pub ctx: Option<Context>,
 }
 
-/// Answers a [`WsEvent`]; `send` goes to that connection.
+/// Answers a [`WsEvent`]; `send` (text frames), then `send_binary` (binary
+/// frames), go to that connection.
 #[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WsReply {
     pub accept: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub send: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "serialize_base64_list")]
+    pub send_binary: Vec<Vec<u8>>,
+}
+
+fn deserialize_base64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error> {
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(text) => base64::decode(&text).map(Some).ok_or_else(|| serde::de::Error::custom("binary is not base64")),
+    }
+}
+
+fn serialize_base64_list<S: serde::Serializer>(frames: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(frames.iter().map(|frame| base64::encode(frame)))
 }
 
 impl Response {
@@ -375,8 +406,15 @@ pub trait Server {
         Ok(())
     }
 
+    /// Runs at the rate app.json `server.tick` sets. Return `Ok(true)` to
+    /// pause ticks until the next request or WebSocket event. The default
+    /// pauses, so a server without ticks costs nothing.
+    fn on_tick(&mut self, _ctx: TickContext) -> Result<bool, Error> {
+        Ok(true)
+    }
+
     /// Whether [`Server::websocket`] is implemented (paths in app.json
-    /// `server.http.websocket`).
+    /// `server.websocket` or `server.http.websocket`).
     fn websocket_enabled(&self) -> bool {
         false
     }
@@ -458,7 +496,7 @@ fn run(server: &mut dyn Server, input: &[u8]) -> Result<Value, Error> {
         "ws" => {
             let event: WsEvent = input_of(call.input, "ws")?;
             let open = event.event == "open";
-            let reply = server.websocket(event)?.unwrap_or(WsReply { accept: open, send: vec![] });
+            let reply = server.websocket(event)?.unwrap_or(WsReply { accept: open, ..Default::default() });
             Ok(serde_json::to_value(reply)?)
         }
         "handle" => {
@@ -474,6 +512,10 @@ fn run(server: &mut dyn Server, input: &[u8]) -> Result<Value, Error> {
             Ok(serde_json::to_value(response)?)
         }
         "hook" => {
+            if call.input["name"] == "onTick" {
+                let ctx: TickContext = input_of(call.input["ctx"].clone(), "tick")?;
+                return Ok(if server.on_tick(ctx)? { json!({ "pause": true }) } else { Value::Null });
+            }
             #[derive(Deserialize)]
             struct Args {
                 name: String,

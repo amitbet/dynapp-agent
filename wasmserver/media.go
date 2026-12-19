@@ -56,21 +56,26 @@ type TranscodeBody struct {
 }
 
 // WSEvent is one WebSocket event: "open" (Req and Ctx are set; reply
-// Accept to keep the connection), "message" (Text) or "close".
+// Accept to keep the connection), "message" (Text, or Binary for a binary
+// frame) or "close".
 type WSEvent struct {
 	Event  string   `json:"event"`
 	ConnID string   `json:"connId"`
 	Req    *Request `json:"req,omitempty"`
 	Text   string   `json:"text,omitempty"`
+	// Binary is a binary frame's payload (nil for text frames).
+	Binary []byte `json:"binary,omitempty"`
 	// Ctx accompanies "open": User is set when the client sent a DynApp
 	// token, and Public is true.
 	Ctx *Context `json:"ctx,omitempty"`
 }
 
-// WSReply answers a WSEvent. Send is delivered to that connection.
+// WSReply answers a WSEvent. Send (text frames), then SendBinary (binary
+// frames), are delivered to that connection.
 type WSReply struct {
-	Accept bool     `json:"accept,omitempty"`
-	Send   []string `json:"send,omitempty"`
+	Accept     bool     `json:"accept,omitempty"`
+	Send       []string `json:"send,omitempty"`
+	SendBinary [][]byte `json:"sendBinary,omitempty"`
 }
 
 type wsAPI struct{}
@@ -81,6 +86,24 @@ var WS wsAPI
 // Send writes one text frame to a connection.
 func (wsAPI) Send(connID, text string) error {
 	return Call("ws.send", map[string]any{"connId": connID, "text": text}, nil)
+}
+
+// SendBinary writes one binary frame to a connection.
+func (wsAPI) SendBinary(connID string, data []byte) error {
+	return Call("ws.send", map[string]any{"connId": connID, "bytes": data}, nil)
+}
+
+// SendMany writes one text frame to each connection and returns the ids
+// that could not take it (closed, unknown or over their send budget).
+func (wsAPI) SendMany(connIDs []string, text string) (failed []string, err error) {
+	err = Call("ws.sendMany", map[string]any{"connIds": connIDs, "text": text}, &failed)
+	return failed, err
+}
+
+// SendManyBinary is SendMany with one binary frame.
+func (wsAPI) SendManyBinary(connIDs []string, data []byte) (failed []string, err error) {
+	err = Call("ws.sendMany", map[string]any{"connIds": connIDs, "bytes": data}, &failed)
+	return failed, err
 }
 
 // Close closes a connection.
