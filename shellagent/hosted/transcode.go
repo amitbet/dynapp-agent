@@ -398,6 +398,7 @@ type mediaJob struct {
 	dir           string
 	ext           string
 	cmd           *exec.Cmd
+	stopProcess   func()
 	done          chan struct{}
 	doneOnce      sync.Once
 	slot          bool
@@ -607,7 +608,7 @@ func killJob(job *mediaJob) {
 	}
 	if job.cmd != nil && job.cmd.Process != nil {
 		if !job.exited() {
-			proc.KillChild(job.cmd)
+			job.stopProcess()
 			<-job.done
 		}
 	} else {
@@ -726,17 +727,17 @@ func (job *mediaJob) command(ffmpeg string, t *transcodeSpec, startSegment int) 
 	cmd := exec.Command(ffmpeg, buildTranscodeArgs(t, job.input.arg, burn, startSegment)...)
 	cmd.Dir = job.dir
 	cmd.ExtraFiles = job.input.extraFiles()
-	proc.ConfigureChild(cmd)
 	job.stderr = &tailBuffer{}
 	cmd.Stderr = job.stderr
 	return cmd, nil
 }
 
 func (job *mediaJob) startProcess(cmd *exec.Cmd) error {
-	if err := cmd.Start(); err != nil {
+	stop, err := proc.StartChild(cmd)
+	if err != nil {
 		return &hostError{Code: "Unavailable", Message: err.Error()}
 	}
-	proc.AttachChild(cmd)
+	job.stopProcess = stop
 	job.cmd = cmd
 	go func() {
 		_ = cmd.Wait()
@@ -907,7 +908,7 @@ func (m *mediaJobs) progressive(ctx context.Context, ffmpeg, key string, t *tran
 	go func() {
 		select {
 		case <-ctx.Done():
-			proc.KillChild(cmd)
+			job.stopProcess()
 		case <-stopped:
 		}
 	}()

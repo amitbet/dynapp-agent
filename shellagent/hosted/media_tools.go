@@ -294,8 +294,6 @@ func runTool(ctx context.Context, timeout time.Duration, limit int64, tool strin
 	}
 	defer releaseMediaProcess()
 	command := exec.CommandContext(ctx, tool, args...)
-	proc.ConfigureChild(command)
-	command.Cancel = func() error { proc.KillChild(command); return nil }
 	command.ExtraFiles = files
 	var stderr tailBuffer
 	command.Stderr = &stderr
@@ -303,13 +301,13 @@ func runTool(ctx context.Context, timeout time.Duration, limit int64, tool strin
 	if err != nil {
 		return nil, &hostError{Code: "Error", Message: err.Error()}
 	}
-	if err := command.Start(); err != nil {
+	stop, err := proc.StartChild(command)
+	if err != nil {
 		return nil, &hostError{Code: "Unavailable", Message: err.Error()}
 	}
-	proc.AttachChild(command)
 	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
 	if int64(len(data)) > limit {
-		proc.KillChild(command)
+		stop()
 		_ = command.Wait()
 		return nil, &hostError{Code: "TooLarge", Message: fmt.Sprintf("%s output is larger than %d MiB", filepath.Base(tool), limit>>20)}
 	}

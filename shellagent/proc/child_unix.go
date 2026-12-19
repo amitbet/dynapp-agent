@@ -35,3 +35,16 @@ func KillChild(command *exec.Cmd) {
 		_ = command.Process.Kill()
 	}
 }
+
+// StartChild starts a helper in its own process group. The caller must Wait.
+func StartChild(command *exec.Cmd) (func(), error) {
+	ConfigureChild(command)
+	stop := func() { KillChild(command) }
+	if command.Cancel != nil {
+		command.Cancel = func() error { stop(); return nil }
+	}
+	if err := command.Start(); err != nil {
+		return nil, err
+	}
+	return stop, nil
+}
