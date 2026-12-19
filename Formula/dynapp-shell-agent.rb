@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.142"
+  version "0.1.143"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.142/dynapp-shell-agent-0.1.142-darwin-arm64.tar.gz"
-      sha256 "973925e2cb9afa74284599b4bc82f081e3bdd4a657f8f5677203b07c72a13190"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.143/dynapp-shell-agent-0.1.143-darwin-arm64.tar.gz"
+      sha256 "84332ae029ff1653fec1423556c1256a78182dac250a885c1bcf5e624a1f8edb"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.142/dynapp-shell-agent-0.1.142-darwin-amd64.tar.gz"
-      sha256 "530f13d8ca2ff3f26ceb92205aaf4dc01c60a2775b093e6fd8349d0256cee4d2"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.143/dynapp-shell-agent-0.1.143-darwin-amd64.tar.gz"
+      sha256 "7f6f02c2d236116395c2dacbac351d87e26aabc493e5b9473fd0fc3a3c9d2175"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.142/dynapp-shell-agent-0.1.142-linux-arm64.tar.gz"
-      sha256 "178f8f6ce5b9e0828ce6f280d51c000f2050bf6c174063cb3dfc71b7076368ec"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.143/dynapp-shell-agent-0.1.143-linux-arm64.tar.gz"
+      sha256 "11e76b6611cd3f2cbdbd5da1d7f36d3785dc1b6e69465c87f0eaad4abea704f2"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.142/dynapp-shell-agent-0.1.142-linux-amd64.tar.gz"
-      sha256 "5fc80b51c8f66349771364b183a7dba5c309a0c003103ebc5654fa91416eaacf"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.143/dynapp-shell-agent-0.1.143-linux-amd64.tar.gz"
+      sha256 "639358f4a76fa9940015a348527c4e1590790f74556c67eb8544ac219c8db179"
     end
   end
 
