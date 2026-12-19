@@ -1,7 +1,7 @@
 class DynappShellAgent < Formula
   desc "Local agent so DynApps can use files, network, and processes"
   homepage "https://github.com/amitbet/dynapp-agent"
-  version "0.1.140"
+  version "0.1.142"
   license :cannot_represent
 
   livecheck do
@@ -11,23 +11,23 @@ class DynappShellAgent < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.140/dynapp-shell-agent-0.1.140-darwin-arm64.tar.gz"
-      sha256 "915ac5c4a8bcedfddb74c301bb0f3c7a5b67d333bd55056e73cbba3b0826a17b"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.142/dynapp-shell-agent-0.1.142-darwin-arm64.tar.gz"
+      sha256 "973925e2cb9afa74284599b4bc82f081e3bdd4a657f8f5677203b07c72a13190"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.140/dynapp-shell-agent-0.1.140-darwin-amd64.tar.gz"
-      sha256 "36ac81218c3482bf3f51f129d1cd71c5537f13a569ea58693644b388da02aa08"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.142/dynapp-shell-agent-0.1.142-darwin-amd64.tar.gz"
+      sha256 "530f13d8ca2ff3f26ceb92205aaf4dc01c60a2775b093e6fd8349d0256cee4d2"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.140/dynapp-shell-agent-0.1.140-linux-arm64.tar.gz"
-      sha256 "28d63da143ee5a59900480b254ce2a7bd8572ce43b02d1c21584bedabd22d54c"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.142/dynapp-shell-agent-0.1.142-linux-arm64.tar.gz"
+      sha256 "178f8f6ce5b9e0828ce6f280d51c000f2050bf6c174063cb3dfc71b7076368ec"
     end
     on_intel do
-      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.140/dynapp-shell-agent-0.1.140-linux-amd64.tar.gz"
-      sha256 "3ba98f610f0a118fc50cee4d983a38613dc4613e907f3e271b6614ba4e6cd666"
+      url "https://github.com/amitbet/dynapp-agent/releases/download/v0.1.142/dynapp-shell-agent-0.1.142-linux-amd64.tar.gz"
+      sha256 "5fc80b51c8f66349771364b183a7dba5c309a0c003103ebc5654fa91416eaacf"
     end
   end
 
