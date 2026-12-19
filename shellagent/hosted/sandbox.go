@@ -30,7 +30,7 @@ const (
 var (
 	// ErrCallTimeout means a call exceeded its budget; the runtime was torn
 	// down.
-	ErrCallTimeout = errors.New("the server's code took too long and was stopped")
+	ErrCallTimeout = errors.New("watchdog timeout")
 	// ErrSandboxCrashed means the runtime failed (out of memory, Wasm trap);
 	// it was torn down.
 	ErrSandboxCrashed = errors.New("the server's runtime crashed")
@@ -129,24 +129,26 @@ func decodeEnvelope(reply []byte) (json.RawMessage, error) {
 // wall-clock limit. Time spent in host APIs is excluded from the budget.
 // Timers carry the call's generation so a late timer never hits a later call.
 type watchdog struct {
-	mu         sync.Mutex
-	cancel     context.CancelFunc
-	generation uint64
-	remaining  time.Duration
-	runningAt  time.Time
-	budget     *time.Timer
-	wall       *time.Timer
-	fired      bool
-	active     bool
+	mu             sync.Mutex
+	cancel         context.CancelFunc
+	generation     uint64
+	remaining      time.Duration
+	runningAt      time.Time
+	budget         *time.Timer
+	wall           *time.Timer
+	startedAt      time.Time
+	executionLimit time.Duration
+	timeout        error
+	active         bool
 }
 
 func newWatchdog(cancel context.CancelFunc) *watchdog { return &watchdog{cancel: cancel} }
 
-func (w *watchdog) fire(generation uint64) {
+func (w *watchdog) fire(generation uint64, limit string, duration time.Duration) {
 	w.mu.Lock()
-	hit := w.active && w.generation == generation
+	hit := w.active && w.generation == generation && w.timeout == nil
 	if hit {
-		w.fired = true
+		w.timeout = fmt.Errorf("%s limit of %s reached after %s elapsed", limit, duration, time.Since(w.startedAt).Round(time.Millisecond))
 	}
 	w.mu.Unlock()
 	if hit {
@@ -154,20 +156,22 @@ func (w *watchdog) fire(generation uint64) {
 	}
 }
 
-func (w *watchdog) timer(d time.Duration) *time.Timer {
+func (w *watchdog) timer(d time.Duration, limit string, duration time.Duration) *time.Timer {
 	generation := w.generation
-	return time.AfterFunc(d, func() { w.fire(generation) })
+	return time.AfterFunc(d, func() { w.fire(generation, limit, duration) })
 }
 
 func (w *watchdog) start(budget, wall time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.generation++
-	w.fired, w.active = false, true
+	w.timeout, w.active = nil, true
+	w.executionLimit = budget
 	w.remaining = budget
 	w.runningAt = time.Now()
-	w.budget = w.timer(budget)
-	w.wall = w.timer(wall)
+	w.startedAt = w.runningAt
+	w.budget = w.timer(budget, "execution", budget)
+	w.wall = w.timer(wall, "wall-clock", wall)
 }
 
 func (w *watchdog) pause() {
@@ -185,18 +189,18 @@ func (w *watchdog) pause() {
 func (w *watchdog) resume() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.active || w.budget != nil || w.fired {
+	if !w.active || w.budget != nil || w.timeout != nil {
 		return
 	}
 	if w.remaining <= 0 {
 		w.remaining = time.Millisecond
 	}
 	w.runningAt = time.Now()
-	w.budget = w.timer(w.remaining)
+	w.budget = w.timer(w.remaining, "execution", w.executionLimit)
 }
 
 // stop ends the call and reports whether the watchdog fired.
-func (w *watchdog) stop() bool {
+func (w *watchdog) stop(kind string, input any) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.budget != nil {
@@ -208,7 +212,18 @@ func (w *watchdog) stop() bool {
 		w.wall = nil
 	}
 	w.active = false
-	return w.fired
+	if w.timeout == nil {
+		return nil
+	}
+	if kind == "handle" {
+		kind = "HTTP request"
+	} else if kind == "hook" {
+		args, _ := input.(map[string]any)
+		if name, _ := args["name"].(string); name != "" {
+			kind = name
+		}
+	}
+	return fmt.Errorf("%w during %s: %v; runtime stopped", ErrCallTimeout, kind, w.timeout)
 }
 
 func utf8Valid(data []byte) bool { return utf8.Valid(data) }

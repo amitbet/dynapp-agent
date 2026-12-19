@@ -217,12 +217,11 @@ func (sb *wasmSandbox) startLocked() (err error) {
 		WithStdout(sb.stdout).WithStderr(sb.stderr)
 	sb.watch.start(sb.budget, sb.wallLimit)
 	module, instErr := sb.runtime.InstantiateModule(ctx, sb.compiled, config)
-	fired := sb.watch.stop()
-	if fired {
+	if timeout := sb.watch.stop("WebAssembly startup", nil); timeout != nil {
 		if module != nil {
 			_ = module.Close(context.Background())
 		}
-		return ErrCallTimeout
+		return timeout
 	}
 	if instErr != nil {
 		if module != nil {
@@ -290,9 +289,9 @@ func (sb *wasmSandbox) Call(kind string, input any) (json.RawMessage, error) {
 	sb.input, sb.reply, sb.output, sb.outputSet = payload, nil, nil, false
 	sb.watch.start(sb.budget, sb.wallLimit)
 	callErr := sb.invokeLocked()
-	if sb.watch.stop() {
+	if timeout := sb.watch.stop(kind, input); timeout != nil {
 		sb.teardownLocked()
-		return nil, ErrCallTimeout
+		return nil, timeout
 	}
 	if callErr != nil {
 		sb.teardownLocked()

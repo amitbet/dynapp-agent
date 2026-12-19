@@ -266,8 +266,8 @@ func (sb *jsSandbox) startLocked() (err error) {
 			value.Free()
 		}
 	}
-	if sb.watch.stop() {
-		return ErrCallTimeout
+	if timeout := sb.watch.stop("JavaScript startup", nil); timeout != nil {
+		return timeout
 	}
 	if err != nil {
 		return &JSError{Message: err.Error(), Code: "EvalError"}
@@ -328,9 +328,9 @@ func (sb *jsSandbox) Call(kind string, input any) (json.RawMessage, error) {
 	}
 	sb.watch.start(sb.budget, sb.wallLimit)
 	reply, err := sb.invokeLocked(kind, string(payload))
-	if sb.watch.stop() {
+	if timeout := sb.watch.stop(kind, input); timeout != nil {
 		sb.teardownLocked()
-		return nil, ErrCallTimeout
+		return nil, timeout
 	}
 	if err != nil {
 		sb.teardownLocked()

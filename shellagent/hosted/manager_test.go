@@ -370,7 +370,7 @@ func TestManagerInstallServeUpdateUninstall(t *testing.T) {
 	for _, e := range entries {
 		joined += e.Message + "\n"
 	}
-	if !strings.Contains(joined, "installed hook") || !strings.Contains(joined, "took too long") || !strings.Contains(joined, "runtime restarted") ||
+	if !strings.Contains(joined, "installed hook") || !strings.Contains(joined, "watchdog timeout during HTTP request") || !strings.Contains(joined, "runtime restarted") ||
 		!strings.Contains(joined, "boom") || next != entries[len(entries)-1].Seq {
 		t.Fatalf("logs:\n%s", joined)
 	}

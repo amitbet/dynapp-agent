@@ -270,3 +270,26 @@ func TestSandboxEvalErrorFailsStart(t *testing.T) {
 		t.Fatal("failed start must not leave a runtime")
 	}
 }
+
+func TestWatchdogTimeoutMessage(t *testing.T) {
+	for _, test := range []struct {
+		budget, wall time.Duration
+		want         string
+	}{
+		{10 * time.Millisecond, time.Minute, "execution limit of 10ms"},
+		{time.Minute, 10 * time.Millisecond, "wall-clock limit of 10ms"},
+	} {
+		cancelled := make(chan struct{})
+		watch := newWatchdog(func() { close(cancelled) })
+		watch.start(test.budget, test.wall)
+		select {
+		case <-cancelled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("watchdog did not fire")
+		}
+		err := watch.stop("hook", map[string]any{"name": "onTick"})
+		if !errors.Is(err, ErrCallTimeout) || !strings.Contains(err.Error(), "watchdog timeout during onTick: "+test.want) {
+			t.Fatalf("unexpected timeout: %v", err)
+		}
+	}
+}
