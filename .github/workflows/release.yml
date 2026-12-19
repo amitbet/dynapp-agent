@@ -123,7 +123,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Create the GitHub release
+      - name: Create the draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
@@ -135,11 +135,17 @@ jobs:
             echo "Release $TAG already exists"
             exit 0
           fi
+          # Reserve the version even if an upload fails. A draft alone does
+          # not create its tag, so the next run could reuse it for another SHA.
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" >/dev/null
+          fi
           flags=()
           if [ "${PRERELEASE:-false}" = true ]; then flags+=(--prerelease); fi
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
+            --verify-tag --draft \
             --title "DynApp Agent ${VERSION}" \
             --generate-notes "${flags[@]}"
 
@@ -378,8 +384,24 @@ jobs:
           done
           gh release upload "v${VERSION}" "${files[@]}" --repo "$REPOSITORY" --clobber
 
-  packages:
+  publish-release:
     needs: [version, binaries, macos, linux-host]
+    if: needs.version.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish after all signed binaries are uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [ "$draft" = true ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          fi
+
+  packages:
+    needs: [version, publish-release]
     if: needs.version.outputs.ready == 'true' && github.event.inputs.prerelease != 'true'
     runs-on: ubuntu-latest
     # Two pushes close together build two releases at once. Publish one at a
