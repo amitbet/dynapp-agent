@@ -567,7 +567,7 @@ func receive(t *testing.T, ctx context.Context, connection *websocket.Conn) map[
 	return value
 }
 
-func TestHTTPRequestsStayOrderedOnOneConnection(t *testing.T) {
+func TestHTTPWritesStayOrderedOnOneConnection(t *testing.T) {
 	started := make(chan struct{}, 2)
 	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		started <- struct{}{}
@@ -587,7 +587,7 @@ func TestHTTPRequestsStayOrderedOnOneConnection(t *testing.T) {
 			"id":      id,
 			"service": "http",
 			"method":  "request",
-			"args":    []any{map[string]any{"url": upstream.URL, "method": "GET", "connect": []any{upstream.URL + "/"}}},
+			"args":    []any{map[string]any{"url": upstream.URL, "method": "POST", "connect": []any{upstream.URL + "/"}}},
 		})
 	}
 	select {

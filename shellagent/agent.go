@@ -884,12 +884,14 @@ func (s *Server) serveAuthenticatedSocket(ctx context.Context, carrierSocket pro
 	} else if !send(connection, ctx, helloReply) {
 		return
 	}
-	// Keep control frames responsive. Preserve filesystem ordering and bound
+	// Keep control frames responsive. Preserve filesystem and HTTP write
+	// ordering, run a bounded number of HTTP reads at once, and bound
 	// concurrent transfers and retained request bodies per logical connection.
 	workCtx, stopWork := context.WithCancel(ctx)
 	defer stopWork()
 	files := orderedRequests(workCtx)
 	httpCalls := orderedRequests(workCtx)
+	httpReads := queuedRequests(workCtx, maxConcurrentHTTP)
 	transfers := make(chan struct{}, 4)
 	startTransfer := func(run func()) bool {
 		select {
@@ -992,7 +994,13 @@ func (s *Server) serveAuthenticatedSocket(ctx context.Context, carrierSocket pro
 				// A later frame can refresh grants while this request is in flight.
 				snapshot := authentication
 				request.auth = &snapshot
-				if !httpCalls(len(data), func() { s.handleRPC(connection, workCtx, agents, request, body) }) {
+				// Reads such as a page of thumbnails overlap; writes and
+				// downloads keep their order.
+				queue := httpCalls
+				if isIdempotentHTTPRequest(request) {
+					queue = httpReads
+				}
+				if !queue(len(data), func() { s.handleRPC(connection, workCtx, agents, request, body) }) {
 					rpcError(connection, ctx, request, errors.New("HTTP queue is full"))
 				}
 				continue

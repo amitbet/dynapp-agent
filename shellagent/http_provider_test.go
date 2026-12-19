@@ -8,6 +8,7 @@ import (
 	"nhooyr.io/websocket"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -92,5 +93,68 @@ func TestSlowHTTPDoesNotBlockPing(t *testing.T) {
 	send(socket, ctx, map[string]any{"type": "ping", "id": "fast"})
 	if reply := receive(t, ctx, socket); reply["type"] != "pong" || reply["id"] != "fast" {
 		t.Fatal(reply)
+	}
+}
+
+func TestHTTPRequestsRunConcurrentlyOverPairedSocket(t *testing.T) {
+	const n = maxConcurrentHTTP
+	var mu sync.Mutex
+	inFlight, peak := 0, 0
+	release := make(chan struct{})
+	arrived := make(chan struct{}, n)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight++
+		peak = max(peak, inFlight)
+		mu.Unlock()
+		arrived <- struct{}{}
+		<-release
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	server := httptest.NewServer(newTestServer(t).Handler())
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	socket, _ := dialTestAgent(t, ctx, server, testDialOptions{Connect: map[string]any{"http": []any{upstream.URL + "/"}}})
+	defer socket.CloseNow()
+	for i := range n + 2 {
+		send(socket, ctx, map[string]any{"type": "rpc", "id": "r" + strconv.Itoa(i), "service": "http", "method": "request", "args": []any{map[string]any{"url": upstream.URL}}})
+	}
+	for range n {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			t.Fatalf("only some requests reached the server concurrently (peak %d of %d)", peak, n)
+		}
+	}
+	close(release)
+	for range n + 2 {
+		if reply := receive(t, ctx, socket); reply["type"] != "rpc-result" {
+			t.Fatal(reply)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if peak != n {
+		t.Fatalf("peak concurrent HTTP requests = %d, want %d", peak, n)
+	}
+}
+
+func TestIsIdempotentHTTPRequest(t *testing.T) {
+	for _, tc := range []struct {
+		rpc, method string
+		want        bool
+	}{
+		{"request", "", true}, {"request", "get", true}, {"request", "HEAD", true}, {"request", "OPTIONS", true},
+		{"request", "POST", false}, {"request", "PUT", false}, {"request", "DELETE", false}, {"download", "GET", false},
+	} {
+		request := message{Method: tc.rpc, Args: []any{map[string]any{"url": "http://x/", "method": tc.method}}}
+		if got := isIdempotentHTTPRequest(request); got != tc.want {
+			t.Errorf("%s %q = %v, want %v", tc.rpc, tc.method, got, tc.want)
+		}
 	}
 }
