@@ -86,7 +86,7 @@ func TestBuildTranscodeArgs(t *testing.T) {
 			name:  "hls fmp4 seek",
 			spec:  transcodeSpec{JobID: "j", Path: "/m", Output: "hls", SegmentFormat: "mp4", SegmentSeconds: 4, VideoCodec: "h264", AudioCodec: "aac", SegmentIndex: 5},
 			start: 5,
-			want: "-nostdin -hide_banner -loglevel error -ss 20.000 -noaccurate_seek -i file:/m.mkv -map 0:v:0 -c:v libx264 -preset veryfast -pix_fmt yuv420p -crf 23 " +
+			want: "-nostdin -hide_banner -loglevel error -ss 20.000 -i file:/m.mkv -map 0:v:0 -c:v libx264 -preset veryfast -pix_fmt yuv420p -crf 23 " +
 				"-force_key_frames:0 expr:gte(t,n_forced*4) -sc_threshold:v:0 0 -map 0:a:0? -c:a aac -sn -dn -map_chapters -1 -copyts -avoid_negative_ts disabled " +
 				"-max_muxing_queue_size 128 -f hls -max_delay 5000000 -hls_time 4 -hls_list_size 0 -hls_playlist_type vod -start_number 5 -hls_flags temp_file+independent_segments " +
 				"-hls_segment_type fmp4 -hls_fmp4_init_filename init.mp4 -hls_segment_filename seg%d.m4s -hls_segment_options movflags=+frag_discont index.m3u8",

@@ -327,7 +327,7 @@ func TestHLSRestartTimestamps(t *testing.T) {
 	media := t.TempDir()
 	movie := filepath.Join(media, "movie.mkv")
 	generate := exec.Command(tools.FFmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=24",
-		"-f", "lavfi", "-i", "sine=frequency=440:duration=24", "-c:v", "libx264", "-preset", "ultrafast", "-g", "250", "-c:a", "aac", "-shortest", movie)
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=24", "-c:v", "libx264", "-preset", "ultrafast", "-g", "175", "-sc_threshold", "0", "-c:a", "aac", "-shortest", movie)
 	if out, err := generate.CombinedOutput(); err != nil {
 		t.Skipf("ffmpeg cannot generate test media: %v %s", err, out)
 	}
@@ -358,7 +358,8 @@ func TestHLSRestartTimestamps(t *testing.T) {
 	}
 	dir := t.TempDir()
 
-	// fMP4: the job starts at segment 5; init + segment 5 decode at 10 s.
+	// The input has sync samples at 7 and 14 s. The restarted encoder
+	// must discard preroll from 7 s and begin segment 5 at 10 s.
 	segment := fetch("&f=mp4&job=f&i=5")
 	init := fetch("&f=mp4&job=f&i=-1")
 	joined := filepath.Join(dir, "joined.mp4")

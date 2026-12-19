@@ -277,9 +277,9 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 			}
 		}
 		args = append(args, "-ss", formatSeconds(seek))
-		if hls && t.SegmentFormat == "mp4" && t.VideoCodec != "" {
-			// fMP4 needs it to keep audio in sync with video after a seek;
-			// MPEG-TS clients mishandle the resulting timestamps.
+		if hls && t.SegmentFormat == "mp4" && t.VideoCodec == "copy" {
+			// Copy must keep the source keyframe. When encoding, discard
+			// preroll so the first fragment starts on the playlist clock.
 			args = append(args, "-noaccurate_seek")
 		}
 	}
@@ -350,8 +350,7 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 			args = append(args, "-fpsmax", strconv.FormatFloat(t.MaxFramerate, 'f', -1, 64))
 		}
 		if hls {
-			// With -copyts, t is source time, so key frames land on
-			// multiples of segmentSeconds whatever the start segment.
+			// FFmpeg measures t from the first frame sent to the encoder.
 			args = append(args, "-force_key_frames:0", "expr:gte(t,n_forced*"+strconv.FormatFloat(t.SegmentSeconds, 'f', -1, 64)+")")
 			if t.VideoCodec == "h264" {
 				// Keep x264 from adding scene-cut key frames that split
