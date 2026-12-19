@@ -183,9 +183,9 @@ func (h *hostAPI) openBlob(key string) (*os.File, os.FileInfo, string, error) {
 		return nil, nil, "", &hostError{Code: "NotFound", Message: "no such blob"}
 	}
 	info, err := file.Stat()
-	if err != nil {
+	if err != nil || !info.Mode().IsRegular() {
 		file.Close()
-		return nil, nil, "", &hostError{Code: "StorageError", Message: err.Error()}
+		return nil, nil, "", &hostError{Code: "StorageError", Message: "the blob is not a regular file"}
 	}
 	mimeType := "application/octet-stream"
 	if raw, err := os.ReadFile(metaPath); err == nil {

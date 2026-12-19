@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -234,5 +235,30 @@ func BenchmarkResizeTurboJPEG(b *testing.B) {
 		if _, err := lib.resize(context.Background(), data, 1, options, true); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// pngHeader is a valid PNG signature and IHDR for width x height; enough
+// for DecodeConfig, nothing to decode.
+func pngHeader(width, height uint32) []byte {
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:], width)
+	binary.BigEndian.PutUint32(ihdr[4:], height)
+	ihdr[8], ihdr[9] = 16, 6 // 16-bit RGBA
+	chunk := append([]byte("IHDR"), ihdr...)
+	out := append([]byte("\x89PNG\r\n\x1a\n"), 0, 0, 0, 13)
+	out = append(out, chunk...)
+	return binary.BigEndian.AppendUint32(out, crc32.ChecksumIEEE(chunk))
+}
+
+func TestGoMemoryBudget(t *testing.T) {
+	header := pngHeader(12000, 9000)
+	if w, h, _, err := Info(header); err != nil || w != 12000 || h != 9000 {
+		t.Fatalf("info %d %d %v", w, h, err)
+	}
+	// 108 MP of 16-bit pixels is over the working-set budget even when
+	// the caller allows that many pixels; it is refused before decoding.
+	if _, err := Resize(context.Background(), header, Options{MaxWidth: 100, MaxPixels: 200_000_000}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("over budget: %v", err)
 	}
 }

@@ -3,7 +3,9 @@ package hosted
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -197,6 +200,17 @@ func TestImageOps(t *testing.T) {
 	}
 	if out, herr := hostCall(t, h, "image.resize", map[string]any{"source": map[string]any{"blob": "p.png"}, "maxWidth": 1000}); herr != nil || out["width"].(float64) != 400 {
 		t.Fatalf("no upscaling expected: %v %v", out, herr)
+	}
+	// image.info applies the same pixel cap as image.resize.
+	ihdr := []byte("IHDR\x00\x00\x27\x10\x00\x00\x13\x88\x08\x02\x00\x00\x00") // 10000 x 5000
+	header := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d"), ihdr...)
+	header = binary.BigEndian.AppendUint32(header, crc32.ChecksumIEEE(ihdr))
+	if _, herr := hostCall(t, h, "image.info", map[string]any{"source": map[string]any{"base64": base64.StdEncoding.EncodeToString(header)}}); herr == nil || herr.Code != "InvalidArgument" {
+		t.Errorf("50 MP image.info: %v", herr)
+	}
+	huge := strings.Repeat("A", base64.StdEncoding.EncodedLen(maxImageSourceBytes)+4)
+	if _, herr := hostCall(t, h, "image.info", map[string]any{"source": map[string]any{"base64": huge}}); herr == nil || herr.Code != "InvalidArgument" {
+		t.Errorf("oversized base64: %v", herr)
 	}
 	for _, bad := range []map[string]any{
 		{"source": map[string]any{}},

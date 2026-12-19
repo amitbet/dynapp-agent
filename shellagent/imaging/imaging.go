@@ -27,7 +27,14 @@ const (
 	// MaxInputBytes bounds the encoded source.
 	MaxInputBytes = 128 << 20
 	maxDimension  = 16384
+	// goMemoryBudget bounds one pure-Go resize's working set (decoded
+	// source, scaled copy, oriented copy); goConcurrency bounds how many
+	// run at once, so the total stays near goConcurrency x goMemoryBudget.
+	goMemoryBudget = 256 << 20
+	goConcurrency  = 2
 )
+
+var goSlots = make(chan struct{}, goConcurrency)
 
 var (
 	// ErrUnsupported means the data is not a supported image.
@@ -128,8 +135,18 @@ func Resize(ctx context.Context, data []byte, options Options) (*Result, error) 
 
 // resizeGo is the always-available pure-Go path.
 func resizeGo(ctx context.Context, data []byte, orientation int, options Options, outputJPEG bool) (*Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+	if goWorkingSet(config, format, options) > goMemoryBudget {
+		return nil, ErrTooLarge
+	}
+	select {
+	case goSlots <- struct{}{}:
+		defer func() { <-goSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 	source, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
@@ -143,6 +160,18 @@ func resizeGo(ctx context.Context, data []byte, orientation int, options Options
 	}
 	bounds := oriented.Bounds()
 	return &Result{Data: encoded, Width: bounds.Dx(), Height: bounds.Dy(), Mime: mime, Decoder: "go"}, nil
+}
+
+// goWorkingSet estimates the pure-Go path's memory: the decoded source (8
+// bytes per pixel for PNG, which may be 16-bit; 4 otherwise) plus the
+// scaled and oriented copies.
+func goWorkingSet(config image.Config, format string, options Options) int64 {
+	perPixel := int64(4)
+	if format == "png" {
+		perPixel = 8
+	}
+	width, height := FitWithin(config.Width, config.Height, max(options.MaxWidth, options.MaxHeight), max(options.MaxWidth, options.MaxHeight))
+	return int64(config.Width)*int64(config.Height)*perPixel + int64(width)*int64(height)*4*2
 }
 
 func encodeGo(img image.Image, quality int, outputJPEG bool) ([]byte, string, error) {

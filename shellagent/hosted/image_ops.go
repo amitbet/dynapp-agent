@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 
 	"github.com/amitbet/dynapp-agent/shellagent/imaging"
 )
@@ -45,32 +44,42 @@ func (h *hostAPI) imageBytes(src imageSource) ([]byte, error) {
 			return nil, err
 		}
 		defer file.Close()
-		if info.Size() > maxImageSourceBytes {
-			return nil, invalid("the image is larger than %d MiB", maxImageSourceBytes>>20)
-		}
-		return io.ReadAll(file)
+		return readCapped(file, info.Size())
 	case src.Blob != "":
 		if !h.spec.Has(PermBlobs) {
 			return nil, denied(PermBlobs)
 		}
-		dataPath, _, err := h.blobPaths(src.Blob)
+		h.blobMu.Lock()
+		defer h.blobMu.Unlock()
+		file, info, _, err := h.openBlob(src.Blob)
 		if err != nil {
 			return nil, err
 		}
-		h.blobMu.Lock()
-		defer h.blobMu.Unlock()
-		info, err := os.Stat(dataPath)
-		if err != nil {
-			return nil, &hostError{Code: "NotFound", Message: "no such blob"}
-		}
-		if info.Size() > maxImageSourceBytes {
-			return nil, invalid("the image is larger than %d MiB", maxImageSourceBytes>>20)
-		}
-		return os.ReadFile(dataPath)
+		defer file.Close()
+		return readCapped(file, info.Size())
+	}
+	if len(src.Base64) > base64.StdEncoding.EncodedLen(maxImageSourceBytes) {
+		return nil, invalid("the image is larger than %d MiB", maxImageSourceBytes>>20)
 	}
 	data, err := base64.StdEncoding.DecodeString(src.Base64)
 	if err != nil {
 		return nil, invalid("source.base64 is not base64")
+	}
+	return data, nil
+}
+
+// readCapped reads a source of at most maxImageSourceBytes, even if the
+// file grows while it is read.
+func readCapped(file io.Reader, size int64) ([]byte, error) {
+	if size > maxImageSourceBytes {
+		return nil, invalid("the image is larger than %d MiB", maxImageSourceBytes>>20)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxImageSourceBytes+1))
+	if err != nil {
+		return nil, &hostError{Code: "IOError", Message: err.Error()}
+	}
+	if len(data) > maxImageSourceBytes {
+		return nil, invalid("the image is larger than %d MiB", maxImageSourceBytes>>20)
 	}
 	return data, nil
 }
@@ -94,6 +103,9 @@ func (h *hostAPI) imageOp(ctx context.Context, op string, payload json.RawMessag
 		width, height, mime, err := imaging.Info(data)
 		if err != nil {
 			return nil, imageError(err)
+		}
+		if int64(width)*int64(height) > maxImagePixels {
+			return nil, imageError(imaging.ErrTooLarge)
 		}
 		return map[string]any{"width": width, "height": height, "mime": mime}, nil
 	}
