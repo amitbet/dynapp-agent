@@ -542,6 +542,29 @@ func (j *mediaJob) segmentPath(index int) string {
 	return filepath.Join(j.dir, "seg"+strconv.Itoa(index)+j.ext)
 }
 
+// ready reports whether segment index (-1 = the fMP4 init segment) is
+// complete. Media segments appear by rename (temp_file), but ffmpeg
+// creates init.mp4 empty when it starts and fills it only when it cuts
+// the first media segment, so init is ready once that segment exists (or
+// the encoder exited with a non-empty init).
+func (j *mediaJob) ready(index int) bool {
+	info, err := os.Stat(j.segmentPath(index))
+	if err != nil {
+		return false
+	}
+	if index >= 0 {
+		return true
+	}
+	if info.Size() == 0 {
+		return false
+	}
+	if j.exited() {
+		return true
+	}
+	_, err = os.Stat(j.segmentPath(j.start))
+	return err == nil
+}
+
 // highestSegment is the highest finished segment index (start-1 if none).
 func (j *mediaJob) highestSegment() int {
 	highest := j.start - 1
@@ -747,7 +770,7 @@ func (m *mediaJobs) segment(ctx context.Context, ffmpeg string, key string, t *t
 		}
 		target := job.segmentPath(want)
 		m.mu.Unlock()
-		if _, err := os.Stat(target); err == nil {
+		if job.ready(want) {
 			return target, nil
 		}
 		highest := job.highestSegment()
@@ -813,7 +836,7 @@ func (m *mediaJobs) segment(ctx context.Context, ffmpeg string, key string, t *t
 	poll := time.NewTicker(100 * time.Millisecond)
 	defer poll.Stop()
 	for {
-		if _, err := os.Stat(target); err == nil {
+		if job.ready(want) {
 			return target, nil
 		}
 		select {
@@ -822,7 +845,7 @@ func (m *mediaJobs) segment(ctx context.Context, ffmpeg string, key string, t *t
 		case <-deadline.C:
 			return "", &hostError{Code: "Timeout", Message: "the transcoder did not produce the segment in time"}
 		case <-done:
-			if _, err := os.Stat(target); err == nil {
+			if job.ready(want) {
 				return target, nil
 			}
 			message := "the transcoder stopped before the segment"

@@ -1,6 +1,8 @@
 package hosted
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -166,5 +168,43 @@ func TestExtractArgs(t *testing.T) {
 	}
 	if got, _ := extractSubtitleArgs("file:/m.srt", -1, "vtt"); guardless(t, strings.Join(got, " ")) != "-nostdin -hide_banner -loglevel error -i file:/m.srt -map 0:s:0 -an -vn -dn -f webvtt pipe:1" {
 		t.Errorf("subtitle: %v", got)
+	}
+}
+
+// TestInitSegmentReady: ffmpeg creates init.mp4 empty when it starts and
+// fills it when it cuts the first media segment; serving it earlier gave
+// hls.js an empty init and "Found no media in fragment" errors.
+func TestInitSegmentReady(t *testing.T) {
+	dir := t.TempDir()
+	job := &mediaJob{dir: dir, ext: ".m4s", start: 4, done: make(chan struct{})}
+	write := func(name string, data string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if job.ready(-1) {
+		t.Fatal("missing init is ready")
+	}
+	write("init.mp4", "")
+	if job.ready(-1) {
+		t.Fatal("empty init is ready")
+	}
+	write("init.mp4", "ftyp")
+	if job.ready(-1) {
+		t.Fatal("init is ready before the first segment is cut")
+	}
+	write("seg4.m4s.tmp", "moof")
+	if job.ready(-1) || job.ready(4) {
+		t.Fatal("a temporary segment counts as cut")
+	}
+	write("seg4.m4s", "moof")
+	if !job.ready(-1) || !job.ready(4) || job.ready(5) {
+		t.Fatal("init and segment 4 should be ready, segment 5 not")
+	}
+	exited := &mediaJob{dir: t.TempDir(), ext: ".m4s", done: make(chan struct{})}
+	exited.finish()
+	_ = os.WriteFile(filepath.Join(exited.dir, "init.mp4"), []byte("ftyp"), 0o600)
+	if !exited.ready(-1) {
+		t.Fatal("a finished encoder's non-empty init is ready")
 	}
 }
