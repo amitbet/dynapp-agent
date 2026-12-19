@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -23,6 +24,10 @@ const (
 	wsPingInterval   = 30 * time.Second
 	wsWriteTimeout   = 30 * time.Second
 	wsSendQueue      = 256
+	// Queued, not yet written text: per connection (a slow client beyond
+	// it is closed) and per server (sends beyond it are refused).
+	wsConnQueueBytes   = 4 << 20
+	wsServerQueueBytes = 32 << 20
 )
 
 type wsConn struct {
@@ -32,12 +37,15 @@ type wsConn struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	once   sync.Once
+	hub    *wsHub
+	queued atomic.Int64
 }
 
 type wsHub struct {
 	mu     sync.Mutex
 	conns  map[string]*wsConn
 	closed bool
+	queued atomic.Int64
 }
 
 func newWSHub() *wsHub { return &wsHub{conns: map[string]*wsConn{}} }
@@ -108,11 +116,15 @@ func (h *wsHub) closeConns() {
 func (c *wsConn) close(code websocket.StatusCode) {
 	c.once.Do(func() {
 		c.cancel()
-		go func() { _ = c.conn.Close(code, "") }()
+		if c.conn != nil {
+			go func() { _ = c.conn.Close(code, "") }()
+		}
 	})
 }
 
 // enqueue queues a text frame without blocking the caller (a guest call).
+// A connection whose queue passes its byte budget is closed (1008); a
+// frame that would pass the server's budget is refused.
 func (c *wsConn) enqueue(text string) error {
 	if len(text) > maxWSFrame {
 		return invalid("a WebSocket frame may be at most %d bytes", maxWSFrame)
@@ -125,11 +137,29 @@ func (c *wsConn) enqueue(text string) error {
 		return &hostError{Code: "NotFound", Message: "the connection is closed"}
 	default:
 	}
+	size := int64(len(text))
+	if c.queued.Load()+size > wsConnQueueBytes {
+		c.close(websocket.StatusPolicyViolation)
+		return &hostError{Code: "Busy", Message: "the client is not reading; the connection was closed"}
+	}
+	if c.hub != nil && c.hub.queued.Add(size) > wsServerQueueBytes {
+		c.hub.queued.Add(-size)
+		return &hostError{Code: "Busy", Message: "too much WebSocket data is queued"}
+	}
+	c.queued.Add(size)
 	select {
 	case c.send <- text:
 		return nil
 	default:
+		c.dequeued(size)
 		return &hostError{Code: "Busy", Message: "the connection's send queue is full"}
+	}
+}
+
+func (c *wsConn) dequeued(size int64) {
+	c.queued.Add(-size)
+	if c.hub != nil {
+		c.hub.queued.Add(-size)
 	}
 }
 
@@ -190,7 +220,9 @@ type wsReply struct {
 }
 
 // serveWebSocket runs one connection on a declared path.
-func (s *server) serveWebSocket(w http.ResponseWriter, r *http.Request, request, ctx map[string]any) {
+// The handshake and origin were checked by checkWebSocketHandshake;
+// release ends the request's admission once the guest answered open.
+func (s *server) serveWebSocket(w http.ResponseWriter, r *http.Request, request, ctx map[string]any, release func()) {
 	s.mu.Lock()
 	host, handler := s.host, s.wsHandler
 	s.mu.Unlock()
@@ -211,6 +243,7 @@ func (s *server) serveWebSocket(w http.ResponseWriter, r *http.Request, request,
 		}
 	}()
 	raw, err := s.call("ws", map[string]any{"event": "open", "connId": id, "req": request, "ctx": ctx})
+	release()
 	var reply wsReply
 	if err != nil || json.Unmarshal(raw, &reply) != nil || !reply.Accept {
 		if err != nil {
@@ -227,7 +260,7 @@ func (s *server) serveWebSocket(w http.ResponseWriter, r *http.Request, request,
 	}
 	conn.SetReadLimit(maxWSFrame)
 	connCtx, cancel := context.WithCancel(context.Background())
-	c := &wsConn{id: id, conn: conn, send: make(chan string, wsSendQueue), ctx: connCtx, cancel: cancel}
+	c := &wsConn{id: id, conn: conn, send: make(chan string, wsSendQueue), ctx: connCtx, cancel: cancel, hub: hub}
 	if !hub.attach(c) {
 		cancel()
 		_ = conn.Close(websocket.StatusGoingAway, "")
@@ -241,6 +274,14 @@ func (s *server) serveWebSocket(w http.ResponseWriter, r *http.Request, request,
 	s.wsReader(c)
 	hub.remove(id)
 	c.close(websocket.StatusNormalClosure)
+	for drained := false; !drained; {
+		select {
+		case text := <-c.send:
+			c.dequeued(int64(len(text)))
+		default:
+			drained = true
+		}
+	}
 	s.wsClosed(id)
 }
 
@@ -280,6 +321,17 @@ func (s *server) wsReader(c *wsConn) {
 func (s *server) wsWriter(c *wsConn) {
 	ticker := time.NewTicker(wsPingInterval)
 	defer ticker.Stop()
+	defer func() {
+		// Give back the budget of frames that will never be written.
+		for {
+			select {
+			case text := <-c.send:
+				c.dequeued(int64(len(text)))
+			default:
+				return
+			}
+		}
+	}()
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -288,6 +340,7 @@ func (s *server) wsWriter(c *wsConn) {
 			ctx, cancel := context.WithTimeout(c.ctx, wsWriteTimeout)
 			err := c.conn.Write(ctx, websocket.MessageText, []byte(text))
 			cancel()
+			c.dequeued(int64(len(text)))
 			if err != nil {
 				c.close(websocket.StatusGoingAway)
 				return

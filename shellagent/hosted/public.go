@@ -1,10 +1,12 @@
 package hosted
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -25,10 +27,11 @@ const publicRescanInterval = 15 * time.Second
 // publicListener serves one handler on loopback and, with lan, on every
 // LAN address the agent serves (one socket per address, rescanned).
 type publicListener struct {
-	port   int
-	server *http.Server
-	lan    func() []net.IP
-	log    *serverLog
+	port      int
+	admission *publicAdmission
+	server    *http.Server
+	lan       func() []net.IP
+	log       *serverLog
 
 	mu        sync.Mutex
 	listeners map[string]net.Listener
@@ -82,7 +85,9 @@ func (p *publicListener) syncLAN() {
 			p.log.Addf("warn", "public listener could not bind %s:%d: %v", ip, p.port, err)
 			continue
 		}
-		p.serve(key, listener)
+		// Closing a LAN socket (the address went away or LAN access was
+		// turned off) also ends the connections it accepted.
+		p.serve(key, &trackedListener{Listener: listener, conns: map[*trackedConn]struct{}{}})
 	}
 }
 
@@ -177,8 +182,8 @@ func (s *server) startPublic(pkg *Package) error {
 			return fmt.Errorf("public port %d is not available: %w", port, err)
 		}
 	}
-	public := &publicListener{port: port, log: s.log, listeners: map[string]net.Listener{},
-		server: &http.Server{Handler: s.publicHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}}
+	public := &publicListener{port: port, log: s.log, listeners: map[string]net.Listener{}, admission: newPublicAdmission(),
+		server: &http.Server{Handler: s.publicHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: publicHeaderBytes}}
 	public.serve("loopback", loopback)
 	if spec.LAN && s.m.opts.LANAddresses != nil {
 		public.lan = s.m.opts.LANAddresses
@@ -210,39 +215,164 @@ func (s *server) publicHandler() http.Handler {
 // publicIdentity checks an optional DynApp bearer token. ok reports
 // whether the Authorization header carried a DynApp server token (valid or
 // not); such a header is never passed to the guest.
-func publicIdentity(kit *serverkit.Kit, r *http.Request) (identity *serverkit.Identity, dynapp bool) {
-	token, present := serverkit.BearerToken(r)
-	if !present || !serverkit.ServerScoped(token) {
-		return nil, false
+// errAmbiguousAuthorization rejects requests that carry a DynApp bearer
+// together with other Authorization values: the token must never reach
+// the guest, and which credential wins would be ambiguous.
+var errAmbiguousAuthorization = errors.New("send one Authorization header")
+
+// publicIdentity checks an optional DynApp bearer token. dynapp reports
+// whether any Authorization value carried a DynApp server token (valid or
+// not); the caller removes the header so it never reaches the guest.
+func publicIdentity(kit *serverkit.Kit, r *http.Request) (identity *serverkit.Identity, dynapp bool, err error) {
+	values := r.Header.Values("Authorization")
+	var tokens []string
+	pieces := 0
+	for _, value := range values {
+		for _, piece := range strings.Split(value, ",") {
+			piece = strings.TrimSpace(piece)
+			if piece == "" {
+				continue
+			}
+			pieces++
+			if len(piece) > 7 && strings.EqualFold(piece[:7], "Bearer ") {
+				if token := strings.TrimSpace(piece[7:]); serverkit.ServerScoped(token) {
+					tokens = append(tokens, token)
+				}
+			}
+		}
 	}
-	verified, err := kit.VerifyToken(token)
-	if err != nil {
-		return nil, true
+	if len(tokens) == 0 {
+		return nil, false, nil
 	}
-	return &verified, true
+	if len(tokens) > 1 || pieces > 1 {
+		return nil, true, errAmbiguousAuthorization
+	}
+	verified, verifyErr := kit.VerifyToken(tokens[0])
+	if verifyErr != nil {
+		return nil, true, nil
+	}
+	return &verified, true, nil
+}
+
+// Public admission control: the sandbox serializes calls, so requests
+// waiting for it hold their bodies in memory. Bound both.
+const (
+	maxPublicInFlight  = 16
+	maxPublicBodyBytes = 64 << 20
+	publicBodyTimeout  = 60 * time.Second
+	publicHeaderBytes  = 64 << 10
+)
+
+type publicAdmission struct {
+	slots chan struct{}
+	mu    sync.Mutex
+	bytes int64
+}
+
+func newPublicAdmission() *publicAdmission {
+	return &publicAdmission{slots: make(chan struct{}, maxPublicInFlight)}
+}
+
+// admit reserves a slot and body bytes; release returns them (idempotent).
+func (a *publicAdmission) admit(r *http.Request) (release func(), status int) {
+	size := r.ContentLength
+	if size > maxRequestBody {
+		return nil, http.StatusRequestEntityTooLarge
+	}
+	if size < 0 {
+		size = maxRequestBody
+	}
+	select {
+	case a.slots <- struct{}{}:
+	default:
+		return nil, http.StatusServiceUnavailable
+	}
+	a.mu.Lock()
+	if a.bytes+size > maxPublicBodyBytes {
+		a.mu.Unlock()
+		<-a.slots
+		return nil, http.StatusServiceUnavailable
+	}
+	a.bytes += size
+	a.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			a.bytes -= size
+			a.mu.Unlock()
+			<-a.slots
+		})
+	}, 0
 }
 
 func (s *server) servePublic(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	pkg, kit, host := s.pkg, s.kit, s.host
+	pkg, kit, host, public := s.pkg, s.kit, s.host, s.public
 	s.mu.Unlock()
-	if pkg == nil || kit == nil || host == nil {
+	if pkg == nil || kit == nil || host == nil || public == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the server is not running"})
 		return
 	}
-	identity, dynapp := publicIdentity(kit, r)
+	identity, dynapp, err := publicIdentity(kit, r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if dynapp {
 		r.Header.Del("Authorization")
-	}
-	if pkg.Server.webSocketPath(r.URL.Path) && isWebSocketUpgrade(r) {
-		request := s.publicRequest(r, nil)
-		s.serveWebSocket(w, r, request, s.callContext(identity, true, randomID()))
-		return
 	}
 	if host.assets.serveMount(w, r) {
 		return
 	}
-	s.serveCall(w, r, identity, true)
+	webSocket := pkg.Server.webSocketPath(r.URL.Path) && isWebSocketUpgrade(r)
+	if webSocket {
+		if err := checkWebSocketHandshake(r); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	release, status := public.admission.admit(r)
+	if release == nil {
+		if status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "1")
+		}
+		writeJSON(w, status, map[string]string{"error": "the server is busy"})
+		return
+	}
+	defer release()
+	if webSocket {
+		s.serveWebSocket(w, r, s.publicRequest(r, nil), s.callContext(identity, true, randomID()), release)
+		return
+	}
+	// Bound the time a client may take to send its body.
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(publicBodyTimeout))
+	s.serveCallWith(w, r, identity, true, func() {
+		_ = controller.SetReadDeadline(time.Time{})
+		release()
+	})
+}
+
+// checkWebSocketHandshake validates the upgrade and the origin before the
+// guest sees the connection: a browser Origin must match the host.
+func checkWebSocketHandshake(r *http.Request) error {
+	if r.Header.Get("Sec-WebSocket-Version") != "13" {
+		return errors.New("unsupported WebSocket version")
+	}
+	key, err := base64.StdEncoding.DecodeString(r.Header.Get("Sec-WebSocket-Key"))
+	if err != nil || len(key) != 16 {
+		return errors.New("invalid WebSocket key")
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return nil
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || !strings.EqualFold(parsed.Host, r.Host) {
+		return errors.New("the WebSocket origin does not match the host")
+	}
+	return nil
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {
@@ -258,4 +388,70 @@ func headerHasToken(header http.Header, name, token string) bool {
 		}
 	}
 	return false
+}
+
+// trackedListener closes the connections it accepted when it is closed,
+// so revoking an address revokes established clients too (WebSockets
+// and keep-alive connections included).
+type trackedListener struct {
+	net.Listener
+	mu     sync.Mutex
+	conns  map[*trackedConn]struct{}
+	closed bool
+}
+
+type trackedConn struct {
+	net.Conn
+	owner *trackedListener
+	once  sync.Once
+}
+
+func (l *trackedListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	tracked := &trackedConn{Conn: conn, owner: l}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	l.conns[tracked] = struct{}{}
+	l.mu.Unlock()
+	return tracked, nil
+}
+
+func (l *trackedListener) Close() error {
+	err := l.Listener.Close()
+	l.mu.Lock()
+	l.closed = true
+	conns := make([]*trackedConn, 0, len(l.conns))
+	for conn := range l.conns {
+		conns = append(conns, conn)
+	}
+	l.mu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	return err
+}
+
+// open counts the connections still open (tests).
+func (l *trackedListener) open() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.conns)
+}
+
+func (c *trackedConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		c.owner.mu.Lock()
+		delete(c.owner.conns, c)
+		c.owner.mu.Unlock()
+	})
+	return err
 }

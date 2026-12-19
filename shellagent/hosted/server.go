@@ -742,6 +742,16 @@ func (s *server) callContext(identity *serverkit.Identity, public bool, requestI
 }
 
 func (s *server) serveCall(w http.ResponseWriter, r *http.Request, identity *serverkit.Identity, public bool) {
+	s.serveCallWith(w, r, identity, public, nil)
+}
+
+// serveCallWith runs afterCall once the body is read and the guest has
+// answered, before a streamed body starts (public admission control).
+func (s *server) serveCallWith(w http.ResponseWriter, r *http.Request, identity *serverkit.Identity, public bool, afterCall func()) {
+	if afterCall == nil {
+		afterCall = func() {}
+	}
+	defer afterCall()
 	s.requests.Add(1)
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
 	if err != nil {
@@ -753,6 +763,8 @@ func (s *server) serveCall(w http.ResponseWriter, r *http.Request, identity *ser
 	requestID := randomID()
 	ctx := s.callContext(identity, public, requestID)
 	raw, err := s.call("handle", map[string]any{"req": request, "ctx": ctx})
+	request, body = nil, nil
+	afterCall()
 	if err != nil {
 		s.errors.Add(1)
 		var jsErr *JSError

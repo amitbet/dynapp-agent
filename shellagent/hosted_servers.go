@@ -82,9 +82,12 @@ func (s *Server) hostedServers() *hosted.Manager {
 // the agent's LAN listener uses, and none unless LAN mode is on.
 func (s *Server) hostedLANAddresses() []net.IP {
 	s.mu.Lock()
-	mode, address := s.Config.ListenerMode, s.Config.LANAddress
+	mode, address, running := s.Config.ListenerMode, s.Config.LANAddress, s.lanClose != nil
 	s.mu.Unlock()
-	if mode != ListenerLAN {
+	// Exposure follows the agent's actual LAN listener, not just the
+	// setting: a listener that failed to start or was stopped exposes
+	// nothing.
+	if mode != ListenerLAN || !running {
 		return nil
 	}
 	host, _, err := net.SplitHostPort(address)

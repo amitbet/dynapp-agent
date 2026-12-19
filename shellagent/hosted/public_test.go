@@ -19,8 +19,13 @@ import (
 )
 
 const publicSource = `
+let opens = 0;
 globalThis.server = {
   handle(req, ctx) {
+    if (req.path === "/opens") return { json: { opens } };
+    if (req.path === "/spin") { while (true) {} }
+    if (req.path === "/status") return { status: 203, headers: { "Content-Type": "video/x-custom" }, file: { path: req.query.p } };
+    if (req.path === "/asset-type") return { headers: { "Content-Type": "text/plain" }, asset: { archive: "web.zip", path: "app.js" } };
     if (req.path === "/echo") return { json: { user: ctx.user, public: !!ctx.public, auth: req.headers.authorization || null,
       cookie: req.headers.cookie || null, queryAll: req.queryAll || null, scheme: req.scheme || null, host: req.host || null, remote: !!req.remoteAddr } };
     if (req.path === "/file") return { file: { path: req.query.p, download: req.query.d || "" }, headers: { "Cache-Control": "max-age=60" } };
@@ -34,6 +39,7 @@ globalThis.server = {
     return { status: 404, json: { error: "not found" } };
   },
   websocket(event) {
+    if (event.event === "open") opens++;
     if (event.event === "open") return { accept: event.req.query.deny !== "1", send: ["hello " + event.connId.length] };
     if (event.event === "message") return { send: ["echo:" + event.text] };
     return null;
@@ -278,6 +284,66 @@ func TestPublicListener(t *testing.T) {
 		t.Fatalf("plain GET on a WebSocket path = %d", response.StatusCode)
 	}
 
+	// Finding 17: a guest status and Content-Type win; no Range then.
+	response, body = get(t, public+"/status?p="+movie, map[string]string{"Range": "bytes=0-1"})
+	if response.StatusCode != 203 || string(body) != "abcdefghijklmnopqrstuvwxyz" || response.Header.Get("Content-Type") != "video/x-custom" || response.Header.Get("Accept-Ranges") != "" {
+		t.Fatalf("guest status %d %q %v", response.StatusCode, body, response.Header)
+	}
+	if response, _ := get(t, public+"/asset-type", nil); response.Header.Get("Content-Type") != "text/plain" {
+		t.Fatalf("asset Content-Type %q", response.Header.Get("Content-Type"))
+	}
+
+	// Finding 11: a DynApp bearer next to another credential is refused.
+	request, _ := http.NewRequest("GET", public+"/echo", nil)
+	request.Header.Add("Authorization", "MediaBrowser Token=abc")
+	request.Header.Add("Authorization", "Bearer "+token)
+	if response, err := http.DefaultClient.Do(request); err != nil || response.StatusCode != 400 {
+		t.Fatalf("two Authorization headers: %v %v", response, err)
+	}
+	if response, body := get(t, public+"/echo", map[string]string{"Authorization": "Bearer " + token + ", MediaBrowser Token=abc"}); response.StatusCode != 400 || strings.Contains(string(body), token) {
+		t.Fatalf("combined Authorization: %d %s", response.StatusCode, body)
+	}
+
+	// Finding 12: origin and handshake are checked before the guest runs.
+	_, body = get(t, public+"/opens", nil)
+	before := string(body)
+	if _, response, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"https://evil.example"}}}); err == nil || response == nil || response.StatusCode != 403 {
+		t.Fatalf("cross-origin WebSocket: %v %v", response, err)
+	}
+	badVersion, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/socket", entry.PublicPort), nil)
+	for name, value := range map[string]string{"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "8", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="} {
+		badVersion.Header.Set(name, value)
+	}
+	if response, err := http.DefaultClient.Do(badVersion); err != nil || response.StatusCode != 403 {
+		t.Fatalf("bad WebSocket version: %v %v", response, err)
+	}
+	if _, body := get(t, public+"/opens", nil); string(body) != before {
+		t.Fatalf("the guest saw a refused handshake: %s -> %s", before, body)
+	}
+
+	// Finding 6: oversized bodies are refused before reading.
+	big, _ := http.NewRequest("POST", public+"/echo", strings.NewReader("x"))
+	big.ContentLength = 20 << 20
+	big.Body = io.NopCloser(io.LimitReader(neverEnding('x'), 20<<20))
+	if response, err := http.DefaultClient.Do(big); err == nil && response.StatusCode != 413 {
+		t.Fatalf("20 MiB body = %d", response.StatusCode)
+	}
+
+	// Finding 16: a runtime restart closes WebSockets.
+	restartConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := restartConn.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if response, _ := get(t, public+"/spin", nil); response.StatusCode != 504 {
+		t.Fatalf("spin = %d", response.StatusCode)
+	}
+	if _, _, err := restartConn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusGoingAway {
+		t.Fatalf("after a restart the WebSocket got %v", err)
+	}
+
 	info := m.RuntimeInfo()
 	for _, name := range []string{"http.public", "fs.read", "media.tools", "media.transcode", "body.stream", "ws"} {
 		found := false
@@ -332,5 +398,136 @@ func TestAssetsFromContentRoute(t *testing.T) {
 	dyner.files = map[string][]byte{"web.zip": []byte("not a zip")}
 	if _, err := m.Update(context.Background(), "acme/notes-server"); err == nil || !strings.Contains(err.Error(), "zip") {
 		t.Fatalf("update with a broken archive: %v", err)
+	}
+}
+
+type neverEnding byte
+
+func (b neverEnding) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(b)
+	}
+	return len(p), nil
+}
+
+func TestPublicAdmission(t *testing.T) {
+	a := newPublicAdmission()
+	request := func(size int64) *http.Request {
+		r, _ := http.NewRequest("POST", "/", nil)
+		r.ContentLength = size
+		return r
+	}
+	if release, status := a.admit(request(maxRequestBody + 1)); release != nil || status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized: %d", status)
+	}
+	var releases []func()
+	for i := 0; i < 4; i++ {
+		release, status := a.admit(request(maxRequestBody))
+		if release == nil {
+			t.Fatalf("request %d refused: %d", i, status)
+		}
+		releases = append(releases, release)
+	}
+	if release, status := a.admit(request(1)); release != nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("body budget not enforced: %d", status)
+	}
+	for _, release := range releases {
+		release()
+		release() // idempotent
+	}
+	releases = nil
+	for i := 0; i < maxPublicInFlight; i++ {
+		release, _ := a.admit(request(0))
+		if release == nil {
+			t.Fatalf("slot %d refused", i)
+		}
+		releases = append(releases, release)
+	}
+	if release, status := a.admit(request(0)); release != nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("in-flight bound not enforced: %d", status)
+	}
+	for _, release := range releases {
+		release()
+	}
+	if release, _ := a.admit(request(-1)); release == nil {
+		t.Fatal("slots were not returned")
+	}
+}
+
+func TestWebSocketQueueBudgets(t *testing.T) {
+	hub := newWSHub()
+	newConn := func() *wsConn {
+		ctx, cancel := context.WithCancel(context.Background())
+		return &wsConn{id: randomID(), send: make(chan string, wsSendQueue), ctx: ctx, cancel: cancel, hub: hub}
+	}
+	frame := strings.Repeat("x", maxWSFrame)
+	slow := newConn()
+	for i := 0; i < 4; i++ {
+		if err := slow.enqueue(frame); err != nil {
+			t.Fatalf("frame %d: %v", i, err)
+		}
+	}
+	if err := slow.enqueue("more"); err == nil || slow.ctx.Err() == nil {
+		t.Fatalf("a client past its budget must be closed: %v", err)
+	}
+	var conns []*wsConn
+	total := 0
+	for i := 0; i < 64 && total < wsServerQueueBytes+wsConnQueueBytes; i++ {
+		c := newConn()
+		conns = append(conns, c)
+		for j := 0; j < 3; j++ {
+			if err := c.enqueue(frame); err != nil {
+				if hub.queued.Load() > wsServerQueueBytes {
+					t.Fatalf("server budget exceeded: %d", hub.queued.Load())
+				}
+				goto done
+			}
+			total += len(frame)
+		}
+	}
+	t.Fatal("the server budget never applied")
+done:
+	if hub.queued.Load() > wsServerQueueBytes {
+		t.Fatalf("queued %d", hub.queued.Load())
+	}
+	for _, c := range append(conns, slow) {
+		for len(c.send) > 0 {
+			c.dequeued(int64(len(<-c.send)))
+		}
+	}
+	if hub.queued.Load() != 0 {
+		t.Fatalf("budget leaked: %d", hub.queued.Load())
+	}
+}
+
+func TestTrackedListenerClosesConnections(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := &trackedListener{Listener: inner, conns: map[*trackedConn]struct{}{}}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	client, err := net.Dial("tcp", inner.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	<-accepted
+	if listener.open() != 1 {
+		t.Fatalf("open = %d", listener.open())
+	}
+	_ = listener.Close()
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil || strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("the established connection survived revocation: %v", err)
+	}
+	if listener.open() != 0 {
+		t.Fatalf("open after close = %d", listener.open())
 	}
 }
