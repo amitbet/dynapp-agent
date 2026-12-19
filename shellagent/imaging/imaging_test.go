@@ -135,7 +135,16 @@ func TestResizeGo(t *testing.T) {
 // Homebrew install. Production code only loads the copy beside the agent.
 func testTurboJPEG(t testing.TB) *turboJPEG {
 	t.Helper()
-	candidates := []string{os.Getenv("DYNAPP_TURBOJPEG")}
+	// CI points DYNAPP_TURBOJPEG at the library the release ships: it must
+	// load, not skip.
+	if path := os.Getenv("DYNAPP_TURBOJPEG"); path != "" {
+		lib, err := loadTurboJPEG(path)
+		if err != nil || lib == nil {
+			t.Fatalf("DYNAPP_TURBOJPEG=%s does not load: %v", path, err)
+		}
+		return lib
+	}
+	candidates := []string{}
 	if runtime.GOOS == "darwin" {
 		candidates = append(candidates, "/opt/homebrew/opt/jpeg-turbo/lib/libturbojpeg.dylib", "/usr/local/opt/jpeg-turbo/lib/libturbojpeg.dylib")
 	}

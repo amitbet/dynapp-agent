@@ -14,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/amitbet/dynapp-agent/shellagent"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
@@ -80,6 +81,9 @@ func runInstallUser(nativeApps bool) error {
 		if err := copyExecutable(source, target); err != nil {
 			return fmt.Errorf("install %s: %w", target, err)
 		}
+		if err := copyCompanionFiles(filepath.Dir(source), dir); err != nil {
+			return fmt.Errorf("install the TurboJPEG library: %w", err)
+		}
 	}
 	if err := setUserRegistry(target, dir, nativeApps); err != nil {
 		return err
@@ -141,6 +145,46 @@ func copyExecutable(source, target string) error {
 		_ = os.Rename(target, target+fmt.Sprintf(".old-%d", os.Getpid()))
 	}
 	return os.Rename(staged, target)
+}
+
+// copyCompanionFiles installs what the release zip carries beside the agent:
+// turbojpeg.dll (loaded only from beside the executable), its licenses and
+// the notices. A bare downloaded .exe has none of them; nothing is copied.
+func copyCompanionFiles(sourceDir, targetDir string) error {
+	if name := shellagent.CompanionLibraryName(); name != "" {
+		library := filepath.Join(sourceDir, name)
+		if info, err := os.Stat(library); err == nil && info.Mode().IsRegular() {
+			if err := copyExecutable(library, filepath.Join(targetDir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	if info, err := os.Stat(filepath.Join(sourceDir, "THIRD-PARTY-NOTICES.md")); err == nil && info.Mode().IsRegular() {
+		if err := copyFile(filepath.Join(sourceDir, "THIRD-PARTY-NOTICES.md"), filepath.Join(targetDir, "THIRD-PARTY-NOTICES.md"), 0o644); err != nil {
+			return err
+		}
+	}
+	licenses := filepath.Join(sourceDir, "licenses")
+	if info, err := os.Stat(licenses); err != nil || !info.IsDir() {
+		return nil
+	}
+	return filepath.WalkDir(licenses, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(sourceDir, path)
+		if err != nil {
+			return err
+		}
+		destination := filepath.Join(targetDir, relative)
+		if entry.IsDir() {
+			return os.MkdirAll(destination, 0o755)
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		return copyFile(path, destination, 0o644)
+	})
 }
 
 // setUserRegistry adds the sign-in start, the user PATH entry, and the

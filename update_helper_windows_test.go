@@ -168,6 +168,26 @@ func TestWindowsSelfUpdateServiceRecovery(t *testing.T) {
 	}
 }
 
+func TestWindowsSelfUpdateServiceRecoveryInstallsLibrary(t *testing.T) {
+	executable, staged := companionFixture(t, true)
+	library := companionLibraryTarget(executable)
+	previousExit := osExit
+	t.Cleanup(func() { osExit = previousExit })
+	exitCode := -1
+	osExit = func(code int) {
+		exitCode = code
+		assertFile(t, executable, "new agent")
+		assertFile(t, library, "new library")
+	}
+	p := &program{server: &shellagent.Server{}, serviceMode: true}
+	if err := p.replaceInPlaceAndRestart(staged, executable, "0.1.5"); err != nil {
+		t.Fatal(err)
+	}
+	if exitCode != 1 {
+		t.Fatalf("service recovery exit code = %d, want 1", exitCode)
+	}
+}
+
 func waitForTestAgent(ctx context.Context, address string) error {
 	client := &http.Client{Timeout: 200 * time.Millisecond}
 	for {

@@ -139,7 +139,7 @@ func TestRunUpdateHelperStopsServiceBeforeReplace(t *testing.T) {
 		startUpdated = previousStart
 	})
 	t.Setenv("DYNAPP_UPDATE_SERVICE", "1")
-	if err := runUpdateHelper(source, target, deadPID(t)); err != nil {
+	if err := runUpdateHelper(source, "", target, deadPID(t)); err != nil {
 		t.Fatal(err)
 	}
 	if !stopped || !started {
@@ -163,7 +163,7 @@ func TestRunUpdateHelperKeepsInstallIfRestartFails(t *testing.T) {
 	previous := startUpdated
 	startUpdated = func(string) error { return errors.New("service already loaded") }
 	t.Cleanup(func() { startUpdated = previous })
-	if err := runUpdateHelper(source, target, deadPID(t)); err != nil {
+	if err := runUpdateHelper(source, "", target, deadPID(t)); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(target)
@@ -199,7 +199,7 @@ func TestRunUpdateHelperDoesNotStopWhenNotAService(t *testing.T) {
 		startUpdated = previousStart
 	})
 	t.Setenv("DYNAPP_UPDATE_SERVICE", "")
-	if err := runUpdateHelper(source, target, deadPID(t)); err != nil {
+	if err := runUpdateHelper(source, "", target, deadPID(t)); err != nil {
 		t.Fatal(err)
 	}
 }

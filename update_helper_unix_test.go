@@ -93,3 +93,42 @@ func TestUnixSelfUpdateRestoresBinaryIfExecFails(t *testing.T) {
 		t.Fatalf("exit code = %d, want 1", exitCode)
 	}
 }
+
+func TestUnixSelfUpdateInstallsLibraryAndRestoresBothIfExecFails(t *testing.T) {
+	executable, staged := companionFixture(t, true)
+	library := companionLibraryTarget(executable)
+	previousExec, previousExit := execve, osExit
+	t.Cleanup(func() {
+		execve = previousExec
+		osExit = previousExit
+	})
+	osExit = func(int) {}
+	execve = func(string, []string, []string) error {
+		assertFile(t, executable, "new agent")
+		assertFile(t, library, "new library")
+		return os.ErrPermission
+	}
+	p := &program{server: &shellagent.Server{}}
+	if err := p.execInstalledUpdate(staged, executable, "0.1.5"); err == nil {
+		t.Fatal("expected exec failure")
+	}
+	assertFile(t, executable, "old agent")
+	assertFile(t, library, "old library")
+}
+
+func TestUnixSelfUpdateInstallsLibraryWithBinary(t *testing.T) {
+	executable, staged := companionFixture(t, false)
+	previousExec, previousExit := execve, osExit
+	t.Cleanup(func() {
+		execve = previousExec
+		osExit = previousExit
+	})
+	osExit = func(int) {}
+	execve = func(string, []string, []string) error { return nil }
+	p := &program{server: &shellagent.Server{}}
+	if err := p.execInstalledUpdate(staged, executable, "0.1.5"); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, executable, "new agent")
+	assertFile(t, companionLibraryTarget(executable), "new library")
+}

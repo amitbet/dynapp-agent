@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/amitbet/dynapp-agent/shellagent"
+	"github.com/amitbet/dynapp-agent/shellagent/hosted"
 	"github.com/kardianos/service"
 )
 
@@ -153,14 +154,24 @@ func main() {
 	updateHelper := flag.Bool("update-helper", false, "run the private self-update helper")
 	updateSource := flag.String("update-source", "", "downloaded binary for the self-update helper")
 	updateTarget := flag.String("update-target", "", "installed binary for the self-update helper")
+	updateLibrary := flag.String("update-library-source", "", "prepared companion library for the self-update helper")
 	updateParent := flag.Int("update-parent", 0, "old agent PID for the self-update helper")
 	printVersion := flag.Bool("version", false, "print version and exit")
+	printRuntimeInfo := flag.Bool("runtime-info", false, "print the hosted-server runtime info (JSON) and exit")
 	background := flag.Bool("background", false, "run without a console window (per-user agent started at sign-in)")
 	updateNow := flag.Bool("update", false, "ask the running agent to update to the latest release now, and wait for it")
 	updateForce := flag.Bool("force", false, "with --update: close active bridges instead of waiting for them")
 	flag.Parse()
 	if *printVersion {
 		fmt.Println(shellagent.AgentVersion)
+		return
+	}
+	if *printRuntimeInfo {
+		// Release checks read imageDecoder here to prove the bundled
+		// libturbojpeg loads from beside this executable.
+		info := hosted.NewManager(hosted.Options{AgentVersion: shellagent.AgentVersion}).RuntimeInfo()
+		data, _ := json.Marshal(info)
+		fmt.Println(string(data))
 		return
 	}
 	if *updateNow || (flag.NArg() >= 1 && flag.Arg(0) == "update") {
@@ -239,7 +250,7 @@ func main() {
 		return
 	}
 	if *updateHelper {
-		if err := runUpdateHelper(*updateSource, *updateTarget, *updateParent); err != nil {
+		if err := runUpdateHelper(*updateSource, *updateLibrary, *updateTarget, *updateParent); err != nil {
 			log.Fatal(err)
 		}
 		return

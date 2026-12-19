@@ -50,14 +50,22 @@ func (p *program) execInstalledUpdate(downloadedPath, executable, version string
 	if err != nil {
 		return err
 	}
+	preparedLibrary, err := prepareLibraryReplacement(downloadedPath, executable)
+	if err != nil {
+		_ = os.Remove(preparedPath)
+		return err
+	}
 	log.Printf("DynApp Shell agent: applying release %s", version)
 	shutdownContext, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := p.server.Shutdown(shutdownContext); err != nil {
 		_ = os.Remove(preparedPath)
+		if preparedLibrary != "" {
+			_ = os.Remove(preparedLibrary)
+		}
 		return fmt.Errorf("stop agent for update: %w", err)
 	}
-	backup, err := replaceExecutable(preparedPath, executable)
+	backup, err := replaceInstallation(preparedPath, preparedLibrary, executable)
 	if err != nil {
 		log.Printf("DynApp Shell agent: installing update %s failed: %v", version, err)
 		osExit(1)
@@ -65,16 +73,14 @@ func (p *program) execInstalledUpdate(downloadedPath, executable, version string
 	}
 	argv := append([]string{executable}, os.Args[1:]...)
 	if err := execve(executable, argv, os.Environ()); err != nil {
-		if restoreErr := os.Rename(backup, executable); restoreErr != nil {
+		if restoreErr := restorePreviousInstallation(backup, executable); restoreErr != nil {
 			log.Printf("DynApp Shell agent: could not restore previous agent: %v", restoreErr)
-		} else {
-			_ = os.Remove(backup)
 		}
 		log.Printf("DynApp Shell agent: exec of update %s failed: %v", version, err)
 		osExit(1)
 		return err
 	}
-	_ = os.Remove(backup)
+	backup.discard()
 	return nil
 }
 

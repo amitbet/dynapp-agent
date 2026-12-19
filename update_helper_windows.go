@@ -55,14 +55,23 @@ func (p *program) replaceInPlaceAndRestart(downloadedPath, executable, version s
 	if err != nil {
 		return err
 	}
+	preparedLibrary, err := prepareLibraryReplacement(downloadedPath, executable)
+	if err != nil {
+		_ = os.Remove(preparedPath)
+		return err
+	}
 	log.Printf("DynApp Shell agent: applying release %s in place", version)
 	shutdownContext, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := p.server.Shutdown(shutdownContext); err != nil {
 		_ = os.Remove(preparedPath)
+		if preparedLibrary != "" {
+			_ = os.Remove(preparedLibrary)
+		}
 		return fmt.Errorf("stop agent for update: %w", err)
 	}
-	backup, err := replaceExecutable(preparedPath, executable)
+	// Windows allows renaming a loaded turbojpeg.dll as it does the .exe.
+	backup, err := replaceInstallation(preparedPath, preparedLibrary, executable)
 	if err != nil {
 		// The listener is closed; exit so the service restarts the old binary.
 		log.Printf("DynApp Shell agent: installing update %s failed: %v", version, err)
@@ -101,7 +110,7 @@ func (p *program) replaceInPlaceAndRestart(downloadedPath, executable, version s
 	// The new binary may have cleared the attempt record before it failed;
 	// keep the next hourly check from installing the same release again.
 	p.server.RecordUpdateAttempt(version)
-	if restoreErr := restorePreviousExecutable(backup, executable); restoreErr != nil {
+	if restoreErr := restorePreviousInstallation(backup, executable); restoreErr != nil {
 		log.Printf("DynApp Shell agent: %v", restoreErr)
 	} else if startErr := startDetached(executable, os.Args[1:]); startErr != nil {
 		log.Printf("DynApp Shell agent: starting the previous agent failed: %v", startErr)

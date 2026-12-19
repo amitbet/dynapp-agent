@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/amitbet/dynapp-agent/shellagent/imaging"
 )
 
 // releaseSigningPublicKeyPEM is the Ed25519 public key that verifies detached
@@ -79,7 +81,42 @@ const (
 	DefaultMaxBridgeUpdateDelay = 2 * time.Hour
 	bridgeUpdatePollInterval    = 50 * time.Millisecond
 	maxAgentBinaryBytes         = 256 * 1024 * 1024
+	maxCompanionLibraryBytes    = 64 * 1024 * 1024
 )
+
+// companionLibraryName is the TurboJPEG library a release ships beside the
+// agent (shellagent/imaging loads it only from there), or "" where the
+// platform has none. A variable so tests can use one on every platform.
+var companionLibraryName = imaging.TurboJPEGLibraryName
+
+// verifyDownloadedLibrary checks the platform signature of a staged
+// companion library (codesign on macOS). Replaceable in tests.
+var verifyDownloadedLibrary = verifyDownloadedLibrarySignature
+
+// CompanionLibraryName is the file name of the library that ships beside the
+// agent executable, or "" when this platform ships none.
+func CompanionLibraryName() string { return companionLibraryName() }
+
+// companionLibraryAssetName is the release asset of the library that ships
+// with binaryAsset: dynapp-shell-agent-<v>-<os>-<arch>.<library file name>.
+func companionLibraryAssetName(binaryAsset string) string {
+	name := companionLibraryName()
+	if name == "" {
+		return ""
+	}
+	return strings.TrimSuffix(binaryAsset, ".exe") + "." + name
+}
+
+// StagedCompanionLibrary is where the updater stages the library released
+// with the staged agent binary at stagedBinary, or "" when the platform ships
+// none. The file exists only when that release ships one and it verified.
+func StagedCompanionLibrary(stagedBinary string) string {
+	name := companionLibraryAssetName(filepath.Base(stagedBinary))
+	if name == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(stagedBinary), name)
+}
 
 // SelfUpdateConfig describes the release poller. OnUpdate runs only after the
 // downloaded binary passes its checksum and the agent has reserved the bridge
@@ -180,6 +217,7 @@ func (s *Server) startSelfUpdater() {
 }
 
 func (s *Server) runSelfUpdater(ctx context.Context, config SelfUpdateConfig) {
+	s.installMissingCompanionLibrary(ctx, config)
 	// Check once at startup so an agent that was offline at release time does
 	// not wait another hour. The ticker then keeps the normal one-hour cadence.
 	s.checkSelfUpdate(ctx, config)
@@ -236,11 +274,14 @@ func (s *Server) checkSelfUpdateWithVerifier(ctx context.Context, config SelfUpd
 	if !s.tryBeginUpdate(force) {
 		return
 	}
-	// The staged file sat on disk while bridges drained; verify it again right
-	// before handing it to the update helper.
-	if err := verifyStagedAgent(path, expected, verifySignature); err != nil {
+	// The staged files sat on disk while bridges drained; verify them again
+	// right before handing them to the update helper.
+	if err := verifyStagedUpdate(path, expected, verifySignature); err != nil {
 		s.cancelUpdate()
 		_ = os.Remove(path)
+		if library := StagedCompanionLibrary(path); library != "" {
+			_ = os.Remove(library)
+		}
 		s.updateFailed("staged update %s failed re-verification: %v", release.TagName, err)
 		return
 	}
@@ -357,12 +398,18 @@ func fetchRelease(ctx context.Context, config SelfUpdateConfig, which string) (g
 
 type agentReleaseAssets struct {
 	Binary, Checksum, Signature githubAsset
+	// Library, LibraryChecksum and LibrarySignature are the companion
+	// TurboJPEG library; empty when the release ships none for this platform.
+	Library, LibraryChecksum, LibrarySignature githubAsset
 }
 
 // stagedExpectation is what a staged binary must still satisfy when reused.
 type stagedExpectation struct {
 	SHA256    string
 	Signature string
+	// Library is set when the release ships a companion library, staged at
+	// StagedCompanionLibrary(binary).
+	Library *stagedExpectation
 }
 
 func selectAgentAssets(release githubRelease, tag string) (agentReleaseAssets, error) {
@@ -371,6 +418,7 @@ func selectAgentAssets(release githubRelease, tag string) (agentReleaseAssets, e
 	if runtime.GOOS == "windows" {
 		base += ".exe"
 	}
+	library := companionLibraryAssetName(base)
 	var assets agentReleaseAssets
 	for _, asset := range release.Assets {
 		switch asset.Name {
@@ -380,6 +428,17 @@ func selectAgentAssets(release githubRelease, tag string) (agentReleaseAssets, e
 			assets.Checksum = asset
 		case base + ".sig":
 			assets.Signature = asset
+		}
+		if library == "" {
+			continue
+		}
+		switch asset.Name {
+		case library:
+			assets.Library = asset
+		case library + ".sha256":
+			assets.LibraryChecksum = asset
+		case library + ".sig":
+			assets.LibrarySignature = asset
 		}
 	}
 	if assets.Binary.Name == "" || assets.Checksum.Name == "" || assets.Binary.BrowserURL == "" || assets.Checksum.BrowserURL == "" {
@@ -391,7 +450,59 @@ func selectAgentAssets(release githubRelease, tag string) (agentReleaseAssets, e
 	if assets.Binary.Size <= 0 || assets.Binary.Size > maxAgentBinaryBytes {
 		return agentReleaseAssets{}, errors.New("binary size is invalid")
 	}
+	// Releases made before the library shipped have none; the agent then
+	// keeps the Go decoder. One that ships it must ship it whole.
+	if assets.Library.Name != "" {
+		if assets.Library.BrowserURL == "" || assets.LibraryChecksum.BrowserURL == "" || assets.LibrarySignature.BrowserURL == "" {
+			return agentReleaseAssets{}, errors.New("companion library checksum or signature is missing")
+		}
+		if assets.Library.Size <= 0 || assets.Library.Size > maxCompanionLibraryBytes {
+			return agentReleaseAssets{}, errors.New("companion library size is invalid")
+		}
+	}
 	return assets, nil
+}
+
+// verifyStagedUpdate re-checks the staged binary and, when the release ships
+// one, its companion library.
+func verifyStagedUpdate(path string, expected stagedExpectation, verifySignature func(string) error) error {
+	if err := verifyStagedAgent(path, expected, verifySignature); err != nil {
+		return err
+	}
+	if expected.Library == nil {
+		return nil
+	}
+	library := StagedCompanionLibrary(path)
+	if library == "" {
+		return errors.New("this platform ships no companion library")
+	}
+	if err := verifyStagedLibrary(library, *expected.Library); err != nil {
+		return fmt.Errorf("companion library: %w", err)
+	}
+	return nil
+}
+
+// verifyStagedLibrary checks a staged companion library like a binary:
+// sha256, detached Ed25519 signature, and codesign on macOS.
+func verifyStagedLibrary(path string, expected stagedExpectation) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxCompanionLibraryBytes {
+		return errors.New("staged library is not a regular file")
+	}
+	actual, err := fileSHA256(path)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(actual, expected.SHA256) {
+		return errors.New("staged library checksum mismatch")
+	}
+	if err := verifyReleaseSignature(actual, expected.Signature); err != nil {
+		return err
+	}
+	return verifyDownloadedLibrary(path)
 }
 
 // verifyStagedAgent re-checks a binary on disk: sha256, detached Ed25519
@@ -437,48 +548,76 @@ func (s *Server) stageAgentUpdate(ctx context.Context, assets agentReleaseAssets
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Minute}
 	}
-	expectedSHA, err := downloadChecksum(ctx, client, assets.Checksum.BrowserURL)
+	path := filepath.Join(updateDir, assets.Binary.Name)
+	expected, err := stageVerifiedAsset(ctx, client, path, assets.Binary, assets.Checksum, assets.Signature, func(file string, expected stagedExpectation) error {
+		return verifyStagedAgent(file, expected, verifySignature)
+	})
 	if err != nil {
-		return "", stagedExpectation{}, err
+		return "", stagedExpectation{}, fmt.Errorf("release %s: %w", version, err)
 	}
-	signature, err := downloadSignature(ctx, client, assets.Signature.BrowserURL)
+	library := StagedCompanionLibrary(path)
+	if assets.Library.Name == "" {
+		// Never install a library left from another download of this name.
+		if library != "" {
+			_ = os.Remove(library)
+		}
+		return path, expected, nil
+	}
+	if library == "" || filepath.Base(library) != assets.Library.Name {
+		return "", stagedExpectation{}, fmt.Errorf("release %s: unexpected companion library %s", version, assets.Library.Name)
+	}
+	libraryExpected, err := stageVerifiedAsset(ctx, client, library, assets.Library, assets.LibraryChecksum, assets.LibrarySignature, verifyStagedLibrary)
 	if err != nil {
-		return "", stagedExpectation{}, err
+		return "", stagedExpectation{}, fmt.Errorf("release %s companion library: %w", version, err)
+	}
+	expected.Library = &libraryExpected
+	return path, expected, nil
+}
+
+// stageVerifiedAsset downloads asset to path after its checksum and detached
+// signature, unless a copy already there passes the same checks.
+func stageVerifiedAsset(ctx context.Context, client *http.Client, path string, asset, checksum, signatureAsset githubAsset, verify func(string, stagedExpectation) error) (stagedExpectation, error) {
+	expectedSHA, err := downloadChecksum(ctx, client, checksum.BrowserURL)
+	if err != nil {
+		return stagedExpectation{}, err
+	}
+	signature, err := downloadSignature(ctx, client, signatureAsset.BrowserURL)
+	if err != nil {
+		return stagedExpectation{}, err
 	}
 	expected := stagedExpectation{SHA256: expectedSHA, Signature: signature}
-	path := filepath.Join(updateDir, assets.Binary.Name)
 	if info, statErr := os.Stat(path); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
-		// A previously staged binary is only reused after it passes the same
+		// A previously staged file is only reused after it passes the same
 		// checks a fresh download would.
-		if err := verifyStagedAgent(path, expected, verifySignature); err == nil {
-			return path, expected, nil
+		if err := verify(path, expected); err == nil {
+			return expected, nil
 		}
 		_ = os.Remove(path)
 	}
-	temporary, err := os.CreateTemp(updateDir, ".agent-*.download")
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".agent-*.download")
 	if err != nil {
-		return "", stagedExpectation{}, err
+		return stagedExpectation{}, err
 	}
 	temporaryPath := temporary.Name()
 	defer os.Remove(temporaryPath)
-	if err := downloadAsset(ctx, client, assets.Binary.BrowserURL, temporary); err != nil {
+	if err := downloadAsset(ctx, client, asset.BrowserURL, temporary); err != nil {
 		_ = temporary.Close()
-		return "", stagedExpectation{}, err
+		return stagedExpectation{}, err
 	}
 	if err := temporary.Chmod(0o700); err != nil {
 		_ = temporary.Close()
-		return "", stagedExpectation{}, err
+		return stagedExpectation{}, err
 	}
 	if err := temporary.Close(); err != nil {
-		return "", stagedExpectation{}, err
+		return stagedExpectation{}, err
 	}
-	if err := verifyStagedAgent(temporaryPath, expected, verifySignature); err != nil {
-		return "", stagedExpectation{}, fmt.Errorf("release %s: %w", version, err)
+	if err := verify(temporaryPath, expected); err != nil {
+		return stagedExpectation{}, err
 	}
 	if err := os.Rename(temporaryPath, path); err != nil {
-		return "", stagedExpectation{}, err
+		return stagedExpectation{}, err
 	}
-	return path, expected, nil
+	return expected, nil
 }
 
 func downloadSignature(ctx context.Context, client *http.Client, assetURL string) (string, error) {

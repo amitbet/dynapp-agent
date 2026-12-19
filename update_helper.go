@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/amitbet/dynapp-agent/shellagent"
 )
 
 const updateHelperWait = time.Minute
@@ -80,6 +82,9 @@ func cleanupStaleUpdateArtifacts(updateDir, executable string) {
 		executable + ".old-*",
 		executable + ".failed-*",
 	}
+	if library := companionLibraryTarget(executable); library != "" {
+		patterns = append(patterns, library+".prepared-*", library+".old-*", library+".failed-*")
+	}
 	for _, pattern := range patterns {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
@@ -137,6 +142,125 @@ func restorePreviousExecutable(backup, executable string) error {
 	return nil
 }
 
+// companionLibraryTarget is where the TurboJPEG library that ships with the
+// agent lives: beside the executable, the only place shellagent/imaging loads
+// it from. Empty where the platform ships none.
+func companionLibraryTarget(executable string) string {
+	name := shellagent.CompanionLibraryName()
+	if name == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(executable), name)
+}
+
+// prepareLibraryReplacement copies the library staged with the downloaded
+// binary next to its install target. It returns "" when the release ships
+// none; the installed library, if any, then stays.
+func prepareLibraryReplacement(downloadedPath, executable string) (string, error) {
+	staged := shellagent.StagedCompanionLibrary(downloadedPath)
+	target := companionLibraryTarget(executable)
+	if staged == "" || target == "" {
+		return "", nil
+	}
+	if info, err := os.Stat(staged); err != nil || !info.Mode().IsRegular() {
+		return "", nil
+	}
+	prepared := target + fmt.Sprintf(".prepared-%d", os.Getpid())
+	if err := copyFile(staged, prepared, 0o755); err != nil {
+		_ = os.Remove(prepared)
+		return "", fmt.Errorf("prepare companion library: %w", err)
+	}
+	return prepared, nil
+}
+
+// installBackup is what replaceInstallation moved aside, so a failed update
+// puts the binary and its companion library back together.
+type installBackup struct {
+	Binary        string
+	Library       string // previous library, "" when there was none
+	LibraryTarget string // "" when the update did not touch the library
+}
+
+// replaceInstallation installs the prepared library, then the binary. If the
+// binary cannot be installed the library is rolled back, so the two only
+// change together.
+func replaceInstallation(binarySource, librarySource, executable string) (installBackup, error) {
+	var backup installBackup
+	if librarySource != "" {
+		target := companionLibraryTarget(executable)
+		if target == "" || filepath.Dir(librarySource) != filepath.Dir(target) {
+			return installBackup{}, errors.New("companion library is not prepared beside the agent")
+		}
+		previous, err := replaceCompanionFile(librarySource, target)
+		if err != nil {
+			return installBackup{}, fmt.Errorf("install companion library: %w", err)
+		}
+		backup.Library, backup.LibraryTarget = previous, target
+	}
+	binaryBackup, err := replaceExecutable(binarySource, executable)
+	if err != nil {
+		if restoreErr := backup.restoreLibrary(); restoreErr != nil {
+			log.Printf("DynApp Shell agent: %v", restoreErr)
+		}
+		return installBackup{}, err
+	}
+	backup.Binary = binaryBackup
+	return backup, nil
+}
+
+// replaceCompanionFile renames source over target, keeping the previous
+// target (if any) as a backup it returns.
+func replaceCompanionFile(source, target string) (string, error) {
+	backup := target + fmt.Sprintf(".old-%d", os.Getpid())
+	if err := os.Rename(target, backup); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("move old library aside: %w", err)
+		}
+		backup = ""
+	}
+	if err := os.Rename(source, target); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, target)
+		}
+		return "", err
+	}
+	return backup, nil
+}
+
+// restoreLibrary undoes the library half of replaceInstallation.
+func (b installBackup) restoreLibrary() error {
+	if b.LibraryTarget == "" {
+		return nil
+	}
+	if b.Library == "" {
+		if err := os.Remove(b.LibraryTarget); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove new companion library: %w", err)
+		}
+		return nil
+	}
+	if err := restorePreviousExecutable(b.Library, b.LibraryTarget); err != nil {
+		return fmt.Errorf("companion library: %w", err)
+	}
+	return nil
+}
+
+// restorePreviousInstallation puts back the binary and library a failed
+// update replaced.
+func restorePreviousInstallation(backup installBackup, executable string) error {
+	return errors.Join(restorePreviousExecutable(backup.Binary, executable), backup.restoreLibrary())
+}
+
+// discard removes the backups once the update is in place. A Windows
+// library still mapped by the old process stays until the next cleanup.
+func (b installBackup) discard() {
+	if b.Binary != "" {
+		_ = os.Remove(b.Binary)
+	}
+	if b.Library != "" {
+		_ = os.Remove(b.Library)
+	}
+}
+
 func prepareReplacement(downloadedPath, executable string) (string, error) {
 	preparedPath := executable + fmt.Sprintf(".prepared-%d", os.Getpid())
 	if err := copyFile(downloadedPath, preparedPath, 0o700); err != nil {
@@ -188,14 +312,25 @@ func (p *program) scheduleHelperUpdate(downloadedPath, executable, version strin
 	if err != nil {
 		return err
 	}
+	preparedLibrary, err := prepareLibraryReplacement(downloadedPath, executable)
+	if err != nil {
+		_ = os.Remove(preparedPath)
+		return err
+	}
+	removePrepared := func() {
+		_ = os.Remove(preparedPath)
+		if preparedLibrary != "" {
+			_ = os.Remove(preparedLibrary)
+		}
+	}
 	helperPath := filepath.Join(updateDir, fmt.Sprintf(".dynapp-update-helper-%d", os.Getpid()))
 	if err := copyFile(executable, helperPath, 0o700); err != nil {
-		_ = os.Remove(preparedPath)
+		removePrepared()
 		return fmt.Errorf("prepare update helper: %w", err)
 	}
 	restartArgs, err := json.Marshal(os.Args[1:])
 	if err != nil {
-		_ = os.Remove(preparedPath)
+		removePrepared()
 		_ = os.Remove(helperPath)
 		return err
 	}
@@ -204,6 +339,9 @@ func (p *program) scheduleHelperUpdate(downloadedPath, executable, version strin
 		"--update-source", preparedPath,
 		"--update-target", executable,
 		"--update-parent", strconv.Itoa(os.Getpid()),
+	}
+	if preparedLibrary != "" {
+		helperArgs = append(helperArgs, "--update-library-source", preparedLibrary)
 	}
 	command := helperCommand(helperPath, helperArgs)
 	command.Env = append(os.Environ(), "DYNAPP_UPDATE_RESTART_ARGS="+base64.RawStdEncoding.EncodeToString(restartArgs))
@@ -216,7 +354,7 @@ func (p *program) scheduleHelperUpdate(downloadedPath, executable, version strin
 	detachUpdateHelper(command)
 	if err := command.Start(); err != nil {
 		_ = os.Remove(helperPath)
-		_ = os.Remove(preparedPath)
+		removePrepared()
 		return fmt.Errorf("start update helper: %w", err)
 	}
 	// A helper killed right after it starts (antivirus blocks an unsigned
@@ -227,7 +365,7 @@ func (p *program) scheduleHelperUpdate(downloadedPath, executable, version strin
 	select {
 	case waitErr := <-exited:
 		_ = os.Remove(helperPath)
-		_ = os.Remove(preparedPath)
+		removePrepared()
 		return fmt.Errorf("update helper exited before taking over: %v", waitErr)
 	case <-time.After(helperTakeoverGrace):
 	}
@@ -235,7 +373,7 @@ func (p *program) scheduleHelperUpdate(downloadedPath, executable, version strin
 	shutdownContext, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := p.server.Shutdown(shutdownContext); err != nil {
-		_ = os.Remove(preparedPath)
+		removePrepared()
 		return fmt.Errorf("stop agent for update: %w", err)
 	}
 	waitAfterHelperStart(p.serviceMode)
@@ -256,10 +394,12 @@ func waitForHelperToTakeOver(serviceMode bool) {
 	osExit(1)
 }
 
-func runUpdateHelper(source, target string, parentPID int) error {
+// runUpdateHelper replaces target with source and, when librarySource is
+// set (prepared beside target), the companion library with it.
+func runUpdateHelper(source, librarySource, target string, parentPID int) error {
 	closeLog := configureUpdateLogging(target)
 	defer closeLog()
-	log.Printf("update helper started: source=%q target=%q parent=%d service=%t", source, target, parentPID, os.Getenv("DYNAPP_UPDATE_SERVICE") == "1")
+	log.Printf("update helper started: source=%q library=%q target=%q parent=%d service=%t", source, librarySource, target, parentPID, os.Getenv("DYNAPP_UPDATE_SERVICE") == "1")
 	if source == "" || target == "" || parentPID <= 0 {
 		log.Printf("update helper rejected: incomplete arguments")
 		return errors.New("update helper arguments are incomplete")
@@ -278,18 +418,18 @@ func runUpdateHelper(source, target string, parentPID int) error {
 		return err
 	}
 	log.Printf("parent process exited; replacing executable")
-	backup, err := replaceExecutable(source, target)
+	backup, err := replaceInstallation(source, librarySource, target)
 	if err != nil {
 		log.Printf("executable replacement failed: %v", err)
 		return err
 	}
-	log.Printf("executable replacement completed; backup=%q", backup)
+	log.Printf("executable replacement completed; backup=%q library=%q", backup.Binary, backup.LibraryTarget)
 	if err := startUpdated(target); err != nil {
 		log.Printf("DynApp Shell agent: installed update; restart deferred: %v", err)
 	} else {
 		log.Printf("updated agent restart command completed")
 	}
-	_ = os.Remove(backup)
+	backup.discard()
 	log.Printf("update helper completed")
 	return nil
 }
