@@ -676,7 +676,11 @@ durations in seconds for the playlist and the same body with segment index
 indexes compatible two-track AVC/AAC MP4 and Matroska files and uses
 sync samples for cuts. Matroska indexing has a two-second budget and
 supports up to 600,000 packets and 24 MiB per fragment.
-If planning fails, select the ordinary encoder before issuing the playlist.
+For audio conversion, request `hls-audio` from the same planner with
+video stream 0 copied and an explicit audio stream encoded as AAC. The
+agent cuts at source keyframes and seeks using that index. This path uses
+the existing FFmpeg job lifecycle. If planning fails, select the ordinary
+encoder before issuing the playlist.
 
 Real-time servers can declare `server.tick` (`{hz}` 1–60) for a fixed-rate
 `onTick` hook that drops late ticks and can pause until the next request or

@@ -32,10 +32,11 @@ type AssetBody struct {
 // Output "progressive" streams one file; "hls" serves one segment of a
 // host-managed HLS job keyed by JobID. "hls-remux" serves a native fMP4
 // fragment using the keyframe durations returned by media.remuxPlan.
+// "hls-audio" uses that planner to copy video and convert audio to AAC.
 type TranscodeBody struct {
 	JobID         string  `json:"jobId"`
 	Path          string  `json:"path"`
-	Output        string  `json:"output"`    // "progressive" | "hls" | "hls-remux"
+	Output        string  `json:"output"`    // "progressive" | "hls" | "hls-remux" | "hls-audio"
 	Container     string  `json:"container"` // mp4, mkv, webm, ts, mp3, aac, flac, ogg, opus
 	StartSeconds  float64 `json:"startSeconds,omitempty"`
 	VideoCodec    string  `json:"videoCodec,omitempty"` // copy, h264, hevc, vp9, av1; empty = no video

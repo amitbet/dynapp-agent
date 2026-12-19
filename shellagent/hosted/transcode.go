@@ -44,25 +44,26 @@ var jobIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 // transcodeSpec is the guest's {transcode:{…}} body.
 type transcodeSpec struct {
-	JobID          string  `json:"jobId"`
-	Path           string  `json:"path"`
-	Output         string  `json:"output"`
-	Container      string  `json:"container"`
-	StartSeconds   float64 `json:"startSeconds"`
-	VideoCodec     string  `json:"videoCodec"`
-	AudioCodec     string  `json:"audioCodec"`
-	VideoBitrate   int64   `json:"videoBitrate"`
-	AudioBitrate   int64   `json:"audioBitrate"`
-	AudioChannels  int     `json:"audioChannels"`
-	MaxWidth       int     `json:"maxWidth"`
-	MaxHeight      int     `json:"maxHeight"`
-	MaxFramerate   float64 `json:"maxFramerate"`
-	VideoStream    *int    `json:"videoStream"`
-	AudioStream    *int    `json:"audioStream"`
-	BurnSubtitle   *int    `json:"burnSubtitle"`
-	SegmentSeconds float64 `json:"segmentSeconds"`
-	SegmentIndex   int     `json:"segmentIndex"`
-	SegmentFormat  string  `json:"segmentFormat"`
+	audioBoundaries []float64 // host-derived keyframe times only
+	JobID           string    `json:"jobId"`
+	Path            string    `json:"path"`
+	Output          string    `json:"output"`
+	Container       string    `json:"container"`
+	StartSeconds    float64   `json:"startSeconds"`
+	VideoCodec      string    `json:"videoCodec"`
+	AudioCodec      string    `json:"audioCodec"`
+	VideoBitrate    int64     `json:"videoBitrate"`
+	AudioBitrate    int64     `json:"audioBitrate"`
+	AudioChannels   int       `json:"audioChannels"`
+	MaxWidth        int       `json:"maxWidth"`
+	MaxHeight       int       `json:"maxHeight"`
+	MaxFramerate    float64   `json:"maxFramerate"`
+	VideoStream     *int      `json:"videoStream"`
+	AudioStream     *int      `json:"audioStream"`
+	BurnSubtitle    *int      `json:"burnSubtitle"`
+	SegmentSeconds  float64   `json:"segmentSeconds"`
+	SegmentIndex    int       `json:"segmentIndex"`
+	SegmentFormat   string    `json:"segmentFormat"`
 }
 
 var (
@@ -112,10 +113,15 @@ func (t *transcodeSpec) validate() error {
 			return invalid("hls-remux requires fMP4 and copy of video 0 and audio 1")
 		}
 	}
-	if t.Output != "progressive" && t.Output != "hls" && t.Output != "hls-remux" {
-		return invalid(`transcode.output must be "progressive", "hls" or "hls-remux"`)
+	if t.Output == "hls-audio" {
+		if t.VideoCodec != "copy" || t.AudioCodec != "aac" || t.SegmentFormat != "mp4" || t.VideoStream == nil || *t.VideoStream != 0 || t.AudioStream == nil || *t.AudioStream == 0 {
+			return invalid("hls-audio requires copied video 0 and AAC output in fMP4")
+		}
 	}
-	if t.Output == "hls" || t.Output == "hls-remux" {
+	if t.Output != "progressive" && t.Output != "hls" && t.Output != "hls-remux" && t.Output != "hls-audio" {
+		return invalid(`transcode.output must be "progressive", "hls", "hls-remux" or "hls-audio"`)
+	}
+	if t.Output == "hls" || t.Output == "hls-remux" || t.Output == "hls-audio" {
 		if t.SegmentFormat == "" {
 			t.SegmentFormat = t.Container
 		}
@@ -249,10 +255,13 @@ func planBurn(streams map[int][2]string, index int) (*subtitleBurn, error) {
 // working directory, so every output name is relative).
 func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, startSegment int) []string {
 	args := append([]string{}, baseToolArgs...)
-	hls := t.Output == "hls"
+	hls := t.Output == "hls" || t.Output == "hls-audio"
 	start := t.StartSeconds
 	if hls {
 		start = float64(startSegment) * t.SegmentSeconds
+		if t.Output == "hls-audio" {
+			start = t.audioBoundaries[startSegment]
+		}
 	}
 	if start > 0 {
 		seek := start
@@ -260,7 +269,11 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 			// Input seeking lands on the keyframe before the target; half a
 			// second more lands on the target's own keyframe on most files
 			// (as Jellyfin does for HLS remuxing).
-			seek += 0.5
+			if t.Output == "hls-audio" {
+				seek += min(0.5, (t.audioBoundaries[startSegment+1]-start)/2)
+			} else {
+				seek += 0.5
+			}
 		}
 		args = append(args, "-ss", formatSeconds(seek))
 		if hls && t.SegmentFormat == "mp4" && t.VideoCodec != "" {
@@ -354,6 +367,10 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 			args = append(args, "-map", "0:a:0?")
 		}
 		args = append(args, "-c:a", audioEncoders[t.AudioCodec])
+		if t.Output == "hls-audio" && start > 0 {
+			// Drop decoder preroll before the requested keyframe, keeping source timestamps.
+			args = append(args, "-af", "atrim=start="+formatSeconds(start))
+		}
 		if t.AudioBitrate > 0 {
 			args = append(args, "-b:a", strconv.FormatInt(t.AudioBitrate, 10))
 		}
@@ -369,6 +386,11 @@ func buildTranscodeArgs(t *transcodeSpec, input string, burn *subtitleBurn, star
 		// (remuxing, burned subtitles) removes only the file's own start
 		// offset.
 		segment := strconv.FormatFloat(t.SegmentSeconds, 'f', -1, 64)
+		if t.Output == "hls-audio" {
+			// FFmpeg only cuts at video keyframes. A millisecond target makes every
+			// keyframe a boundary even when the source GOP length changes.
+			segment = "0.001"
+		}
 		args = append(args, "-copyts", "-avoid_negative_ts", "disabled")
 		if t.VideoCodec == "copy" || burn != nil {
 			args = append(args, "-start_at_zero")

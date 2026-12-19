@@ -222,6 +222,18 @@ func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *ho
 	if spec.BurnSubtitle != nil && tools.FFprobe == "" {
 		return writeHostError(w, errMediaUnavailable("ffprobe"))
 	}
+	if spec.Output == "hls-audio" {
+		input, err := host.openMediaInput(spec.Path, false)
+		if err != nil {
+			return writeHostError(w, err)
+		}
+		plan, err := host.media.remux.get(r.Context(), input.files[0], 0)
+		input.close()
+		if err != nil || spec.SegmentIndex >= len(plan.durations) {
+			return writeHostError(w, &hostError{Code: "NotFound", Message: "unavailable audio conversion segment"})
+		}
+		spec.audioBoundaries = plan.boundaries
+	}
 	key := spec.key(filepath.Join(path.root.real, path.rel))
 	source := func(ctx context.Context, job *mediaJob) error {
 		input, err := host.openMediaInput(spec.Path, spec.BurnSubtitle != nil)
@@ -246,7 +258,7 @@ func (s *server) serveTranscode(w http.ResponseWriter, r *http.Request, host *ho
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", spec.mime())
 	}
-	if spec.Output == "hls" {
+	if spec.Output == "hls" || spec.Output == "hls-audio" {
 		segment, err := host.media.segment(r.Context(), tools.FFmpeg, key, spec, source)
 		if err != nil {
 			return writeHostError(w, err)

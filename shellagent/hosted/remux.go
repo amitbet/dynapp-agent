@@ -34,11 +34,12 @@ type remuxEntry struct {
 }
 
 type remuxPlan struct {
-	mkv       *mkvremux.Plan
-	init      bytes.Buffer
-	tracks    [2]*mp4.TrakBox
-	starts    [][2]uint32 // one-based video and audio samples, plus end sentinel
-	durations []float64
+	mkv        *mkvremux.Plan
+	init       bytes.Buffer
+	tracks     [2]*mp4.TrakBox
+	starts     [][2]uint32 // one-based video and audio samples, plus end sentinel
+	durations  []float64
+	boundaries []float64
 }
 
 func (h *hostAPI) remuxDurations(ctx context.Context, payload json.RawMessage) (any, error) {
@@ -49,8 +50,8 @@ func (h *hostAPI) remuxDurations(ctx context.Context, payload json.RawMessage) (
 	if err := decodeArgs(payload, &spec); err != nil {
 		return nil, err
 	}
-	if spec.Output != "hls-remux" {
-		return nil, invalid("expected hls-remux")
+	if spec.Output != "hls-remux" && spec.Output != "hls-audio" {
+		return nil, invalid("expected hls-remux or hls-audio")
 	}
 	if err := spec.validate(); err != nil {
 		return nil, err
@@ -60,7 +61,11 @@ func (h *hostAPI) remuxDurations(ctx context.Context, payload json.RawMessage) (
 		return nil, err
 	}
 	defer input.close()
-	plan, err := h.media.remux.get(ctx, input.files[0], spec.SegmentSeconds)
+	seconds := spec.SegmentSeconds
+	if spec.Output == "hls-audio" {
+		seconds = 0
+	}
+	plan, err := h.media.remux.get(ctx, input.files[0], seconds)
 	if err != nil {
 		return nil, &hostError{Code: "MediaError", Message: errRemux.Error()}
 	}
@@ -106,7 +111,13 @@ func indexRemux(ctx context.Context, file *os.File, size int64, seconds float64)
 	if _, err := file.ReadAt(magic[:], 0); err != nil {
 		return nil, err
 	}
-	if magic == [4]byte{0x1a, 0x45, 0xdf, 0xa3} {
+	matroska := magic == [4]byte{0x1a, 0x45, 0xdf, 0xa3}
+	if seconds == 0 {
+		scan, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return audioPlan(scan, file, size, matroska)
+	}
+	if matroska {
 		// A scan on slow storage must leave time for the guest to fall back.
 		scan, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
@@ -155,13 +166,16 @@ func readMovie(file *os.File, size int64) (*mp4.MoovBox, error) {
 		}
 		offset += int64(hdr.Size)
 	}
-	if movie == nil || movie.Mvex != nil || len(movie.Traks) != 2 || movie.Mvhd == nil || movie.Mvhd.Timescale == 0 {
+	if movie == nil || movie.Mvex != nil || len(movie.Traks) == 0 || movie.Mvhd == nil || movie.Mvhd.Timescale == 0 {
 		return nil, errRemux
 	}
 	return movie, nil
 }
 
 func planRemux(ctx context.Context, movie *mp4.MoovBox, seconds float64) (*remuxPlan, error) {
+	if len(movie.Traks) != 2 {
+		return nil, errRemux
+	}
 	p := &remuxPlan{}
 	init := mp4.CreateEmptyInit()
 	init.Moov.Mvhd.Timescale = movie.Mvhd.Timescale
@@ -383,4 +397,64 @@ func (h *hostAPI) serveRemux(w http.ResponseWriter, r *http.Request, status int,
 		}
 	}
 	return nil
+}
+
+// The audio encoder writes one fMP4 segment for every video keyframe.
+// Use the same timestamps for playlist lengths and seek restarts.
+func audioPlan(ctx context.Context, file *os.File, size int64, matroska bool) (*remuxPlan, error) {
+	var boundaries []float64
+	var err error
+	if matroska {
+		boundaries, err = mkvremux.VideoBoundaries(ctx, file, size)
+	} else {
+		boundaries, err = mp4VideoBoundaries(file, size)
+	}
+	if err != nil || len(boundaries) < 2 {
+		return nil, errRemux
+	}
+	plan := &remuxPlan{boundaries: boundaries}
+	for i, start := range boundaries[:len(boundaries)-1] {
+		duration := boundaries[i+1] - start
+		if duration <= 0 || duration > 60 || (duration < 0.75 && i < len(boundaries)-2) {
+			return nil, errRemux
+		}
+		plan.durations = append(plan.durations, duration)
+	}
+	return plan, nil
+}
+
+func mp4VideoBoundaries(file *os.File, size int64) ([]float64, error) {
+	movie, err := readMovie(file, size)
+	if err != nil {
+		return nil, err
+	}
+	tr := movie.Traks[0]
+	table := tr.Mdia.Minf.Stbl
+	if tr.Mdia.Hdlr.HandlerType != "vide" || tr.Mdia.Mdhd.Timescale == 0 || table.Stss == nil || table.Stsd.SampleCount != 1 || (table.Stsd.AvcX == nil && table.Stsd.HvcX == nil) {
+		return nil, errRemux
+	}
+	if tr.Edts != nil && (len(tr.Edts.Elst) != 1 || len(tr.Edts.Elst[0].Entries) != 1 || tr.Edts.Elst[0].Entries[0].MediaRateFixed32() != 65536) {
+		return nil, errRemux
+	}
+	keys := table.Stss.SampleNumber
+	if len(keys) == 0 || keys[0] != 1 || len(keys) > 20000 || len(keys)*len(table.Stts.SampleCount) > 5_000_000 {
+		return nil, errRemux
+	}
+	var first int64
+	times := make([]float64, 0, len(keys)+1)
+	for i, nr := range keys {
+		dts, _, err := table.Stts.GetDecodeTime(nr)
+		if err != nil {
+			return nil, err
+		}
+		pts := int64(dts)
+		if table.Ctts != nil {
+			pts += int64(table.Ctts.GetCompositionTimeOffset(nr))
+		}
+		if i == 0 {
+			first = pts
+		}
+		times = append(times, float64(pts-first)/float64(tr.Mdia.Mdhd.Timescale))
+	}
+	return append(times, float64(tr.Tkhd.Duration)/float64(movie.Mvhd.Timescale)), nil
 }

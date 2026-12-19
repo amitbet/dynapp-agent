@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,7 @@ globalThis.server = {
     if (req.path === "/native") {
       const spec = { jobId: "native", path: p, output: "hls-remux", container:"mp4", segmentFormat:"mp4",
         videoCodec:"copy", audioCodec:"copy", videoStream:0, audioStream:1, segmentSeconds:6, segmentIndex:Number(req.query.i || 0) };
+      if (req.query.audio) Object.assign(spec,{output:"hls-audio",jobId:req.query.job,audioCodec:"aac",audioChannels:2,audioBitrate:128000});
       return req.query.plan ? { json: host.media.remuxPlan(spec) } : { transcode: spec };
     }
     if (req.path === "/probe") return { json: host.media.probe(p) };
@@ -455,6 +457,75 @@ func TestNativeRemux(t *testing.T) {
 			if packets(path) != packets(combined) {
 				t.Errorf("changed %s packet timestamps or payload", stream)
 			}
+		}
+	}
+}
+
+func TestAudioOnlyHLS(t *testing.T) {
+	tools := locateMediaTools("")
+	if tools.FFmpeg == "" || tools.FFprobe == "" || testing.Short() {
+		t.Skip("requires ffmpeg")
+	}
+	dir := t.TempDir()
+	m := newTestManager(t, newFakeDyner(t, mediaManifest(), mediaSource), t.TempDir(), nil)
+	if _, err := m.Install(context.Background(), "acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetConfig("acme/notes-server", map[string]any{"mediaFolders": []any{dir}}); err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := m.Status("acme/notes-server")
+	for _, ext := range []string{"mkv", "mp4"} {
+		path := filepath.Join(dir, "audio."+ext)
+		if out, err := exec.Command(tools.FFmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=30", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=30", "-c:v", "libx264", "-g", "250", "-sc_threshold", "0", "-c:a", "ac3", "-ac", "6", path).CombinedOutput(); err != nil {
+			t.Skipf("fixture: %s", out)
+		}
+		url := fmt.Sprintf("http://127.0.0.1:%d/native?p=%s&audio=1&job=%s", entry.PublicPort, path, ext)
+		_, data := get(t, url+"&plan=1", nil)
+		var durations []float64
+		if json.Unmarshal(data, &durations) != nil || len(durations) != 4 || math.Abs(durations[0]-8.333) > .002 {
+			t.Fatalf("unexpected plan %s", data)
+		}
+		_, init := get(t, url+"&i=-1", nil)
+		var joined bytes.Buffer
+		joined.Write(init)
+		for i := range durations {
+			resp, part := get(t, fmt.Sprintf("%s&i=%d", url, i), nil)
+			if resp.StatusCode != 200 {
+				t.Fatalf("segment %d: %s", i, part)
+			}
+			joined.Write(part)
+		}
+		file := filepath.Join(dir, "joined-"+ext+".mp4")
+		if err := os.WriteFile(file, joined.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		hash := func(name string) string {
+			out, err := exec.Command(tools.FFprobe, "-v", "error", "-select_streams", "v", "-show_packets", "-show_data_hash", "sha256", "-show_entries", "packet=data_hash", "-of", "csv=p=0", name).Output()
+			if err != nil || len(out) == 0 {
+				t.Fatal("missing video packets")
+			}
+			return string(out)
+		}
+		if hash(file) != hash(path) {
+			t.Errorf("%s video payload changed", ext)
+		}
+		out, err := exec.Command(tools.FFprobe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name,channels", "-of", "csv=p=0", file).Output()
+		if err != nil || !strings.Contains(string(out), "aac,2") {
+			t.Fatalf("audio: %s", out)
+		}
+		// A separate job forces a seek restart, using the original initialization segment.
+		_, part := get(t, url+"seek&i=2", nil)
+		if err := os.WriteFile(file, append(init, part...), 0600); err != nil {
+			t.Fatal(err)
+		}
+		v, a := firstPTS(t, tools.FFprobe, file)
+		for _, job := range []string{ext, ext + "seek"} {
+			get(t, fmt.Sprintf("http://127.0.0.1:%d/stop?job=%s", entry.PublicPort, job), nil)
+		}
+		t.Log(ext, v, a)
+		if math.Abs(v-16.667) > .05 || math.Abs(v-a) > .05 {
+			t.Fatalf("%s seek drift: %v %v", ext, v, a)
 		}
 	}
 }
