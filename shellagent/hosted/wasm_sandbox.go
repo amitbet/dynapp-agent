@@ -12,6 +12,7 @@ import (
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
@@ -39,8 +40,15 @@ const (
 	wasmPageSize     = 65536
 	maxWasmOpLength  = 128
 	maxWasmLogLine   = 4096
-	maxWasmArgLength = sandboxMemoryLimit
+	maxWasmArgLength = maxSandboxMemoryMB << 20
 )
+
+// wasmCoreFeatures is the WebAssembly 2.0 feature set plus exception
+// handling (the standard exnref encoding), so C++ built with
+// -fwasm-exceptions runs. wazero v1.12.0's compiler corrupts locals across
+// try_table (fixed upstream in tetratelabs/wazero#2504, after the release);
+// go.mod pins a main-branch commit that has the fix.
+const wasmCoreFeatures = api.CoreFeaturesV2 | experimental.CoreFeaturesExceptionHandling
 
 // wasmSandbox runs one server's WebAssembly module with wazero. The runtime
 // and compiled module live until Close; an instance is rebuilt after a
@@ -51,6 +59,8 @@ type wasmSandbox struct {
 	host      *hostAPI
 	budget    time.Duration
 	wallLimit time.Duration
+	// memoryLimit caps the linear memory in bytes (server.memoryMB).
+	memoryLimit int64
 
 	runtime  wazero.Runtime
 	compiled wazero.CompiledModule
@@ -71,7 +81,7 @@ type wasmSandbox struct {
 }
 
 func newWasmSandbox(code []byte, host *hostAPI) *wasmSandbox {
-	sb := &wasmSandbox{code: code, host: host, budget: defaultCallBudget, wallLimit: defaultCallWallLimit}
+	sb := &wasmSandbox{code: code, host: host, budget: defaultCallBudget, wallLimit: defaultCallWallLimit, memoryLimit: sandboxMemoryLimit}
 	sb.stdout = &wasmLogWriter{level: "info", host: host}
 	sb.stderr = &wasmLogWriter{level: "warn", host: host}
 	return sb
@@ -93,7 +103,8 @@ func (sb *wasmSandbox) compileLocked() error {
 	}
 	ctx := context.Background()
 	config := wazero.NewRuntimeConfig().
-		WithMemoryLimitPages(uint32(sandboxMemoryLimit / wasmPageSize)).
+		WithCoreFeatures(wasmCoreFeatures).
+		WithMemoryLimitPages(uint32(sb.memoryLimit / wasmPageSize)).
 		WithCloseOnContextDone(true)
 	runtime := wazero.NewRuntimeWithConfig(ctx, config)
 	if _, err := wasi_snapshot_preview1.Instantiate(ctx, runtime); err != nil {
@@ -149,7 +160,7 @@ func (sb *wasmSandbox) instantiateHostLocked(ctx context.Context, runtime wazero
 		sb.output, sb.outputSet = bytes.Clone(data), true
 	}).Export("output_write")
 	builder.NewFunctionBuilder().WithFunc(func(ctx context.Context, m api.Module, opPtr, opLen, argsPtr, argsLen uint32) uint32 {
-		if opLen > maxWasmOpLength || argsLen > maxWasmArgLength {
+		if opLen > maxWasmOpLength || int64(argsLen) > min(sb.memoryLimit, maxWasmArgLength) {
 			panic(errors.New("host_call: argument too large"))
 		}
 		op, ok := m.Memory().Read(opPtr, opLen)

@@ -11,7 +11,9 @@ import (
 )
 
 const (
-	sandboxMemoryLimit = 128 << 20
+	// sandboxMemoryLimit is the default runtime memory (server.memoryMB
+	// raises it up to maxSandboxMemoryMB).
+	sandboxMemoryLimit = defaultSandboxMemoryMB << 20
 	// defaultCallBudget is the execution time one call may use. Time
 	// blocked inside host APIs (network, secret model) does not count;
 	// defaultCallWallLimit caps the call as a whole.
@@ -84,6 +86,7 @@ func newSandbox(spec *Spec, source []byte, host *hostAPI, budget time.Duration) 
 		if budget > 0 {
 			sb.budget = budget
 		}
+		sb.memoryLimit = spec.MemoryBytes()
 		return sb, nil
 	case RuntimeJS, "":
 		if !utf8Valid(source) {
@@ -93,6 +96,7 @@ func newSandbox(spec *Spec, source []byte, host *hostAPI, budget time.Duration) 
 		if budget > 0 {
 			sb.budget = budget
 		}
+		sb.memoryLimit = spec.MemoryBytes()
 		return sb, nil
 	}
 	return nil, fmt.Errorf("unknown server runtime %q", spec.Runtime)

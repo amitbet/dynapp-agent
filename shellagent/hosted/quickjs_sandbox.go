@@ -180,6 +180,8 @@ type jsSandbox struct {
 	host      *hostAPI
 	budget    time.Duration
 	wallLimit time.Duration
+	// memoryLimit caps the JavaScript heap in bytes (server.memoryMB).
+	memoryLimit int64
 
 	rt     *qjs.Runtime
 	cancel context.CancelFunc
@@ -197,7 +199,7 @@ func newJSSandbox(entryName, source string, host *hostAPI) *jsSandbox {
 	_, _ = rand.Read(random[:])
 	return &jsSandbox{
 		entryName: entryName, source: source, host: host,
-		budget: defaultCallBudget, wallLimit: defaultCallWallLimit,
+		budget: defaultCallBudget, wallLimit: defaultCallWallLimit, memoryLimit: sandboxMemoryLimit,
 		noRoot: filepath.Join(os.TempDir(), "dynapp-hosted-noroot-"+hex.EncodeToString(random[:])),
 	}
 }
@@ -224,7 +226,7 @@ func (sb *jsSandbox) startLocked() (err error) {
 		}
 	}()
 	rt, err := qjs.New(qjs.Option{
-		MemoryLimit: sandboxMemoryLimit, Context: ctx, CloseOnContextDone: true,
+		MemoryLimit: int(sb.memoryLimit), Context: ctx, CloseOnContextDone: true,
 		CWD: sb.noRoot, Stdout: io.Discard, Stderr: io.Discard,
 	})
 	if err != nil {

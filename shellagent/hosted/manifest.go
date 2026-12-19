@@ -94,6 +94,10 @@ type Spec struct {
 	// serverkit-authenticated listener (server.http.websocket covers the
 	// public one): exact, or a prefix ending "/*".
 	WebSocket []string `json:"websocket,omitempty"`
+	// Tick is server.tick (nil without periodic onTick calls).
+	Tick *TickSpec `json:"tick,omitempty"`
+	// MemoryMB is server.memoryMB (0 = the 128 MB default).
+	MemoryMB int `json:"memoryMB,omitempty"`
 }
 
 // Has reports whether the server declares permission.
@@ -289,6 +293,9 @@ func ParseSpec(block any) (*Spec, error) {
 		return nil, errors.New("server.agent.submit requires server.agent")
 	}
 	if err := spec.parsePublic(raw); err != nil {
+		return nil, err
+	}
+	if err := spec.parseRealtime(raw); err != nil {
 		return nil, err
 	}
 	if err := spec.requirements(raw); err != nil {
@@ -574,5 +581,5 @@ func (s *Spec) covers(next *Spec) bool {
 			return false
 		}
 	}
-	return s.coversPublic(next)
+	return s.coversPublic(next) && s.coversRealtime(next)
 }

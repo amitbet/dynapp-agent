@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	maxEntryBytes      = 32 << 20
+	maxEntryBytes      = 64 << 20
 	maxArchiveBytes    = 64 << 20
 	maxAppDetailBytes  = 4 << 20
 	fetchTimeout       = 2 * time.Minute

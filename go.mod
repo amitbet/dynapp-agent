@@ -20,7 +20,7 @@ require (
 	github.com/pkg/sftp v1.13.9
 	github.com/quic-go/quic-go v0.59.0
 	github.com/quic-go/webtransport-go v0.10.0
-	github.com/tetratelabs/wazero v1.9.0
+	github.com/tetratelabs/wazero v1.12.1-0.20261207235831-403749ff39e0
 	github.com/zalando/go-keyring v0.2.6
 	golang.org/x/crypto v0.51.0
 	golang.org/x/image v0.36.0
