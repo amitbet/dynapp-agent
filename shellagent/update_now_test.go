@@ -54,6 +54,37 @@ func TestUpdateNowInstallsANewerRelease(t *testing.T) {
 	}
 }
 
+func TestUpdateNowReportsAndInstallsFallbackRelease(t *testing.T) {
+	sign := useTestReleaseKey(t)
+	release := newFakeRelease(t, "0.1.148", []byte("previous signed shell agent"), sign, true)
+	release.incompleteLatest = "0.1.149"
+	applied := make(chan string, 1)
+	config := release.config("0.1.146", func(_ context.Context, _, version string) error {
+		applied <- version
+		return nil
+	})
+	previous := updateNowVerifier
+	updateNowVerifier = func(string) error { return nil }
+	t.Cleanup(func() { updateNowVerifier = previous })
+	agent := &Server{StateDir: t.TempDir(), SelfUpdate: config, selfUpdateConfig: config, selfUpdateCancel: func() {}}
+	recorder := postUpdateNow(t, agent)
+	var result UpdateNowResult
+	if recorder.Code != http.StatusOK || json.Unmarshal(recorder.Body.Bytes(), &result) != nil {
+		t.Fatalf("status %d: %s", recorder.Code, recorder.Body)
+	}
+	if result != (UpdateNowResult{Current: "0.1.146", Latest: "0.1.148", Updating: true}) {
+		t.Fatalf("result = %+v", result)
+	}
+	select {
+	case version := <-applied:
+		if version != result.Latest {
+			t.Fatalf("applied %s, reported %s", version, result.Latest)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fallback update was not applied")
+	}
+}
+
 func TestUpdateNowReportsUpToDate(t *testing.T) {
 	sign := useTestReleaseKey(t)
 	release := newFakeRelease(t, "1.2.3", []byte("same agent"), sign, true)

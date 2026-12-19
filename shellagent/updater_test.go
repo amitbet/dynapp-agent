@@ -39,11 +39,12 @@ func useTestReleaseKey(t *testing.T) func(binary []byte) string {
 }
 
 type fakeRelease struct {
-	server     *httptest.Server
-	binaryName string
-	binary     []byte
-	signature  string
-	downloads  atomic.Int64
+	server           *httptest.Server
+	binaryName       string
+	binary           []byte
+	signature        string
+	downloads        atomic.Int64
+	incompleteLatest string
 }
 
 func newFakeRelease(t *testing.T, version string, binary []byte, sign func([]byte) string, withSignature bool) *fakeRelease {
@@ -57,7 +58,7 @@ func newFakeRelease(t *testing.T, version string, binary []byte, sign func([]byt
 	hash := sha256.Sum256(binary)
 	release.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/amitbet/dynapp-agent/releases/latest":
+		case "/repos/amitbet/dynapp-agent/releases/latest", "/repos/amitbet/dynapp-agent/releases":
 			assets := []githubAsset{
 				{Name: release.binaryName, BrowserURL: release.server.URL + "/agent", Size: int64(len(binary))},
 				{Name: release.binaryName + ".sha256", BrowserURL: release.server.URL + "/checksum", Size: 80},
@@ -65,7 +66,14 @@ func newFakeRelease(t *testing.T, version string, binary []byte, sign func([]byt
 			if withSignature {
 				assets = append(assets, githubAsset{Name: release.binaryName + ".sig", BrowserURL: release.server.URL + "/signature", Size: 88})
 			}
-			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v" + version, Assets: assets})
+			complete := githubRelease{TagName: "v" + version, Assets: assets}
+			if r.URL.Path == "/repos/amitbet/dynapp-agent/releases" {
+				_ = json.NewEncoder(w).Encode([]githubRelease{complete, {TagName: "v" + release.incompleteLatest}})
+			} else if release.incompleteLatest != "" {
+				_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v" + release.incompleteLatest})
+			} else {
+				_ = json.NewEncoder(w).Encode(complete)
+			}
 		case "/agent":
 			release.downloads.Add(1)
 			_, _ = w.Write(binary)
@@ -258,6 +266,30 @@ func TestSelfUpdateRequiresDetachedSignatureAsset(t *testing.T) {
 	agent.checkSelfUpdateWithVerifier(t.Context(), config, func(string) error { return nil })
 	if applied.Load() != 0 || release.downloads.Load() != 0 {
 		t.Fatalf("release without .sig was downloaded (%d) or applied (%d)", release.downloads.Load(), applied.Load())
+	}
+}
+
+func TestSelfUpdateFallsBackWhenLatestHasNoPlatformAsset(t *testing.T) {
+	sign := useTestReleaseKey(t)
+	release := newFakeRelease(t, "0.1.148", []byte("previous signed shell agent"), sign, true)
+	release.incompleteLatest = "0.1.149"
+	for _, current := range []string{"0.1.146", "0.1.148"} {
+		t.Run(current, func(t *testing.T) {
+			var applied string
+			config := release.config(current, func(_ context.Context, _, version string) error {
+				applied = version
+				return nil
+			})
+			agent := &Server{StateDir: t.TempDir(), SelfUpdate: config}
+			agent.checkSelfUpdateWithVerifier(t.Context(), config, func(string) error { return nil })
+			want := ""
+			if current == "0.1.146" {
+				want = "0.1.148"
+			}
+			if applied != want {
+				t.Fatalf("applied %q, want %q", applied, want)
+			}
+		})
 	}
 }
 

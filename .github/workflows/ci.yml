@@ -93,7 +93,7 @@ jobs:
       - name: Windows desktop and CLI startup
         run: go test . -run 'WindowsConsole|WindowsGUI' -count=1
       - name: Windows self-update lifecycle
-        run: go test . -run 'WindowsSelfUpdate' -count=1 -timeout 3m
+        run: go test . ./shellagent -run 'WindowsSelfUpdate|SelfUpdateFallsBackWhenLatestHasNoPlatformAsset|UpdateNowReportsAndInstallsFallbackRelease' -count=1 -timeout 3m
       - name: Windows file associations
         run: go test ./shellagent/assoc -count=1
       - name: Windows filesystem moves

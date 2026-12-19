@@ -96,7 +96,7 @@ type Server struct {
 	activeICESessions  map[string]uint64
 	selfUpdateCancel   context.CancelFunc
 	selfUpdateConfig   SelfUpdateConfig // resolved by startSelfUpdater
-	updateNowRunning   atomic.Bool
+	updateNowVersion   string           // guarded by updateMu: version selected by a manual update
 	updateForce        atomic.Bool      // set by `--update --force`: stop waiting for bridges
 	updateBridgeWait   time.Time        // guarded by updateMu: when a bridge wait gives up, zero when not waiting
 	updateError        string           // guarded by updateMu: why the last update attempt failed

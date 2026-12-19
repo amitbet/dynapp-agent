@@ -14,8 +14,8 @@ import (
 )
 
 // UpdateNowResult is what `dynapp-shell-agent --update` and the settings
-// API report: the running and latest versions, and whether an update to the
-// latest one is now being installed (the agent restarts when it finishes).
+// API report: the running and selected versions, and whether an update to
+// the selected version is being installed (the agent restarts when it finishes).
 type UpdateNowResult struct {
 	Current  string `json:"current"`
 	Latest   string `json:"latest"`
@@ -72,21 +72,12 @@ func (s *Server) updateNow(ctx context.Context, force bool) (UpdateNowResult, er
 			}
 			return result, fmt.Errorf("%s is available; %s", result.Latest, packagedUpgradeHint)
 		}
-		result.Latest, result.Updating = version, true
-		if force {
-			s.updateForce.Store(true)
-		}
-		if !s.updateNowRunning.CompareAndSwap(false, true) {
-			return result, nil
-		}
-		go func() {
-			defer s.updateNowRunning.Store(false)
-			defer s.updateForce.Store(false)
+		s.startRequestedUpdate(&result, version, force, func() {
 			s.restartIntoPackagedUpgrade(context.Background(), config, *install)
-		}()
+		})
 		return result, nil
 	}
-	release, err := fetchLatestRelease(ctx, config)
+	release, assets, err := findAgentUpdate(ctx, config)
 	if err != nil {
 		return result, fmt.Errorf("check for updates: %w", err)
 	}
@@ -94,25 +85,36 @@ func (s *Server) updateNow(ctx context.Context, force bool) (UpdateNowResult, er
 	if !newerRelease(release.TagName, config.Version) {
 		return result, nil
 	}
+	s.startRequestedUpdate(&result, result.Latest, force, func() {
+		if path := s.updateAttemptPath(); path != "" {
+			_ = os.Remove(path)
+		}
+		log.Printf("self-update requested: current=%s latest=%s force=%t", config.Version, release.TagName, force)
+		s.applyAgentUpdate(context.Background(), config, release.TagName, assets, updateNowVerifier)
+	})
+	return result, nil
+}
+
+func (s *Server) startRequestedUpdate(result *UpdateNowResult, version string, force bool, run func()) {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
 	result.Updating = true
 	if force {
 		s.updateForce.Store(true)
 	}
-	if !s.updateNowRunning.CompareAndSwap(false, true) {
-		return result, nil // an update requested earlier is still running
+	if s.updateNowVersion != "" {
+		result.Latest = s.updateNowVersion
+		return
 	}
-	if path := s.updateAttemptPath(); path != "" {
-		_ = os.Remove(path)
-	}
+	result.Latest = version
+	s.updateNowVersion = version
 	go func() {
-		defer s.updateNowRunning.Store(false)
-		// Still running here means the update did not restart the agent; a
-		// later scheduled update must wait for bridges again.
-		defer s.updateForce.Store(false)
-		log.Printf("self-update requested: current=%s latest=%s force=%t", config.Version, release.TagName, force)
-		s.checkSelfUpdateWithVerifier(context.Background(), config, updateNowVerifier)
+		run()
+		s.updateMu.Lock()
+		s.updateNowVersion = ""
+		s.updateForce.Store(false)
+		s.updateMu.Unlock()
 	}()
-	return result, nil
 }
 
 func (s *Server) handleSettingsUpdate(w http.ResponseWriter, r *http.Request) {
@@ -155,11 +157,11 @@ func (s *Server) updateStatus() UpdateStatus {
 		current = AgentVersion
 	}
 	s.updateMu.RLock()
-	pending := s.updatePending
+	pending := s.updatePending || s.updateNowVersion != ""
 	s.updateMu.RUnlock()
 	status := UpdateStatus{
 		Current:       current,
-		Updating:      s.updateNowRunning.Load() || pending,
+		Updating:      pending,
 		ActiveBridges: s.ActiveBridges(),
 		Error:         s.lastUpdateError(),
 	}

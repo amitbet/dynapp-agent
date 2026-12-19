@@ -148,8 +148,10 @@ func DefaultSelfUpdateConfig() SelfUpdateConfig {
 }
 
 type githubRelease struct {
-	TagName string        `json:"tag_name"`
-	Assets  []githubAsset `json:"assets"`
+	TagName    string        `json:"tag_name"`
+	Assets     []githubAsset `json:"assets"`
+	Draft      bool          `json:"draft"`
+	Prerelease bool          `json:"prerelease"`
 }
 
 type githubAsset struct {
@@ -239,7 +241,7 @@ func (s *Server) checkSelfUpdate(ctx context.Context, config SelfUpdateConfig) {
 
 func (s *Server) checkSelfUpdateWithVerifier(ctx context.Context, config SelfUpdateConfig, verifySignature func(string) error) {
 	log.Printf("self-update check started: current=%s repository=%s", config.Version, config.Repository)
-	release, err := fetchLatestRelease(ctx, config)
+	release, assets, err := findAgentUpdate(ctx, config)
 	if err != nil {
 		s.updateFailed("update check failed: %v", err)
 		return
@@ -254,12 +256,11 @@ func (s *Server) checkSelfUpdateWithVerifier(ctx context.Context, config SelfUpd
 			release.TagName, attempt.At.Format(time.RFC3339), attempt.At.Add(updateAttemptBackoff).Format(time.RFC3339))
 		return
 	}
-	assets, err := selectAgentAssets(release, release.TagName)
-	if err != nil {
-		s.updateFailed("release %s has no %s asset: %v", release.TagName, runtime.GOOS, err)
-		return
-	}
-	path, expected, err := s.stageAgentUpdate(ctx, assets, release.TagName, verifySignature)
+	s.applyAgentUpdate(ctx, config, release.TagName, assets, verifySignature)
+}
+
+func (s *Server) applyAgentUpdate(ctx context.Context, config SelfUpdateConfig, tag string, assets agentReleaseAssets, verifySignature func(string) error) {
+	path, expected, err := s.stageAgentUpdate(ctx, assets, tag, verifySignature)
 	if err != nil {
 		s.updateFailed("update download failed: %v", err)
 		return
@@ -269,7 +270,7 @@ func (s *Server) checkSelfUpdateWithVerifier(ctx context.Context, config SelfUpd
 		return
 	}
 	if force {
-		log.Printf("DynApp Shell agent: applying update %s after waiting %s with %d active bridge(s)", release.TagName, config.bridgeUpdateDelay(), s.ActiveBridges())
+		log.Printf("DynApp Shell agent: applying update %s after waiting %s with %d active bridge(s)", tag, config.bridgeUpdateDelay(), s.ActiveBridges())
 	}
 	if !s.tryBeginUpdate(force) {
 		return
@@ -282,15 +283,15 @@ func (s *Server) checkSelfUpdateWithVerifier(ctx context.Context, config SelfUpd
 		if library := StagedCompanionLibrary(path); library != "" {
 			_ = os.Remove(library)
 		}
-		s.updateFailed("staged update %s failed re-verification: %v", release.TagName, err)
+		s.updateFailed("staged update %s failed re-verification: %v", tag, err)
 		return
 	}
 	// Recorded first: if the update kills this process without installing
 	// (antivirus stopping a helper, for example), the next run backs off.
-	s.recordUpdateAttempt(normalizedReleaseVersion(release.TagName))
-	if err := config.OnUpdate(ctx, path, normalizedReleaseVersion(release.TagName)); err != nil {
+	s.recordUpdateAttempt(normalizedReleaseVersion(tag))
+	if err := config.OnUpdate(ctx, path, normalizedReleaseVersion(tag)); err != nil {
 		s.cancelUpdate()
-		s.updateFailed("applying update %s failed: %v", release.TagName, err)
+		s.updateFailed("applying update %s failed: %v", tag, err)
 	}
 }
 
@@ -365,15 +366,56 @@ func fetchLatestRelease(ctx context.Context, config SelfUpdateConfig) (githubRel
 	return fetchRelease(ctx, config, "latest")
 }
 
+// findAgentUpdate checks recent stable releases when the latest is missing
+// assets for this platform. The selected version must advance the install.
+func findAgentUpdate(ctx context.Context, config SelfUpdateConfig) (githubRelease, agentReleaseAssets, error) {
+	latest, err := fetchLatestRelease(ctx, config)
+	if err != nil || !newerRelease(latest.TagName, config.Version) {
+		return latest, agentReleaseAssets{}, err
+	}
+	assets, err := selectAgentAssets(latest, latest.TagName)
+	if err == nil {
+		return latest, assets, nil
+	}
+	latestErr := fmt.Errorf("release %s has no usable %s asset: %w", latest.TagName, runtime.GOOS, err)
+	if !errors.Is(err, errMissingAgentAsset) {
+		return latest, agentReleaseAssets{}, latestErr
+	}
+
+	var releases []githubRelease
+	if err := fetchReleaseJSON(ctx, config, "?per_page=20", &releases); err != nil {
+		return latest, agentReleaseAssets{}, fmt.Errorf("%w; check previous releases: %w", latestErr, err)
+	}
+	best := githubRelease{TagName: config.Version}
+	for _, release := range releases {
+		if release.Draft || release.Prerelease || !newerRelease(latest.TagName, release.TagName) || !newerRelease(release.TagName, best.TagName) {
+			continue
+		}
+		if candidate, err := selectAgentAssets(release, release.TagName); err == nil {
+			best, assets = release, candidate
+		}
+	}
+	if assets.Binary.Name == "" {
+		return latest, agentReleaseAssets{}, latestErr
+	}
+	return best, assets, nil
+}
+
 // fetchRelease reads releases/latest or releases/tags/<tag>.
 func fetchRelease(ctx context.Context, config SelfUpdateConfig, which string) (githubRelease, error) {
+	var release githubRelease
+	err := fetchReleaseJSON(ctx, config, "/"+which, &release)
+	return release, err
+}
+
+func fetchReleaseJSON(ctx context.Context, config SelfUpdateConfig, suffix string, dest any) error {
 	if !validRepository(config.Repository) {
-		return githubRelease{}, errors.New("invalid GitHub repository")
+		return errors.New("invalid GitHub repository")
 	}
 	base := strings.TrimRight(config.APIBaseURL, "/")
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/repos/"+config.Repository+"/releases/"+which, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/repos/"+config.Repository+"/releases"+suffix, nil)
 	if err != nil {
-		return githubRelease{}, err
+		return err
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
 	request.Header.Set("User-Agent", "dynapp-shell-agent/"+config.Version)
@@ -383,18 +425,16 @@ func fetchRelease(ctx context.Context, config SelfUpdateConfig, which string) (g
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return githubRelease{}, err
+		return err
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return githubRelease{}, fmt.Errorf("GitHub returned HTTP %d", response.StatusCode)
+		return fmt.Errorf("GitHub returned HTTP %d", response.StatusCode)
 	}
-	var release githubRelease
-	if err := json.NewDecoder(io.LimitReader(response.Body, 2*1024*1024)).Decode(&release); err != nil {
-		return githubRelease{}, err
-	}
-	return release, nil
+	return json.NewDecoder(io.LimitReader(response.Body, 4*1024*1024)).Decode(dest)
 }
+
+var errMissingAgentAsset = errors.New("required release asset is missing")
 
 type agentReleaseAssets struct {
 	Binary, Checksum, Signature githubAsset
@@ -442,10 +482,10 @@ func selectAgentAssets(release githubRelease, tag string) (agentReleaseAssets, e
 		}
 	}
 	if assets.Binary.Name == "" || assets.Checksum.Name == "" || assets.Binary.BrowserURL == "" || assets.Checksum.BrowserURL == "" {
-		return agentReleaseAssets{}, errors.New("binary or checksum sidecar is missing")
+		return agentReleaseAssets{}, fmt.Errorf("%w: binary or checksum sidecar", errMissingAgentAsset)
 	}
 	if assets.Signature.Name == "" || assets.Signature.BrowserURL == "" {
-		return agentReleaseAssets{}, errors.New("detached .sig signature asset is missing")
+		return agentReleaseAssets{}, fmt.Errorf("%w: detached .sig signature", errMissingAgentAsset)
 	}
 	if assets.Binary.Size <= 0 || assets.Binary.Size > maxAgentBinaryBytes {
 		return agentReleaseAssets{}, errors.New("binary size is invalid")
@@ -454,7 +494,7 @@ func selectAgentAssets(release githubRelease, tag string) (agentReleaseAssets, e
 	// keeps the Go decoder. One that ships it must ship it whole.
 	if assets.Library.Name != "" {
 		if assets.Library.BrowserURL == "" || assets.LibraryChecksum.BrowserURL == "" || assets.LibrarySignature.BrowserURL == "" {
-			return agentReleaseAssets{}, errors.New("companion library checksum or signature is missing")
+			return agentReleaseAssets{}, fmt.Errorf("%w: companion library, checksum or signature", errMissingAgentAsset)
 		}
 		if assets.Library.Size <= 0 || assets.Library.Size > maxCompanionLibraryBytes {
 			return agentReleaseAssets{}, errors.New("companion library size is invalid")
