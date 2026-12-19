@@ -242,8 +242,7 @@ func TestRejectAmbiguousVideoClock(t *testing.T) {
 	}
 }
 
-// An open GOP with leading pictures cannot be an independent HLS cut.
-// It can still be copied intact as part of a bounded previous fragment.
+// Open GOPs must support both random access and lossless continuous playback.
 func TestHEVCOpenGOP(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires ffmpeg")
@@ -255,7 +254,7 @@ func TestHEVCOpenGOP(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "open.mkv")
-	args := []string{"-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=9", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=9", "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast", "-x265-params", "open-gop=1:keyint=72:bframes=3:b-adapt=0:scenecut=0:log-level=error:pools=1", "-c:a", "aac", path}
+	args := []string{"-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=66", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=66", "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast", "-x265-params", "open-gop=1:keyint=240:bframes=3:b-adapt=0:scenecut=0:log-level=error:pools=1", "-c:a", "aac", path}
 	if out, err := exec.Command("ffmpeg", args...).CombinedOutput(); err != nil {
 		t.Skipf("fixture unavailable: %s", out)
 	}
@@ -265,7 +264,7 @@ func TestHEVCOpenGOP(t *testing.T) {
 	}
 	defer f.Close()
 	ctx := context.Background()
-	p, err := Open(ctx, f, 2, 0, 1)
+	p, err := Open(ctx, f, 6, 0, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,15 +272,35 @@ func TestHEVCOpenGOP(t *testing.T) {
 	for i, b := range p.video {
 		if b.cra && b.pts != p.decode[i] {
 			leading++
-			if b.sync {
-				t.Fatal("unsafe CRA cut")
+			if !b.sync || !p.video[i+1].leading {
+				t.Fatal("missing CRA or leading flag")
 			}
 		}
 	}
 	if leading == 0 {
 		t.Fatal("fixture lacks reordered CRA")
 	}
-	t.Logf("segments %v, suppressed %d unsafe boundaries", p.Durations, leading)
+	t.Logf("segments %v, %d reordered CRA boundaries", p.Durations, leading)
+	if len(p.Durations) != 7 {
+		t.Fatal("expected seven bounded fragments")
+	}
+	var start float64
+	for i, dur := range p.Durations {
+		part, err := p.Fragment(ctx, f, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("ffmpeg", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-")
+		cmd.Stdin = bytes.NewReader(append(bytes.Clone(p.init), part...))
+		if out, err := cmd.CombinedOutput(); err != nil || len(out) > 0 {
+			t.Fatalf("seek %d %v %s", i, err, out)
+		}
+		s := p.segments[i]
+		if math.Abs(float64(p.video[s.videoStart].pts)/1000-start) > .025 || math.Abs(float64(s.audioStart*1024-1024)/48000-start) > .025 {
+			t.Fatal("seek drift", i, start, p.video[s.videoStart].pts, p.audio[s.audioStart].pts)
+		}
+		start += dur
+	}
 	var joined bytes.Buffer
 	for i := -1; i < len(p.Durations); i++ {
 		data, err := p.Fragment(ctx, f, i)

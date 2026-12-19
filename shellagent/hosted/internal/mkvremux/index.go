@@ -120,12 +120,13 @@ type track struct {
 }
 
 type packet struct {
-	offset int64
-	size   uint32
-	pts    uint32
-	sync   bool
-	cra    bool // HEVC clean random access picture
-	laced  bool // continuation AAC packet with no independent timestamp
+	offset  int64
+	size    uint32
+	pts     uint32
+	sync    bool
+	leading bool // derived from the CRA presentation window, never persisted
+	cra     bool // HEVC clean random access picture
+	laced   bool // continuation AAC packet with no independent timestamp
 }
 
 type source struct {

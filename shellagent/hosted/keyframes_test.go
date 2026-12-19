@@ -105,6 +105,36 @@ func measureKeyframes(t *testing.T, path string, synthetic bool) {
 				seg++
 			}
 			dir := t.TempDir()
+			if native != nil && native.mkv != nil {
+				var at float64
+				for i, duration := range native.durations {
+					if at+duration <= seconds {
+						at += duration
+						continue
+					}
+					init, e := native.mkv.Fragment(ctx, f, -1)
+					if e != nil {
+						t.Fatal(e)
+					}
+					part, e := native.mkv.Fragment(ctx, f, i)
+					if e != nil {
+						t.Fatal(e)
+					}
+					file := filepath.Join(dir, "native.mp4")
+					if e = os.WriteFile(file, append(init, part...), 0600); e != nil {
+						t.Fatal(e)
+					}
+					vp, ap := firstPTS(t, "ffprobe", file)
+					t.Logf("native seek segment %d start %.3fs length %.3fs video %.3fs audio %.3fs longest %.3fs", i, at, duration, vp, ap, slices.Max(native.durations))
+					if math.Abs(vp-at) > .15 || math.Abs(vp-ap) > .15 {
+						t.Fatal("native seek drift")
+					}
+					if out, e := exec.Command("ffmpeg", "-v", "error", "-xerror", "-i", file, "-f", "null", "-").CombinedOutput(); e != nil || len(out) > 0 {
+						t.Fatalf("native decode %v %s", e, out)
+					}
+					break
+				}
+			}
 			spec.AudioCodec = "aac"
 			spec.VideoCodec = "copy"
 			spec.AudioBitrate = 256000

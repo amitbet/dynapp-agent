@@ -681,8 +681,10 @@ subtitle tracks. Check player codec and channel support before requesting
 copy, and deliver compatible subtitles separately. Matroska supports
 fixed, Xiph and EBML AAC lacing, with a two-second indexing budget,
 600,000 selected packets and a 24 MiB/60 second limit per fragment.
-Cuts skip HEVC CRA pictures with leading frames. Files without enough
-independent boundaries or with changing video parameters fall back.
+HEVC clean random access (CRA) cuts retain leading pictures in decode
+order for continuous playback. Playlist and audio boundaries follow CRA
+presentation times. Players can skip leading pictures on random access.
+Files with ambiguous timing or changing video parameters fall back.
 
 During library scans, `media.indexKeyframes` accepts `{files: [{path, size, modified}]}`
 in batches of up to 128. The JavaScript helper takes the files array directly.
@@ -692,7 +694,7 @@ opens authorized files and writes versioned indexes under its private data
 directory. Existing `server.files` and `server.media` transcode grants apply.
 Playback checks file identity, size, mtime, stream indexes and the checksum.
 The cache holds keyframe clocks and, for supported MKV tracks, sample offsets
-for independent native cuts. The default track pair is precomputed. Other
+for native fragment cuts. The default track pair is precomputed. Other
 pairs retain live planning. Old entries are pruned near 2 GiB. A timeout
 during live planning also queues a background retry for the next play.
 

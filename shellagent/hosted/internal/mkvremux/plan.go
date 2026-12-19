@@ -88,13 +88,18 @@ func (p *Plan) videoClock(t track) error {
 			return unsupported
 		}
 		if b.sync && b.pts != d[i] {
-			// A CRA picture can precede RASL pictures in decode order.
-			// Keep that open GOP with its references in the same fragment.
-			// The byte and duration limits still apply to the larger segment.
-			if !b.cra || i == 0 || b.pts < d[i] {
+			// HEVC decodes the CRA before the leading pictures that belong
+			// just before it in presentation order. Require exactly that
+			// contiguous group, with no pictures from an earlier GOP.
+			if t.codec != hevcCodec || !b.cra || i == 0 || b.pts < d[i] {
 				return unsupported
 			}
-			v[i].sync = false
+			for j := i + 1; d[j-1] < b.pts; j++ {
+				if j >= len(v) || v[j].sync || v[j].pts < d[i] || v[j].pts >= b.pts {
+					return unsupported
+				}
+				v[j].leading = true
+			}
 		}
 		if d[i] > b.pts {
 			p.shift = max(p.shift, d[i]-b.pts)
@@ -244,15 +249,21 @@ func (p *Plan) prepare(s *source, seconds float64) error {
 func (p *Plan) split(rate, trim int64, seconds float64) error {
 	vs, as := 0, 0
 	for i := 1; i <= len(p.video); i++ {
+		// EXTINF and AAC follow the presentation time of the first
+		// displayable picture on a seek. Keep tfdt and all video samples
+		// on the original decode grid for uninterrupted playback.
 		end := p.decode[i]
-		if i < len(p.video) && (!p.video[i].sync || float64(end) < float64(len(p.segments)+1)*seconds*1000) {
-			continue
+		if i < len(p.video) {
+			end = p.video[i].pts
+			if !p.video[i].sync || float64(end) < float64(len(p.segments)+1)*seconds*1000 {
+				continue
+			}
 		}
-		start := p.decode[vs]
+		start := p.video[vs].pts
 		if vs == 0 {
 			start = 0
 		}
-		if end-start > 60_000 || len(p.segments) >= 20000 {
+		if end <= start || end-start > 60_000 || len(p.segments) >= 20000 {
 			return fmt.Errorf("%w: independent segment exceeds 60s or segment count limit", unsupported)
 		}
 		ae := len(p.audio)
@@ -264,7 +275,7 @@ func (p *Plan) split(rate, trim int64, seconds float64) error {
 		}
 		var n int64
 		for _, b := range p.video[vs:i] {
-			if b.pts < start || b.pts >= end {
+			if b.pts < p.decode[vs] || b.pts >= p.decode[i] {
 				return unsupported
 			}
 			n += int64(b.size)
@@ -319,6 +330,11 @@ func (p *Plan) Fragment(ctx context.Context, file *os.File, index int) ([]byte, 
 		flags := uint32(0x02000000)
 		if track == 1 && !b.sync {
 			flags = 0x01010000
+			if b.leading {
+				// ISO BMFF is_leading=1. Keep these for continuous decode,
+				// but a decoder entering at CRA may lack their references.
+				flags |= 1 << 26
+			}
 		}
 		return f.AddSampleToTrack(mp4.Sample{Flags: flags, Dur: dur, Size: b.size, CompositionTimeOffset: offset}, track, dts)
 	}
