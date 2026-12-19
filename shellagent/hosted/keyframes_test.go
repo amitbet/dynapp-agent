@@ -172,7 +172,9 @@ func measureKeyframes(t *testing.T, path string, synthetic bool) {
 			if err != nil || !strings.Contains(string(out), "aac,LC,mp4a,2") || (plan.copyHEVC && !strings.Contains(string(out), "hvc1")) {
 				t.Fatalf("unexpected streams %s %v", out, err)
 			}
-			if out, e := exec.Command("ffmpeg", "-v", "error", "-xerror", "-i", sample, "-f", "null", "-").CombinedOutput(); e != nil || len(out) > 0 {
+			// Preserve sub-frame timestamp differences. Rounding to the nominal
+			// frame rate can give the null muxer duplicate DTS on CRA seeks.
+			if out, e := exec.Command("ffmpeg", "-v", "error", "-xerror", "-i", sample, "-fps_mode", "passthrough", "-enc_time_base:v", "1:90000", "-f", "null", "-").CombinedOutput(); e != nil || len(out) > 0 {
 				t.Fatalf("resumed decode %v %s", e, out)
 			}
 			vp, ap := firstPTS(t, "ffprobe", sample)
