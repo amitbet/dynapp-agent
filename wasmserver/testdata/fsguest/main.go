@@ -119,6 +119,8 @@ func init() {
 				return wasmserver.JSON(200, escapeChecks(root)), nil
 			case "/fill":
 				return wasmserver.JSON(200, fill(req.Query["p"])), nil
+			case "/rm":
+				return wasmserver.JSON(200, map[string]any{"err": errText(os.Remove(req.Query["p"]))}), nil
 			case "/usage":
 				used, quota, err := wasmserver.Disk.Usage()
 				return wasmserver.JSON(200, map[string]any{"used": used, "quota": quota, "err": errText(err)}), nil
@@ -130,9 +132,33 @@ func init() {
 				if dir := req.Query["mkdir"]; dir != "" {
 					_ = os.MkdirAll(dir, 0o700)
 				}
-				n, err := wasmserver.Media.Convert(wasmserver.ConvertOptions{To: req.Query["to"], TranscodeBody: wasmserver.TranscodeBody{
+				maxBytes, _ := strconv.ParseInt(req.Query["max"], 10, 64)
+				n, err := wasmserver.Media.Convert(wasmserver.ConvertOptions{To: req.Query["to"], MaxBytes: maxBytes, TranscodeBody: wasmserver.TranscodeBody{
 					Path: req.Query["p"], Container: "mp4", VideoCodec: "h264", AudioCodec: "aac"}})
 				return wasmserver.JSON(200, map[string]any{"bytes": n, "err": errText(err)}), nil
+			case "/servechecked":
+				// Check the open file, then (replace=1) let a concurrent
+				// writer replace it before the host streams the path.
+				g := req.Query["g"]
+				f, err := os.Open(g)
+				if err != nil {
+					return wasmserver.Text(500, err.Error()), nil
+				}
+				info, err := f.Stat()
+				f.Close()
+				if err != nil {
+					return wasmserver.Text(500, err.Error()), nil
+				}
+				if req.Query["replace"] == "1" {
+					if err := os.WriteFile(g+".new", []byte("replaced!"), 0o600); err != nil {
+						return wasmserver.Text(500, err.Error()), nil
+					}
+					if err := os.Rename(g+".new", g); err != nil {
+						return wasmserver.Text(500, err.Error()), nil
+					}
+				}
+				size := info.Size()
+				return &wasmserver.Response{File: &wasmserver.FileBody{GuestPath: g, Size: &size, ModTimeUnixNano: info.ModTime().UnixNano()}}, nil
 			case "/serve":
 				return &wasmserver.Response{File: &wasmserver.FileBody{GuestPath: req.Query["g"], Path: req.Query["p"]}}, nil
 			}

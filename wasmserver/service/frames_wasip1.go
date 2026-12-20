@@ -10,6 +10,13 @@ import (
 	"github.com/amitbet/dynapp-agent/wasmserver/internal/rt"
 )
 
+// inFrame is set while serveFrame runs a frame handler on the event loop.
+// Frame handlers (SQL functions) must compute from their arguments only,
+// so no other goroutine runs meanwhile unless the handler blocks.
+var inFrame bool
+
+var errInFrame = []byte(`{"error":{"code":"InvalidState","message":"host calls are not allowed inside a SQL function: compute from the arguments only"}}`)
+
 // frameOut is the reply buffer of serveFrame; only the event loop uses it,
 // and the host copies the reply before quick returns.
 var frameOut = make([]byte, 0, 16<<10)
@@ -25,7 +32,9 @@ func serveFrame(event []byte) []byte {
 		out = append(out, 1)
 		out = append(out, fmt.Sprintf("this server has no handler for frame kind %d", event[1])...)
 	} else {
+		inFrame = true
 		out = runFrame(handler, event[frameHeaderSize:], out)
+		inFrame = false
 	}
 	next := quickReply("service.frame", out)
 	if cap(out) <= 1<<20 {

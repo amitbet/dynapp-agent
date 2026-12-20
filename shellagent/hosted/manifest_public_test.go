@@ -177,3 +177,53 @@ func TestCoversPublicChanges(t *testing.T) {
 		t.Error("adding server.http must pause automatic updates")
 	}
 }
+
+func TestParseLANConfigKey(t *testing.T) {
+	withKey := func(config map[string]any, mutate func(http map[string]any)) map[string]any {
+		return publicBlock(t, func(b map[string]any) {
+			if config != nil {
+				b["config"] = append(b["config"].([]any), config)
+			}
+			http := b["http"].(map[string]any)
+			http["lanConfigKey"] = "shareOnLan"
+			if mutate != nil {
+				mutate(http)
+			}
+		})
+	}
+	field := func(extra map[string]any) map[string]any {
+		f := map[string]any{"key": "shareOnLan", "type": "boolean", "label": "Share on the local network"}
+		for k, v := range extra {
+			f[k] = v
+		}
+		return f
+	}
+	spec, err := ParseSpec(withKey(field(map[string]any{"default": false}), nil))
+	if err != nil || spec.HTTP.LANConfigKey != "shareOnLan" {
+		t.Fatalf("%+v %v", spec, err)
+	}
+	if spec.PublicLAN(map[string]any{}) || spec.PublicLAN(map[string]any{"shareOnLan": false}) || !spec.PublicLAN(map[string]any{"shareOnLan": true}) {
+		t.Fatal("PublicLAN does not follow the owner's switch")
+	}
+	for name, block := range map[string]map[string]any{
+		"missing entry":    withKey(nil, nil),
+		"not boolean":      withKey(map[string]any{"key": "shareOnLan", "type": "string", "label": "x"}, nil),
+		"defaults to true": withKey(field(map[string]any{"default": true}), nil),
+		"without lan":      withKey(field(nil), func(h map[string]any) { h["lan"] = false }),
+		"not a string":     withKey(field(nil), func(h map[string]any) { h["lanConfigKey"] = true }),
+		"empty":            withKey(field(nil), func(h map[string]any) { h["lanConfigKey"] = "" }),
+	} {
+		if _, err := ParseSpec(block); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// lan: true without a key still exposes the listener as before.
+	plain, _ := ParseSpec(publicBlock(t, nil))
+	if !plain.PublicLAN(nil) {
+		t.Fatal("plain lan: true")
+	}
+	// Adding the switch needs no review; dropping it does.
+	if !plain.covers(spec) || spec.covers(plain) {
+		t.Fatal("lanConfigKey change misclassified")
+	}
+}

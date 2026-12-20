@@ -56,6 +56,15 @@ func init() {
 	sqldriver.RegisterFunction("same_value", 1, true, func(args []driver.Value) (driver.Value, error) {
 		return args[0], nil
 	})
+	sqldriver.RegisterFunction("host_inside", 0, false, func([]driver.Value) (driver.Value, error) {
+		// A host call inside a function fails at once (it must not).
+		var out any
+		err := wasmserver.Call("config.get", map[string]any{}, &out)
+		if err == nil {
+			return "no error", nil
+		}
+		return err.Error(), nil
+	})
 	sqldriver.RegisterFunction("crash_now", 0, false, func([]driver.Value) (driver.Value, error) {
 		os.Exit(3)
 		return nil, nil
@@ -244,6 +253,10 @@ func route(db *sql.DB, req *wasmserver.Request) (any, error) {
 			return nil, errors.New("accepted a foreign value")
 		}
 		return err.Error(), nil
+	case "/host-inside":
+		var got string
+		err := db.QueryRow(`SELECT host_inside()`).Scan(&got)
+		return got, err
 	case "/crash":
 		_, err := db.Exec(`SELECT crash_now()`)
 		return nil, err

@@ -36,10 +36,16 @@ capabilities. Put `"db.v2"` in `server.requires` to refuse older agents.
   (`SELECT … FROM curation.likes`). `"main"` in `attach` attaches
   `db.sqlite` under the schema name `store` (SQLite reserves `main`).
   A name may appear once per connection.
-- `readOnly: true` sets `PRAGMA query_only=ON`; writes fail with
-  `attempt to write a readonly database`.
-- Every connection uses WAL, `busy_timeout=5000` and `foreign_keys=ON`,
-  like the default connection.
+- `readOnly: true` opens the main database and every attachment with
+  SQLite's read-only flag (`mode=ro`), and sets `PRAGMA query_only=ON`
+  besides. Writes fail with `attempt to write a readonly database`, even
+  after SQL turns `query_only` off, and opening the handle changes no
+  file (it does not set the journal mode). A declared database that does
+  not exist yet is first created empty (in WAL mode). A read-only handle
+  reads a WAL database while other handles write it, so a server can
+  keep one writer and a pool of readers.
+- Every writable connection uses WAL; every connection uses
+  `busy_timeout=5000` and `foreign_keys=ON`, like the default connection.
 - After attaching, the host lowers `SQLITE_LIMIT_ATTACHED` to the number of
   attached databases, so SQL can never `ATTACH` or `VACUUM INTO` another
   file, and refuses statements containing the keyword `DETACH`. The default

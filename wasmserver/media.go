@@ -18,6 +18,14 @@ type FileBody struct {
 	ContentType string `json:"contentType,omitempty"`
 	// Download, when set, sends Content-Disposition: attachment with this name.
 	Download string `json:"download,omitempty"`
+	// Size and ModTimeUnixNano, when set, describe the file the server
+	// checked (from Stat on its open file). The host then serves the file
+	// only if the one it opens has the same size and modification time,
+	// and otherwise answers 503 with Retry-After, so a file replaced in
+	// between is never served in place of the one checked. Older agents
+	// ignore them. ServeGuestFileChecked fills them.
+	Size            *int64 `json:"size,omitempty"`
+	ModTimeUnixNano int64  `json:"modTimeUnixNano,omitempty"`
 }
 
 // BlobBody streams a server.blobs object with Range support.
@@ -273,6 +281,11 @@ func (mediaAPI) Extract(path string, options ExtractOptions) ([]byte, error) {
 type ConvertOptions struct {
 	TranscodeBody
 	To string `json:"to"`
+	// MaxBytes caps the output's size. 0 means 4 × the input's size, at
+	// least 64 MiB. The agent reserves the cap (or the free space, when
+	// less) in the disk quota for the whole conversion; an output that
+	// reaches it fails with code NoSpace.
+	MaxBytes int64 `json:"maxBytes,omitempty"`
 }
 
 // Convert runs ffmpeg on the host and writes a complete file (MP4 with its

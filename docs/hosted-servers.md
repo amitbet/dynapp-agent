@@ -521,7 +521,8 @@ The wire contract is section 4c of the DynApp repository's
 Everything is generic: any server that speaks a third-party protocol or
 serves large files can use it. Capability names for `server.requires`:
 `http.public`, `fs.read`, `media.tools`, `media.transcode`, `body.stream`,
-`ws` (and `ws.binary`, below; `fs.wasi` and `fs.watch` are further down). `runtimeInfo` also reports `mediaTools` and `imageDecoder`.
+`ws` (and `ws.binary`, below; `http.lanConfig` next to the LAN rules;
+`fs.wasi` and `fs.watch` are further down). `runtimeInfo` also reports `mediaTools` and `imageDecoder`.
 
 WebSockets work on both listeners: `server.http.websocket` paths upgrade
 on the public listener, and `server.websocket` paths on the
@@ -551,6 +552,25 @@ Like other host calls, media and image work pauses the call watchdog, so it
 does not count against the 10 s budget; the 3-minute wall clock still
 applies. The agent passes LAN addresses only while its own LAN listener is
 on (`ListenerMode` `lan`); otherwise the public listener is loopback-only.
+
+`server.http.lan: true` lets the public listener bind the LAN addresses as
+well. A package can leave that choice to the owner with
+`server.http.lanConfigKey` (capability `http.lanConfig`; list it in
+`server.requires` so older agents, which ignore the key and expose the
+listener on `lan` alone, refuse the package):
+
+```json
+"http": { "lan": true, "lanConfigKey": "shareOnLan" },
+"config": [{ "key": "shareOnLan", "type": "boolean", "label": "Share on the local network" }]
+```
+
+The key must name a `boolean` config entry whose default is absent or
+`false`: the owner turns it on. LAN sockets are bound only while `lan` is
+true and that entry is `true` (and the agent's LAN listener is on).
+Changing the entry restarts the server, so the listener follows at once.
+`lan: true` without a key behaves as before. An update that drops the key
+from a package that had one widens exposure and pauses automatic updates;
+adding a key does not.
 
 ### Safety rules
 

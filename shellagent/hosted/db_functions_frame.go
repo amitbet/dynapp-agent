@@ -188,6 +188,11 @@ func (inst *serviceInstance) callSQLFunctionFrame(frame []byte) ([]byte, error) 
 	inst.mu.Unlock()
 	frame[0], frame[1] = frameMarker, frameKindSQLFunction
 	binary.LittleEndian.PutUint64(frame[2:frameHeaderSize], id)
+	if missed := inst.frameMissAt.Swap(0); missed != 0 {
+		// frameReply gave up waiting for this frame; learn how long it
+		// would have had to wait.
+		inst.frameSpin.observe(time.Duration(time.Now().UnixNano() - missed))
+	}
 	return inst.awaitSQLFunction(id, frame)
 }
 
@@ -197,7 +202,8 @@ func (inst *serviceInstance) callSQLFunctionFrame(frame []byte) ([]byte, error) 
 // {"result":null}: a statement calling a function per row sends the next
 // call within microseconds, and handing it over here skips the doorbell
 // and the guest's idle wait. The guest's thread spins meanwhile (outside
-// its CPU budget, like any host call).
+// its CPU budget, like any host call), for a time adaptiveSpin sizes from
+// the previous gap between frames.
 func (inst *serviceInstance) frameReply(args []byte, takeNext bool) string {
 	if len(args) < 8 {
 		return encodeReply(nil, invalid("service.frame takes an id and a reply"))
@@ -212,17 +218,22 @@ func (inst *serviceInstance) frameReply(args []byte, takeNext bool) string {
 	}
 	ev.reply <- args[8:]
 	if takeNext {
-		for spinUntil := time.Now().Add(sqlFunctionSpin); time.Now().Before(spinUntil) && !inst.isDead(); {
+		start := time.Now()
+		for spinUntil := start.Add(inst.frameSpin.budget()); time.Now().Before(spinUntil) && !inst.isDead(); {
 			inst.mu.Lock()
 			if len(inst.queue) > 0 {
 				next := inst.queue[0]
 				inst.queue = inst.queue[1:]
 				inst.mu.Unlock()
+				inst.frameSpin.observe(time.Since(start))
 				return string(next.message)
 			}
 			inst.mu.Unlock()
 			runtime.Gosched()
 		}
+		// Measured from here when the next frame arrives (a wait longer
+		// than this spin counts as long).
+		inst.frameMissAt.Store(start.UnixNano())
 	}
 	return `{"result":null}`
 }

@@ -92,6 +92,9 @@ func TestSQLFunctionsWasmGuest(t *testing.T) {
 	if got := sqlfnPath(t, sb, "/foreign").(string); !strings.Contains(got, "unpack_text") || !strings.Contains(got, "not packed by this server") {
 		t.Fatal(got)
 	}
+	if got := sqlfnPath(t, sb, "/host-inside").(string); !strings.Contains(got, "not allowed inside a SQL function") {
+		t.Fatalf("a host call inside a SQL function: %s", got)
+	}
 	if n := sqlFunctionBindingCount(); n < 3 {
 		t.Fatalf("%d bindings", n)
 	}

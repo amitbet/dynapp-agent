@@ -17,7 +17,7 @@ func TestDiskRelative(t *testing.T) {
 			t.Errorf("%s: %q %v", guest, got, err)
 		}
 	}
-	for _, bad := range []string{"", "/data", "/data/", "/data/../x", "/data/a/../../x", "/datax/a", "data/a", "/data/.convert/x", "/data/.convert", "/data//a", "/data/a\x00"} {
+	for _, bad := range []string{"", "/data", "/data/", "/data/../x", "/data/a/../../x", "/datax/a", "data/a", "/data//a", "/data/a\x00"} {
 		if got, err := diskRelative(bad); err == nil {
 			t.Errorf("%q accepted as %q", bad, got)
 		}
@@ -108,6 +108,25 @@ func TestMediaConvertGuest(t *testing.T) {
 	var usage struct{ Used, Quota int64 }
 	_, body, _ = fetch("/usage", nil)
 	if err := json.Unmarshal([]byte(body), &usage); err != nil || usage.Used > usage.Quota || usage.Quota != 8<<20 {
+		t.Fatalf("usage %s", body)
+	}
+	// An output that reaches maxBytes fails with NoSpace naming the cap.
+	if _, body, _ := fetch("/rm?p=/data/fill", nil); !strings.Contains(body, `"err":""`) {
+		t.Fatalf("rm: %s", body)
+	}
+	if status, body, _ := fetch(q+"&to=/data/v/capped.mp4&max=2000", nil); status != 200 || !strings.Contains(body, "NoSpace") || !strings.Contains(body, "maxBytes") {
+		t.Fatalf("capped: %d %s", status, body)
+	}
+	// ffmpeg's staging files never appear in /data and are gone afterwards.
+	s, _ := m.get("acme/notes-server")
+	server := s.dir
+	if _, err := os.Stat(filepath.Join(server, "data", "disk", ".convert")); err == nil {
+		t.Fatal("a staging folder in /data")
+	}
+	if entries, _ := os.ReadDir(filepath.Join(server, "data", diskStagingName)); len(entries) != 0 {
+		t.Fatalf("staging leftovers: %v", entries)
+	}
+	if _, body, _ = fetch("/usage", nil); json.Unmarshal([]byte(body), &usage) != nil || usage.Used > usage.Quota {
 		t.Fatalf("usage %s", body)
 	}
 }

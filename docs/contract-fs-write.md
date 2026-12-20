@@ -23,7 +23,10 @@ Capabilities `disk.v1` and `fs.write`, for Wasm servers
   every change, across all of the server's runtimes. A create, write,
   extension or `mkdir` that would pass the quota fails with `ENOSPC`
   ("no space left on device") and writes nothing. Shrinking, overwriting
-  in place and removing always work. `disk.usage {}` returns
+  in place and removing always work. A file removed or replaced (by a
+  rename) while the server still has it open keeps its blocks until its
+  last descriptor closes, so it stays charged, growth included, until
+  then. Renaming a file onto itself frees nothing. `disk.usage {}` returns
   `{usedBytes, quotaBytes}` (Go: `wasmserver.Disk.Usage()`).
 - **Confinement.** `..` past `/data` and symlinks that lead out of it are
   refused for every operation, including a rename's destination.
@@ -36,6 +39,30 @@ Capabilities `disk.v1` and `fs.write`, for Wasm servers
 - If an owner folder's guest path is exactly `/data`, `/data` is the
   private folder and that owner folder is not mounted (`fs.*` still
   reaches it).
+
+## Host writers on `/data`: `media.convert`
+
+`media.convert {…transcode fields, to, maxBytes?}` (capability
+`media.convert`, with `server.media` `"transcode": true` and
+`server.disk`) has ffmpeg write a complete file to `to`, a path under
+`/data` whose folder exists; an existing file there is replaced.
+
+- Before ffmpeg starts, the conversion **reserves** its output cap in the
+  quota: `maxBytes` when given, else 4 × the input's size (at least
+  64 MiB), or the free space when that is less. Reserved bytes are not
+  available to other writes (the server's own, or other conversions)
+  until the conversion ends, so concurrent writers cannot pass the quota
+  together. `disk.usage` reports only what files use.
+- ffmpeg stops at the cap. An output that reaches it fails with code
+  `NoSpace`, naming the cap and what set it.
+- ffmpeg writes into a staging folder beside the disk folder, on the same
+  file system but outside the guest's view, and the finished file is
+  moved into place atomically, where its actual size is charged and the
+  reservation given back. Every other outcome gives the reservation back
+  and deletes the unfinished file; leftovers of an interrupted conversion
+  are deleted when the server starts. The staging folder is never part of
+  snapshots.
+- Go SDK: `wasmserver.Media.Convert(ConvertOptions{…, MaxBytes: n})`.
 
 ## `server.files` with `"write": true` (`fs.write`)
 
@@ -69,5 +96,20 @@ mount answers 403; a missing file 404; a folder 400.
 `path` is ignored. Without it, `path` is a host path under a
 `server.files` root, as before (it requires `server.files`).
 
-Go SDK: `FileBody.GuestPath`, and `wasmserver.ServeGuestFile(w, r,
-guestPath)` under `HTTPHandler` (`ServeFile` keeps taking a host path).
+**Identity precondition.** The agent opens the path after the handler
+returns, so a concurrent writer may have replaced the file the handler
+checked. A `file` body (`guestPath` or `path`) may carry `size` and
+`modTimeUnixNano` from the handler's own `fstat` of the file it checked;
+each is optional. The agent compares them with the file it opens and,
+on any difference, answers 503 with `Retry-After: 1` (code
+`Unavailable`) instead of serving other content.
+
+```json
+{ "file": { "guestPath": "/data/thumbs/x.jpg", "size": 18234, "modTimeUnixNano": 1714979289123456789 } }
+```
+
+Go SDK: `FileBody.GuestPath` (and `Size`, `ModTimeUnixNano`), and
+`wasmserver.ServeGuestFile(w, r, guestPath)` under `HTTPHandler`
+(`ServeFile` keeps taking a host path). `wasmserver.ServeGuestFileChecked(w,
+r, guestPath, file)` takes the `*os.File` the handler has open and fills
+the precondition from it.

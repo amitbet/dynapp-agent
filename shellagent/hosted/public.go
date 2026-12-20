@@ -185,7 +185,9 @@ func (s *server) startPublic(pkg *Package) error {
 	public := &publicListener{port: port, log: s.log, listeners: map[string]net.Listener{}, admission: newPublicAdmission(),
 		server: &http.Server{Handler: s.publicHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: publicHeaderBytes}}
 	public.serve("loopback", loopback)
-	if spec.LAN && s.m.opts.LANAddresses != nil {
+	// A change to the owner's config restarts the server, and with it
+	// this listener, so the LAN switch (lanConfigKey) is read here.
+	if pkg.Server.PublicLAN(s.config()) && s.m.opts.LANAddresses != nil {
 		public.lan = s.m.opts.LANAddresses
 		public.syncLAN()
 		public.stop, public.done = make(chan struct{}), make(chan struct{})

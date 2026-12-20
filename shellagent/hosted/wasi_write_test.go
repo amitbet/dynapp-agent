@@ -336,6 +336,15 @@ func TestServeGuestPath(t *testing.T) {
 	if status, _, _ := fetch("/serve?g=/data/thumbs", nil); status != 400 {
 		t.Errorf("folder: %d", status)
 	}
+	// An identity precondition: served while the file is the one the
+	// guest checked, refused once it was replaced in between.
+	if status, body, _ := fetch("/servechecked?g=/data/thumbs/f00000.bin", nil); status != 200 || len(body) != 100 {
+		t.Fatalf("checked: %d %q", status, body)
+	}
+	status, body, _ = fetch("/servechecked?g=/data/thumbs/f00000.bin&replace=1", nil)
+	if status != 503 || strings.Contains(body, "replaced!") || !strings.Contains(body, "changed") {
+		t.Fatalf("replaced after the check: %d %q", status, body)
+	}
 }
 
 // TestDiskSnapshots: backups leave data/disk out, and a restore keeps it.
@@ -416,5 +425,177 @@ func TestDiskQuotaConcurrent(t *testing.T) {
 	used, limit := quota.usage()
 	if err != nil || used != measured || used > limit || limit-used >= 1000 {
 		t.Fatalf("used %d, measured %d, limit %d (%v)", used, measured, limit, err)
+	}
+}
+
+// TestRenameOntoSelfKeepsQuota renames a file onto itself and, on a
+// case-insensitive file system, onto a case-only alias: neither frees
+// space, so neither may lower the usage.
+func TestRenameOntoSelfKeepsQuota(t *testing.T) {
+	dir := t.TempDir()
+	quota := &diskQuota{limit: 1 << 20}
+	rfs := &rootFS{root: fileRoot{Path: dir, real: dir}, write: true, quota: quota}
+	f, errno := rfs.OpenFile("file.bin", experimentalsys.O_WRONLY|experimentalsys.O_CREAT, 0o644)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	if _, errno := f.Write(make([]byte, 4096)); errno != 0 {
+		t.Fatal(errno)
+	}
+	f.Close()
+	want := int64(4096 + diskEntryBytes)
+	for i := 0; i < 3; i++ {
+		if errno := rfs.Rename("file.bin", "file.bin"); errno != 0 {
+			t.Fatal(errno)
+		}
+		if used, _ := quota.usage(); used != want {
+			t.Fatalf("rename onto itself: used %d, want %d", used, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "FILE.BIN")); err != nil {
+		t.Log("case-sensitive file system: skipping the case-only rename")
+		return
+	}
+	for i, name := range []string{"FILE.bin", "File.Bin", "file.bin"} {
+		from := []string{"file.bin", "FILE.bin", "File.Bin"}[i]
+		if errno := rfs.Rename(from, name); errno != 0 {
+			t.Fatal(errno)
+		}
+		if used, _ := quota.usage(); used != want {
+			t.Fatalf("case-only rename %s → %s: used %d, want %d", from, name, used, want)
+		}
+	}
+	if measured, err := diskUsage(dir); err != nil || measured != want {
+		t.Fatalf("measured %d (%v), want %d", measured, err, want)
+	}
+}
+
+// TestDiskQuotaOpenUnlinked removes and replaces files the guest still
+// has open: their blocks stay in use until the last close, so they stay
+// charged (and keep charging growth) until then.
+func TestDiskQuotaOpenUnlinked(t *testing.T) {
+	dir := t.TempDir()
+	quota := &diskQuota{limit: 64 << 10}
+	rfs := &rootFS{root: fileRoot{Path: dir, real: dir}, write: true, quota: quota}
+	used := func() int64 { u, _ := quota.usage(); return u }
+	create := func(name string, size int) experimentalsys.File {
+		t.Helper()
+		f, errno := rfs.OpenFile(name, experimentalsys.O_RDWR|experimentalsys.O_CREAT, 0o644)
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		if size > 0 {
+			if _, errno := f.Write(make([]byte, size)); errno != 0 {
+				t.Fatal(errno)
+			}
+		}
+		return f
+	}
+
+	// Open, write, unlink, keep writing: never past the quota.
+	f := create("a.bin", 16<<10)
+	if errno := rfs.Unlink("a.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got := used(); got != 16<<10+diskEntryBytes {
+		t.Fatalf("unlinked while open: used %d", got)
+	}
+	written := 16 << 10
+	for {
+		n, errno := f.Write(make([]byte, 4096))
+		written += n
+		if errno != 0 {
+			if errno != errnoNoSpace {
+				t.Fatal(errno)
+			}
+			break
+		}
+	}
+	if got, _ := quota.usage(); got > quota.limit || int64(written)+diskEntryBytes != got {
+		t.Fatalf("wrote %d to an unlinked file, used %d of %d", written, got, quota.limit)
+	}
+	// A second descriptor (read-only) keeps it charged past the first close.
+	g := create("b.bin", 1024)
+	r, errno := rfs.OpenFile("b.bin", experimentalsys.O_RDONLY, 0)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	f.Close()
+	if got := used(); got != 1024+diskEntryBytes {
+		t.Fatalf("after closing the unlinked file: used %d", got)
+	}
+	if errno := rfs.Unlink("b.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	g.Close()
+	if got := used(); got != 1024+diskEntryBytes {
+		t.Fatalf("one descriptor still open: used %d", got)
+	}
+	r.Close()
+	if got := used(); got != 0 {
+		t.Fatalf("all closed: used %d", got)
+	}
+
+	// Replacing an open destination by rename keeps the old file charged.
+	dst := create("dst.bin", 8<<10)
+	src := create("src.bin", 2<<10)
+	src.Close()
+	if errno := rfs.Rename("src.bin", "dst.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got := used(); got != 10<<10+2*diskEntryBytes {
+		t.Fatalf("replaced while open: used %d", got)
+	}
+	dst.Close()
+	if got := used(); got != 2<<10+diskEntryBytes {
+		t.Fatalf("replaced file closed: used %d", got)
+	}
+	// A new file at a removed path is tracked on its own.
+	again := create("dst2.bin", 10)
+	if errno := rfs.Unlink("dst.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	again.Close()
+	if errno := rfs.Unlink("dst2.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got, err := diskUsage(dir); err != nil || got != 0 || used() != 0 {
+		t.Fatalf("measured %d (%v), used %d", got, err, used())
+	}
+	if len(quota.open) != 0 {
+		t.Fatalf("open files left: %v", quota.open)
+	}
+}
+
+// TestDiskQuotaReservation: bytes reserved for a host writer are not
+// available to the guest's writes until given back.
+func TestDiskQuotaReservation(t *testing.T) {
+	dir := t.TempDir()
+	quota := &diskQuota{limit: 64 << 10}
+	rfs := &rootFS{root: fileRoot{Path: dir, real: dir}, write: true, quota: quota}
+	if got := quota.reserve(60 << 10); got != 60<<10 {
+		t.Fatalf("reserved %d", got)
+	}
+	if got := quota.reserve(60 << 10); got != 4<<10 {
+		t.Fatalf("a second reservation got %d, want the rest", got)
+	}
+	quota.unreserve(4 << 10)
+	f, errno := rfs.OpenFile("a.bin", experimentalsys.O_WRONLY|experimentalsys.O_CREAT, 0o644)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	defer f.Close()
+	if _, errno := f.Write(make([]byte, 8<<10)); errno != errnoNoSpace {
+		t.Fatalf("a write into reserved space: %v", errno)
+	}
+	if _, errno := f.Write(make([]byte, 2<<10)); errno != 0 {
+		t.Fatalf("a write that fits beside the reservation: %v", errno)
+	}
+	quota.unreserve(60 << 10)
+	if _, errno := f.Write(make([]byte, 8<<10)); errno != 0 {
+		t.Fatalf("after the reservation is given back: %v", errno)
+	}
+	if quota.reserve(1<<20) != quota.limit-(10<<10+diskEntryBytes) {
+		t.Fatal("reserve ignores usage")
 	}
 }

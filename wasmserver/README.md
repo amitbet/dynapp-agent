@@ -221,6 +221,9 @@ See [docs/contract-fs-write.md](../docs/contract-fs-write.md).
 - `ServeGuestFile(w, r, "/data/thumbs/x.jpg")` (or
   `Response.File = &FileBody{GuestPath: ...}`) lets the host stream a
   file from any mount with Range support. `GuestPath` wins over `Path`.
+  `ServeGuestFileChecked(w, r, guestPath, openFile)` also sends the open
+  file's size and modification time; the host answers 503 (retry) rather
+  than stream a file replaced since the handler checked it.
 
 Writing 2000 files of 50 KB through `/data` takes about 0.45–0.6 s on an
 M1 Pro (native Go: about 0.15 s).

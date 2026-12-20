@@ -52,7 +52,12 @@ Service mode keeps one instance running for the life of the server:
   is capped by the call budget (default 10 s); each yield restarts the
   budget. There is no wall clock on `dynapp_serve`. Each event still has a
   3 min reply deadline; a missed deadline fails that event only.
-- Limits: 64 events in flight, 256 async ops in flight per instance.
+- Limits: 64 events in flight, 256 async ops outstanding per instance.
+  An op is outstanding from `host_start` until the guest collects its
+  reply with `host_result`, so completed replies the guest has not taken
+  count too. While uncollected replies hold more than 64 MiB, new ops
+  complete at once with code `Busy`. A guest that leaves more than 4096
+  ids uncollected (Busy ones included) traps.
 
 ABI additions (module `dynapp`, all i32):
 
@@ -85,7 +90,8 @@ something to deliver.
 2. Connection handles. `db.open {main?, attach?, readOnly?}` → `{conn}`.
    `main` names a declared database (default: the classic `db.sqlite`);
    `attach` lists declared databases (or `"main"` for `db.sqlite`), attached
-   under their own names; `readOnly` sets `PRAGMA query_only=ON`. After the
+   under their own names; `readOnly` opens every file with SQLite's
+read-only flag (`mode=ro`). After the
    host attaches, `SQLITE_LIMIT_ATTACHED` is lowered to the attached count,
    so SQL can never `ATTACH` or `VACUUM INTO` anything else. `db.close
    {conn}`. At most 16 handles per instance; all close when the runtime

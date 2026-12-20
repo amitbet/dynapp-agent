@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -46,10 +47,37 @@ var (
 	sqlFunctionNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_]{2,63}$`)
 	// sqlFunctionDeadline bounds one callback (tests shorten it).
 	sqlFunctionDeadline = 30 * time.Second
-	// sqlFunctionSpin is how long a callback polls for its reply before
-	// parking.
+	// sqlFunctionSpin is the longest a callback polls for its reply
+	// before parking (and frameReply for the next frame); see
+	// adaptiveSpin.
 	sqlFunctionSpin = 200 * time.Microsecond
 )
+
+// sqlFunctionMinSpin is the spin after a wait that took longer than
+// sqlFunctionSpin.
+const sqlFunctionMinSpin = 20 * time.Microsecond
+
+// adaptiveSpin sizes a busy-wait from the last gap it observed: twice
+// that gap (between sqlFunctionMinSpin and sqlFunctionSpin) when it was
+// short enough to catch by spinning, else sqlFunctionMinSpin. A run of
+// fast callbacks keeps spinning; a slow function, or a statement that
+// calls one rarely, stops burning the full spin on every call.
+type adaptiveSpin struct{ next atomic.Int64 } // ns; 0 until observed
+
+func (s *adaptiveSpin) budget() time.Duration {
+	if n := s.next.Load(); n > 0 {
+		return time.Duration(n)
+	}
+	return sqlFunctionSpin
+}
+
+func (s *adaptiveSpin) observe(gap time.Duration) {
+	next := sqlFunctionMinSpin
+	if gap <= sqlFunctionSpin {
+		next = min(max(2*gap, sqlFunctionMinSpin), sqlFunctionSpin)
+	}
+	s.next.Store(int64(next))
+}
 
 // sqlFunctionSpec is one declared function.
 type sqlFunctionSpec struct {
@@ -447,9 +475,11 @@ func (inst *serviceInstance) awaitSQLFunction(id uint64, message []byte) ([]byte
 	// Spin briefly first: a callback usually answers within tens of
 	// microseconds, and parking this goroutine costs an OS thread wakeup
 	// of about the same size on the way back.
-	for spinUntil := time.Now().Add(sqlFunctionSpin); time.Now().Before(spinUntil); {
+	start := time.Now()
+	for spinUntil := start.Add(inst.callSpin.budget()); time.Now().Before(spinUntil); {
 		select {
 		case reply := <-ev.reply:
+			inst.callSpin.observe(time.Since(start))
 			return reply, nil
 		default:
 			runtime.Gosched()
@@ -459,6 +489,7 @@ func (inst *serviceInstance) awaitSQLFunction(id uint64, message []byte) ([]byte
 	defer timer.Stop()
 	select {
 	case reply := <-ev.reply:
+		inst.callSpin.observe(time.Since(start))
 		return reply, nil
 	case <-inst.dead:
 		select {

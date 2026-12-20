@@ -69,6 +69,106 @@ type diskQuota struct {
 	mu    sync.Mutex
 	used  int64
 	limit int64
+	// reserved is set aside for writers outside the guest's file system
+	// (media.convert's ffmpeg): ordinary writes see limit - reserved.
+	reserved int64
+	// open tracks the files open in the guest by identity, so a file
+	// removed or replaced while open stays charged until its last close
+	// (its blocks are only freed then). Under mu.
+	open map[openFileKey][]*openEntry
+}
+
+// openFileKey buckets open files by device and inode. Where the platform
+// reports neither (Windows), every file shares one bucket and os.SameFile
+// tells them apart.
+type openFileKey struct{ dev, ino uint64 }
+
+// openEntry is one open file and the number of guest descriptors on it.
+// orphaned means its last name was removed or replaced: it is still
+// charged, and the final close refunds it.
+type openEntry struct {
+	key      openFileKey
+	info     fs.FileInfo
+	count    int
+	orphaned bool
+}
+
+func openKeyOf(info fs.FileInfo) openFileKey {
+	st := statOf(info)
+	return openFileKey{dev: st.Dev, ino: st.Ino}
+}
+
+// findOpenLocked returns the entry of the named (not orphaned) file info
+// describes, or nil.
+func (q *diskQuota) findOpenLocked(info fs.FileInfo) *openEntry {
+	if len(q.open) == 0 {
+		return nil
+	}
+	for _, entry := range q.open[openKeyOf(info)] {
+		if !entry.orphaned && os.SameFile(entry.info, info) {
+			return entry
+		}
+	}
+	return nil
+}
+
+// trackOpenLocked counts one more descriptor on the file info describes
+// (from the open descriptor's Stat).
+func (q *diskQuota) trackOpenLocked(info fs.FileInfo) *openEntry {
+	if entry := q.findOpenLocked(info); entry != nil {
+		entry.count++
+		return entry
+	}
+	if q.open == nil {
+		q.open = map[openFileKey][]*openEntry{}
+	}
+	entry := &openEntry{key: openKeyOf(info), info: info, count: 1}
+	q.open[entry.key] = append(q.open[entry.key], entry)
+	return entry
+}
+
+// closeOpenLocked drops one descriptor of entry; file is that descriptor,
+// still open. The last close of an orphaned file refunds it.
+func (q *diskQuota) closeOpenLocked(entry *openEntry, file *os.File) {
+	entry.count--
+	if entry.count > 0 {
+		return
+	}
+	bucket := q.open[entry.key]
+	for i, other := range bucket {
+		if other == entry {
+			bucket = append(bucket[:i], bucket[i+1:]...)
+			break
+		}
+	}
+	if len(bucket) == 0 {
+		delete(q.open, entry.key)
+	} else {
+		q.open[entry.key] = bucket
+	}
+	if entry.orphaned {
+		size := int64(diskEntryBytes)
+		if info, err := file.Stat(); err == nil {
+			size = entrySize(info)
+		}
+		q.used = max(0, q.used-size)
+	}
+}
+
+// removalLocked prepares the removal or replacement of the entry info
+// describes (call it before the removal). freed is what the removal frees
+// now: the entry's size, or nothing while the guest still has the file
+// open, as its blocks stay in use until its last close, which then
+// refunds it. Call commit once the removal succeeded.
+func (q *diskQuota) removalLocked(info fs.FileInfo) (freed int64, commit func()) {
+	var entry *openEntry
+	if q != nil && info.Mode().IsRegular() {
+		entry = q.findOpenLocked(info)
+	}
+	if entry == nil {
+		return entrySize(info), func() {}
+	}
+	return 0, func() { entry.orphaned = true }
 }
 
 // usage returns the bytes in use and the quota.
@@ -77,6 +177,28 @@ func (q *diskQuota) usage() (int64, int64) {
 	defer q.mu.Unlock()
 	return q.used, q.limit
 }
+
+// reserve sets aside up to want bytes of the free space (not already
+// reserved) and returns how many it set aside, 0 when nothing is free.
+// Give them back with unreserve (or unreserveLocked) on every path.
+func (q *diskQuota) reserve(want int64) int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := min(want, q.limit-q.used-q.reserved)
+	if n <= 0 {
+		return 0
+	}
+	q.reserved += n
+	return n
+}
+
+func (q *diskQuota) unreserve(n int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.unreserveLocked(n)
+}
+
+func (q *diskQuota) unreserveLocked(n int64) { q.reserved = max(0, q.reserved-n) }
 
 // diskState lives on the top-level hostAPI: one usage count per server
 // start, shared by all of its runtimes.
@@ -88,9 +210,18 @@ type diskState struct {
 }
 
 // diskFolderName is server.disk's folder inside the server's data folder.
-const diskFolderName = "disk"
+// diskStagingName is a sibling the guest cannot see, on the same file
+// system, where host writers (media.convert) build files before moving
+// them into the disk folder. Neither is part of snapshots; the staging
+// folder only ever holds unfinished files and is emptied at every start.
+const (
+	diskFolderName  = "disk"
+	diskStagingName = "disk-staging"
+)
 
 func (h *hostAPI) diskDir() string { return filepath.Join(h.dataDir, diskFolderName) }
+
+func (h *hostAPI) diskStagingDir() string { return filepath.Join(h.dataDir, diskStagingName) }
 
 // keepDisk moves fromData/disk to toData/disk when only the former
 // exists. Snapshots leave server.disk out: it holds caches and working
@@ -133,6 +264,10 @@ func (h *hostAPI) diskFolder() (fileRoot, *diskQuota, error) {
 		if err != nil {
 			h.disk.err = err
 			return
+		}
+		// Leftovers of conversions interrupted by a crash or restart.
+		if err := os.RemoveAll(h.diskStagingDir()); err != nil && h.log != nil {
+			h.log.Add("warn", "could not empty "+diskStagingName+": "+err.Error())
 		}
 		h.disk.root = fileRoot{Path: dir, Name: "data", real: dir}
 		h.disk.quota = &diskQuota{used: used, limit: h.spec.DiskQuotaBytes()}
@@ -280,7 +415,7 @@ func (r *rootFS) chargeLocked(delta int64) {
 // fitsLocked reports whether growth more bytes fit; the caller holds the
 // lock.
 func (r *rootFS) fitsLocked(growth int64) bool {
-	return r.quota == nil || growth <= 0 || r.quota.used+growth <= r.quota.limit
+	return r.quota == nil || growth <= 0 || r.quota.used+r.quota.reserved+growth <= r.quota.limit
 }
 
 func (r *rootFS) filePerm(perm fs.FileMode) fs.FileMode {
@@ -369,6 +504,9 @@ func (r *rootFS) openWrite(name string, flag experimentalsys.Oflag, perm fs.File
 		}
 		opened = &rootFile[int64]{fs: r, rel: rel, file: file, st: statOf(info), writable: osFlag&(os.O_WRONLY|os.O_RDWR) != 0,
 			append: osFlag&os.O_APPEND != 0}
+		if r.quota != nil {
+			opened.entry = r.quota.trackOpenLocked(info)
+		}
 		return 0
 	})
 	if errno != 0 {
@@ -430,16 +568,21 @@ func (r *rootFS) Unlink(name string) experimentalsys.Errno {
 		case info.IsDir():
 			return experimentalsys.EISDIR
 		}
+		freed, commit := r.quota.removalLocked(info)
 		if err := root.Remove(rel); err != nil {
 			return wasiErrno(err)
 		}
-		r.chargeLocked(-entrySize(info))
+		commit()
+		r.chargeLocked(-freed)
 		return 0
 	})
 }
 
 // Rename moves within the mount; os.Root confines both ends. Replacing an
-// existing destination frees its space.
+// existing destination frees its space (at its last close if the guest
+// has it open). A rename onto the same file (the
+// same path, or a case-only alias on a case-insensitive file system)
+// replaces nothing and frees nothing.
 func (r *rootFS) Rename(from, to string) experimentalsys.Errno {
 	if !r.write {
 		return experimentalsys.EROFS
@@ -453,12 +596,20 @@ func (r *rootFS) Rename(from, to string) experimentalsys.Errno {
 			return experimentalsys.EACCES
 		}
 		var freed int64
+		commit := func() {}
 		if info, err := root.Lstat(toRel); err == nil {
-			freed = entrySize(info)
+			fromInfo, err := root.Lstat(fromRel)
+			if err != nil {
+				return wasiErrno(err)
+			}
+			if !os.SameFile(fromInfo, info) {
+				freed, commit = r.quota.removalLocked(info)
+			}
 		}
 		if err := root.Rename(fromRel, toRel); err != nil {
 			return wasiErrno(err)
 		}
+		commit()
 		r.chargeLocked(-freed)
 		return 0
 	})
