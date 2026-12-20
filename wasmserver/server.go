@@ -32,7 +32,7 @@ import (
 	"github.com/amitbet/dynapp-agent/wasmserver/internal/rt"
 )
 
-func init() { rt.Dispatch = dispatch }
+func init() { rt.Dispatch, rt.DispatchKind = dispatch, dispatchKind }
 
 // Request is the HTTP request the agent passes to Handle. Binary bodies
 // (images, audio, octet-stream, non-UTF-8) arrive in BodyBase64.
@@ -317,6 +317,10 @@ func failure(err *wireError) []byte {
 }
 
 func run(kind string, input json.RawMessage) (any, error) {
+	if handler := rt.Handler(kind); handler != nil {
+		result, err := handler(input)
+		return json.RawMessage(result), err
+	}
 	server := registered
 	if server == nil {
 		return nil, &Error{Code: "NoServer", Message: "wasmserver.Serve was not called (call it from init)"}

@@ -124,6 +124,32 @@ catalog.SetMaxOpenConns(4) // every connection is a host handle; 16 per server
 - Native tests: wire `wasmserver.TestHost` to a fake (or, in the agent's
   own tests, to a real host).
 
+### SQL functions (`db.functions`, service mode)
+
+```go
+func init() {
+	sqldriver.RegisterFunction("unpack_text", 1, true, func(args []driver.Value) (driver.Value, error) {
+		data, _ := args[0].([]byte)
+		return decode(data)
+	})
+}
+```
+
+Every connection the driver opens declares the registered functions, so
+SQL that calls them works in SELECT lists, WHERE clauses, UPSERTs, triggers
+and (when deterministic) indexes. The agent calls the function back
+while the statement runs. Arguments arrive as `int64`, `float64`,
+`string`, `[]byte` or `nil`, and an error fails the statement. Rules:
+- Call it from `init`.
+- The server must run in service mode (import `wasmserver/service`,
+  declare `"service": true`, and require `db.functions`).
+- Names are lowercase, at least 3 characters, at most 32 functions, and
+  never a built-in SQLite name.
+- The function must not use the database.
+
+Each call costs a host-to-guest round trip, about 70 µs on an Apple M1 Pro.
+See [docs/contract-db-functions.md](../docs/contract-db-functions.md).
+
 `wasmserver.CallRaw(op, argsJSON)` returns an op's raw JSON result for code
 that decodes large results itself. The host protocol is in
 [docs/contract-db-v2.md](../docs/contract-db-v2.md).

@@ -49,13 +49,16 @@ type dbState struct {
 // dbHandle is one SQLite connection. mu serializes every statement and
 // cursor page on it, so host goroutines may use it concurrently.
 type dbHandle struct {
-	mu      sync.Mutex
-	id      int64
-	db      *sql.DB // nil for the default handle, which hostAPI owns
-	conn    *sql.Conn
-	guard   bool // refuse DETACH (attachments are fixed)
-	closed  bool
-	cursors map[int64]*dbCursor
+	mu    sync.Mutex
+	id    int64
+	db    *sql.DB // nil for the default handle, which hostAPI owns
+	conn  *sql.Conn
+	guard bool // refuse DETACH (attachments are fixed)
+	// functions are the SQL function bindings created on this connection
+	// (db_functions.go); released when it closes.
+	functions []uintptr
+	closed    bool
+	cursors   map[int64]*dbCursor
 }
 
 // dbCursor is an open typed query. pending means rows is positioned on a
@@ -90,7 +93,7 @@ func (h *hostAPI) dbOp(ctx context.Context, op string, payload json.RawMessage) 
 	}
 	switch op {
 	case "db.open":
-		return h.dbOpen(payload)
+		return h.dbOpen(ctx, payload)
 	case "db.close":
 		var args struct {
 			Conn int64 `json:"conn"`
@@ -192,14 +195,24 @@ func (h *hostAPI) dbHandleFor(id int64) (*dbHandle, error) {
 	return h.dbs.def, nil
 }
 
-func (h *hostAPI) dbOpen(payload json.RawMessage) (any, error) {
+func (h *hostAPI) dbOpen(ctx context.Context, payload json.RawMessage) (any, error) {
 	var args struct {
-		Main     string   `json:"main"`
-		Attach   []string `json:"attach"`
-		ReadOnly bool     `json:"readOnly"`
+		Main      string            `json:"main"`
+		Attach    []string          `json:"attach"`
+		ReadOnly  bool              `json:"readOnly"`
+		Functions []sqlFunctionSpec `json:"functions"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
+	}
+	var caller sqlFunctionCaller
+	if len(args.Functions) > 0 {
+		if err := validateSQLFunctions(args.Functions); err != nil {
+			return nil, err
+		}
+		if caller = sqlFunctionCallerFrom(ctx); caller == nil {
+			return nil, errFunctionsNeedService()
+		}
 	}
 	main := args.Main
 	if main == "" {
@@ -229,6 +242,11 @@ func (h *hostAPI) dbOpen(payload json.RawMessage) (any, error) {
 	h.dbs.open++
 	h.dbs.mu.Unlock()
 	hd, err := h.openHandle(main, args.Attach, args.ReadOnly)
+	if err == nil && len(args.Functions) > 0 {
+		if err = installSQLFunctions(hd, caller, args.Functions); err != nil {
+			hd.closeConn()
+		}
+	}
 	h.dbs.mu.Lock()
 	defer h.dbs.mu.Unlock()
 	if err != nil {
@@ -301,9 +319,7 @@ func (h *hostAPI) closeHandle(hd *dbHandle) {
 			h.closeCursorLocked(cursor)
 		}
 		if hd.db != nil {
-			// Closing rolls back an open transaction.
-			_ = hd.conn.Close()
-			_ = hd.db.Close()
+			hd.closeConn()
 		}
 	}
 	hd.mu.Unlock()
@@ -835,4 +851,13 @@ func queryUntyped(ctx context.Context, conn *sql.Conn, statement string, args []
 		return nil, dbError(err)
 	}
 	return result, nil
+}
+
+// closeConn closes a named handle's connection (rolling back an open
+// transaction) and releases its SQL function bindings.
+func (hd *dbHandle) closeConn() {
+	_ = hd.conn.Close()
+	_ = hd.db.Close()
+	unbindSQLFunctions(hd.functions)
+	hd.functions = nil
 }

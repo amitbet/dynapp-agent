@@ -22,3 +22,19 @@ func TestParseEvent(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitCall(t *testing.T) {
+	_, call, ok := parseEvent([]byte(`{"result":{"id":3,"kind":"sqlfn","input":{"name":"f_x","args":[1]}}}`))
+	if !ok {
+		t.Fatal("parseEvent")
+	}
+	kind, body, ok := splitCall(call)
+	if !ok || kind != "sqlfn" || string(body) != `{"name":"f_x","args":[1]}` {
+		t.Fatalf("%q %q %v", kind, body, ok)
+	}
+	for _, bad := range []string{`{"input":1,"kind":"x"}`, `{"kind":"a\"b","input":1}`, `{"kind":"","input":1}`, `{"kind":"x","input":1`} {
+		if _, _, ok := splitCall([]byte(bad)); ok {
+			t.Fatal(bad)
+		}
+	}
+}

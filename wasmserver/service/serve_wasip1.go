@@ -156,7 +156,12 @@ func worker(next job) {
 
 // handle runs one event through the registered server and answers it.
 func handle(id uint64, input []byte) {
-	envelope := rt.Dispatch(input)
+	var envelope []byte
+	if kind, body, ok := splitCall(input); ok && rt.Handler(kind) != nil {
+		envelope = rt.DispatchKind(rt.Handler(kind), body)
+	} else {
+		envelope = rt.Dispatch(input)
+	}
 	message := make([]byte, 0, len(envelope)+32)
 	message = append(message, `{"id":`...)
 	message = strconv.AppendUint(message, id, 10)

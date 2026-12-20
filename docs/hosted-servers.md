@@ -456,7 +456,7 @@ Make it idempotent. An error prevents deletion.
 
 Optional fields inside the server block are `minAgentVersion` (a three-part numeric version, for example `"0.1.133"`) and `requires` (an array of capability names). The agent checks them before fetching the runnable, before replacing an existing installation and on startup. An unknown or development agent version cannot meet a declared minimum. Older agents that predate these fields can ignore them. Upgrade the agent before relying on these checks.
 
-Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, db.v2, blobs.read, blobs.zip, net.download, net.ownerOrigins, fs.wasi, fs.watch, server.tick, ws.binary, wasm.service, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
+Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, db.v2, db.functions, blobs.read, blobs.zip, net.download, net.ownerOrigins, fs.wasi, fs.watch, server.tick, ws.binary, wasm.service, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
 
 ### Isolated background jobs
 
@@ -491,6 +491,27 @@ Parameters accept the same typed forms. The Go SDK package
 ops. `dynapp-shell-agent hosted import-db <storeId> <name|main> <file>`
 copies an existing SQLite file into a stopped server. Full contract:
 [contract-db-v2.md](contract-db-v2.md).
+
+### SQL functions (`db.functions`)
+
+A service-mode server can define SQLite scalar functions in its own code.
+Declare them on the connection with
+`db.open {…, functions: [{name, nArgs, deterministic}]}` and use them in
+SELECT lists, WHERE clauses, UPSERTs, triggers and (when deterministic)
+indexes.
+- Names match `^[a-z_][a-z0-9_]{2,63}$`, with at most 32 per handle.
+  Names SQLite already provides are refused.
+- The functions exist only on that handle and end when it closes or the
+  runtime restarts.
+- Each call is a service event of kind `sqlfn` `{name, args}` in the
+  `db.v2` typed encoding. The server answers with one value, an error
+  fails the statement, and each call has a 30 s deadline.
+- A function must not use the database.
+- Classic servers are refused (`Unavailable`).
+- In Go, call `sqldriver.RegisterFunction(name, nArgs, deterministic, fn)`
+  from `init`.
+
+Full contract: [contract-db-functions.md](contract-db-functions.md).
 
 ## Public HTTP, media folders and host-streamed bodies (0.1.138+)
 
