@@ -460,3 +460,100 @@ func TestRenameOntoSelfKeepsQuota(t *testing.T) {
 		t.Fatalf("measured %d (%v), want %d", measured, err, want)
 	}
 }
+
+// TestDiskQuotaOpenUnlinked removes and replaces files the guest still
+// has open: their blocks stay in use until the last close, so they stay
+// charged (and keep charging growth) until then.
+func TestDiskQuotaOpenUnlinked(t *testing.T) {
+	dir := t.TempDir()
+	quota := &diskQuota{limit: 64 << 10}
+	rfs := &rootFS{root: fileRoot{Path: dir, real: dir}, write: true, quota: quota}
+	used := func() int64 { u, _ := quota.usage(); return u }
+	create := func(name string, size int) experimentalsys.File {
+		t.Helper()
+		f, errno := rfs.OpenFile(name, experimentalsys.O_RDWR|experimentalsys.O_CREAT, 0o644)
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		if size > 0 {
+			if _, errno := f.Write(make([]byte, size)); errno != 0 {
+				t.Fatal(errno)
+			}
+		}
+		return f
+	}
+
+	// Open, write, unlink, keep writing: never past the quota.
+	f := create("a.bin", 16<<10)
+	if errno := rfs.Unlink("a.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got := used(); got != 16<<10+diskEntryBytes {
+		t.Fatalf("unlinked while open: used %d", got)
+	}
+	written := 16 << 10
+	for {
+		n, errno := f.Write(make([]byte, 4096))
+		written += n
+		if errno != 0 {
+			if errno != errnoNoSpace {
+				t.Fatal(errno)
+			}
+			break
+		}
+	}
+	if got, _ := quota.usage(); got > quota.limit || int64(written)+diskEntryBytes != got {
+		t.Fatalf("wrote %d to an unlinked file, used %d of %d", written, got, quota.limit)
+	}
+	// A second descriptor (read-only) keeps it charged past the first close.
+	g := create("b.bin", 1024)
+	r, errno := rfs.OpenFile("b.bin", experimentalsys.O_RDONLY, 0)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	f.Close()
+	if got := used(); got != 1024+diskEntryBytes {
+		t.Fatalf("after closing the unlinked file: used %d", got)
+	}
+	if errno := rfs.Unlink("b.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	g.Close()
+	if got := used(); got != 1024+diskEntryBytes {
+		t.Fatalf("one descriptor still open: used %d", got)
+	}
+	r.Close()
+	if got := used(); got != 0 {
+		t.Fatalf("all closed: used %d", got)
+	}
+
+	// Replacing an open destination by rename keeps the old file charged.
+	dst := create("dst.bin", 8<<10)
+	src := create("src.bin", 2<<10)
+	src.Close()
+	if errno := rfs.Rename("src.bin", "dst.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got := used(); got != 10<<10+2*diskEntryBytes {
+		t.Fatalf("replaced while open: used %d", got)
+	}
+	dst.Close()
+	if got := used(); got != 2<<10+diskEntryBytes {
+		t.Fatalf("replaced file closed: used %d", got)
+	}
+	// A new file at a removed path is tracked on its own.
+	again := create("dst2.bin", 10)
+	if errno := rfs.Unlink("dst.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	again.Close()
+	if errno := rfs.Unlink("dst2.bin"); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got, err := diskUsage(dir); err != nil || got != 0 || used() != 0 {
+		t.Fatalf("measured %d (%v), used %d", got, err, used())
+	}
+	if len(quota.open) != 0 {
+		t.Fatalf("open files left: %v", quota.open)
+	}
+}

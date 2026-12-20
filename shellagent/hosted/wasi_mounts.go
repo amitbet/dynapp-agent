@@ -184,27 +184,40 @@ func (r *rootFS) OpenFile(name string, flag experimentalsys.Oflag, perm fs.FileM
 			return nil, experimentalsys.ELOOP
 		}
 	}
-	file, err := root.OpenFile(rel, os.O_RDONLY|openNonblock, 0)
-	if err != nil {
-		return nil, wasiErrno(err)
+	var opened *rootFile[int64]
+	// On a mount with a quota the open is tracked (wasi_write.go): under
+	// the quota's lock, so a concurrent unlink cannot slip between the
+	// open and its tracking.
+	errno = r.locked(func() experimentalsys.Errno {
+		file, err := root.OpenFile(rel, os.O_RDONLY|openNonblock, 0)
+		if err != nil {
+			return wasiErrno(err)
+		}
+		info, err := file.Stat()
+		if err != nil {
+			file.Close()
+			return wasiErrno(err)
+		}
+		if flag&experimentalsys.O_DIRECTORY != 0 && !info.IsDir() {
+			file.Close()
+			return experimentalsys.ENOTDIR
+		}
+		// Only regular files and folders: a FIFO or device could block a
+		// host read where the call watchdog cannot interrupt it.
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			file.Close()
+			return experimentalsys.EACCES
+		}
+		opened = &rootFile[int64]{fs: r, rel: rel, file: file, dir: info.IsDir(), st: wazerosys.NewStat_t(info)}
+		if r.quota != nil && !info.IsDir() {
+			opened.entry = r.quota.trackOpenLocked(info)
+		}
+		return 0
+	})
+	if errno != 0 {
+		return nil, errno
 	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, wasiErrno(err)
-	}
-	if flag&experimentalsys.O_DIRECTORY != 0 && !info.IsDir() {
-		file.Close()
-		return nil, experimentalsys.ENOTDIR
-	}
-	// Only regular files and folders: a FIFO or device could block a
-	// host read where the call watchdog cannot interrupt it.
-	if !info.IsDir() && !info.Mode().IsRegular() {
-		file.Close()
-		return nil, experimentalsys.EACCES
-	}
-	st := wazerosys.NewStat_t(info)
-	return &rootFile[int64]{fs: r, rel: rel, file: file, dir: info.IsDir(), st: st}, 0
+	return opened, 0
 }
 
 // Stat follows symlinks that stay inside the root.
@@ -291,6 +304,8 @@ type rootFile[O ~int64] struct {
 	closed           bool
 	// rewind reopens a folder before the next Readdir (Seek to 0).
 	rewind bool
+	// entry tracks the open file on a mount with a quota (wasi_write.go).
+	entry *openEntry
 }
 
 func (f *rootFile[O]) Dev() (uint64, experimentalsys.Errno)          { return f.st.Dev, 0 }
@@ -425,6 +440,12 @@ func (f *rootFile[O]) Close() experimentalsys.Errno {
 		return 0
 	}
 	f.closed = true
+	if f.entry != nil {
+		q := f.fs.quota
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		q.closeOpenLocked(f.entry, f.file)
+	}
 	return experimentalsys.UnwrapOSError(f.file.Close())
 }
 

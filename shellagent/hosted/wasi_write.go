@@ -69,6 +69,106 @@ type diskQuota struct {
 	mu    sync.Mutex
 	used  int64
 	limit int64
+	// open tracks the files open in the guest by identity, so a file
+	// removed or replaced while open stays charged until its last close
+	// (its blocks are only freed then). Under mu.
+	open map[openFileKey][]*openEntry
+}
+
+// openFileKey buckets open files by device and inode. Where the platform
+// reports neither (Windows), every file shares one bucket and os.SameFile
+// tells them apart.
+type openFileKey struct{ dev, ino uint64 }
+
+// openEntry is one open file and the number of guest descriptors on it.
+// orphaned means its last name was removed or replaced: it is still
+// charged, and the final close refunds it.
+type openEntry struct {
+	key      openFileKey
+	info     fs.FileInfo
+	count    int
+	orphaned bool
+}
+
+func openKeyOf(info fs.FileInfo) openFileKey {
+	st := statOf(info)
+	return openFileKey{dev: st.Dev, ino: st.Ino}
+}
+
+// findOpenLocked returns the entry of the named (not orphaned) file info
+// describes, or nil.
+func (q *diskQuota) findOpenLocked(info fs.FileInfo) *openEntry {
+	if len(q.open) == 0 {
+		return nil
+	}
+	for _, entry := range q.open[openKeyOf(info)] {
+		if !entry.orphaned && os.SameFile(entry.info, info) {
+			return entry
+		}
+	}
+	return nil
+}
+
+// trackOpenLocked counts one more descriptor on the file info describes
+// (from the open descriptor's Stat).
+func (q *diskQuota) trackOpenLocked(info fs.FileInfo) *openEntry {
+	if entry := q.findOpenLocked(info); entry != nil {
+		entry.count++
+		return entry
+	}
+	if q.open == nil {
+		q.open = map[openFileKey][]*openEntry{}
+	}
+	entry := &openEntry{key: openKeyOf(info), info: info, count: 1}
+	q.open[entry.key] = append(q.open[entry.key], entry)
+	return entry
+}
+
+// closeOpenLocked drops one descriptor of entry; file is that descriptor,
+// still open. The last close of an orphaned file refunds it.
+func (q *diskQuota) closeOpenLocked(entry *openEntry, file *os.File) {
+	entry.count--
+	if entry.count > 0 {
+		return
+	}
+	bucket := q.open[entry.key]
+	for i, other := range bucket {
+		if other == entry {
+			bucket = append(bucket[:i], bucket[i+1:]...)
+			break
+		}
+	}
+	if len(bucket) == 0 {
+		delete(q.open, entry.key)
+	} else {
+		q.open[entry.key] = bucket
+	}
+	if entry.orphaned {
+		size := int64(diskEntryBytes)
+		if info, err := file.Stat(); err == nil {
+			size = entrySize(info)
+		}
+		q.used = max(0, q.used-size)
+	}
+}
+
+// removalLocked prepares the removal or replacement of the entry info
+// describes (call it before the removal). After the removal succeeds,
+// commit() returns the bytes freed now: the entry's size, or nothing
+// while the guest still has the file open, as its blocks stay in use; the
+// file is then refunded at its last close.
+func (q *diskQuota) removalLocked(info fs.FileInfo) (commit func() int64) {
+	var entry *openEntry
+	if q != nil && info.Mode().IsRegular() {
+		entry = q.findOpenLocked(info)
+	}
+	return func() int64 {
+		if entry != nil {
+			entry.orphaned = true
+			return 0
+		}
+		return entrySize(info)
+	}
 }
 
 // usage returns the bytes in use and the quota.
@@ -369,6 +469,9 @@ func (r *rootFS) openWrite(name string, flag experimentalsys.Oflag, perm fs.File
 		}
 		opened = &rootFile[int64]{fs: r, rel: rel, file: file, st: statOf(info), writable: osFlag&(os.O_WRONLY|os.O_RDWR) != 0,
 			append: osFlag&os.O_APPEND != 0}
+		if r.quota != nil {
+			opened.entry = r.quota.trackOpenLocked(info)
+		}
 		return 0
 	})
 	if errno != 0 {
@@ -430,16 +533,18 @@ func (r *rootFS) Unlink(name string) experimentalsys.Errno {
 		case info.IsDir():
 			return experimentalsys.EISDIR
 		}
+		removed := r.quota.removalLocked(info)
 		if err := root.Remove(rel); err != nil {
 			return wasiErrno(err)
 		}
-		r.chargeLocked(-entrySize(info))
+		r.chargeLocked(-removed())
 		return 0
 	})
 }
 
 // Rename moves within the mount; os.Root confines both ends. Replacing an
-// existing destination frees its space. A rename onto the same file (the
+// existing destination frees its space (at its last close if the guest
+// has it open). A rename onto the same file (the
 // same path, or a case-only alias on a case-insensitive file system)
 // replaces nothing and frees nothing.
 func (r *rootFS) Rename(from, to string) experimentalsys.Errno {
@@ -454,20 +559,20 @@ func (r *rootFS) Rename(from, to string) experimentalsys.Errno {
 		if fromRel == "." || toRel == "." {
 			return experimentalsys.EACCES
 		}
-		var freed int64
+		replaced := func() int64 { return 0 }
 		if info, err := root.Lstat(toRel); err == nil {
 			fromInfo, err := root.Lstat(fromRel)
 			if err != nil {
 				return wasiErrno(err)
 			}
 			if !os.SameFile(fromInfo, info) {
-				freed = entrySize(info)
+				replaced = r.quota.removalLocked(info)
 			}
 		}
 		if err := root.Rename(fromRel, toRel); err != nil {
 			return wasiErrno(err)
 		}
-		r.chargeLocked(-freed)
+		r.chargeLocked(-replaced())
 		return 0
 	})
 }

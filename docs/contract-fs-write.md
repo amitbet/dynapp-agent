@@ -23,7 +23,10 @@ Capabilities `disk.v1` and `fs.write`, for Wasm servers
   every change, across all of the server's runtimes. A create, write,
   extension or `mkdir` that would pass the quota fails with `ENOSPC`
   ("no space left on device") and writes nothing. Shrinking, overwriting
-  in place and removing always work. `disk.usage {}` returns
+  in place and removing always work. A file removed or replaced (by a
+  rename) while the server still has it open keeps its blocks until its
+  last descriptor closes, so it stays charged, growth included, until
+  then. Renaming a file onto itself frees nothing. `disk.usage {}` returns
   `{usedBytes, quotaBytes}` (Go: `wasmserver.Disk.Usage()`).
 - **Confinement.** `..` past `/data` and symlinks that lead out of it are
   refused for every operation, including a rename's destination.
