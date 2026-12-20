@@ -162,6 +162,11 @@ type serviceInstance struct {
 	slots    chan struct{}
 
 	ops serviceOps
+	// callSpin and frameSpin size the SQL function busy-waits
+	// (db_functions.go); frameMissAt is when frameReply last stopped
+	// waiting for a frame (UnixNano, 0 when none).
+	callSpin, frameSpin adaptiveSpin
+	frameMissAt         atomic.Int64
 	// syncReply is the last host_call reply; touched only by the guest's
 	// thread.
 	syncReply []byte

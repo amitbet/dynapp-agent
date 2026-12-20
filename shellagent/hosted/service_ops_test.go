@@ -114,3 +114,27 @@ func (o *serviceOps) peek(id uint32) ([]byte, bool) {
 	reply, ok := o.results[id]
 	return reply, ok
 }
+
+// TestServiceOpsDatabaseWithoutWorkers: db.* ops never wait for a worker
+// slot, so statements waiting on locks or guest callbacks cannot starve
+// the ops the guest needs.
+func TestServiceOpsDatabaseWithoutWorkers(t *testing.T) {
+	h := newDBHost(t)
+	sb := &serviceSandbox{host: h}
+	inst := sb.newInstance()
+	t.Cleanup(func() { inst.cancel(); inst.ops.wait(time.After(5 * time.Second)) })
+	o := &inst.ops
+	for i := 0; i < serviceWorkers; i++ {
+		o.workers <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < serviceWorkers; i++ {
+			<-o.workers
+		}
+	}()
+	id := o.start("db.query", []byte(`{"sql":"SELECT 1 AS one"}`))
+	waitDone(t, o, 1)
+	if reply, _ := o.result(id); !strings.Contains(string(reply), `"one"`) {
+		t.Fatalf("db.query with every worker busy: %s", reply)
+	}
+}

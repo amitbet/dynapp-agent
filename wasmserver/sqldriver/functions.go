@@ -47,8 +47,10 @@ func init() { rt.HandleKind("sqlfn", callFunction) }
 // connection).
 //
 // The agent calls fn back while it runs the statement that uses it, so fn
-// must not use the database itself: the calling connection is busy, and
-// waiting for another one can deadlock. It runs in service mode only
+// must be pure: compute from args only. It must not use the database (the
+// calling connection is busy, and waiting for another one can deadlock)
+// or make other host calls; in service mode a host call made inside fn
+// fails at once with code InvalidState. It runs in service mode only
 // (declare "service": true); a classic per-call server cannot open a
 // connection once a function is registered. RegisterFunction panics on an
 // invalid or duplicate name, as sql.Register does.

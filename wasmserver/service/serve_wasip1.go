@@ -37,8 +37,14 @@ var (
 )
 
 // call starts op on the host and parks the calling goroutine until the
-// pump delivers its reply.
+// pump delivers its reply. Inside a SQL function (served on the event
+// loop, see serveFrame) it fails at once instead: the statement that
+// called the function holds its connection, and an operation that needs
+// it would wait until the callback's deadline.
 func call(op string, args []byte) []byte {
+	if inFrame {
+		return errInFrame
+	}
 	opBytes := []byte(op)
 	reply := make(chan []byte, 1)
 	mu.Lock()

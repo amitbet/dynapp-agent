@@ -71,6 +71,9 @@ import (
 //	  copy), secrets.* (the scanner is shared with the assistant already),
 //	  crypto.*, uuid, randomBase64.
 //	long-poll (own allowance, no worker): fs.watch, service.next.
+//	no worker (see serviceUnpooledOp): db.*; a serial db op takes the
+//	serial mutex, and never a worker slot, so it never holds a slot
+//	while it waits for the mutex.
 //
 // Ops this file does not know default to concurrent: a new op that needs
 // serialization must take its own lock (or be added to serviceSerialOp).
@@ -89,6 +92,18 @@ const (
 
 // serviceLongPollOps complete when there is something to deliver.
 var serviceLongPollOps = map[string]bool{"fs.watch": true}
+
+// serviceUnpooledOp reports whether op runs without a worker slot. db.*
+// ops wait on locks (their connection handle's, and the serial mutex
+// without a conn) and, during a statement that calls guest SQL
+// functions, on the guest itself. Holding a worker slot meanwhile would
+// let queued statements take every slot and starve the ops the guest
+// needs to make progress (its other handlers, or the function callbacks
+// the statement waits for) until deadlines fire. They are bounded
+// without the pool: one statement runs per handle (at most maxDBHandles
+// plus the default connection), db.open is limited by maxDBHandles, and
+// waiting ops count against maxServiceOps.
+func serviceUnpooledOp(op string) bool { return strings.HasPrefix(op, "db.") }
 
 // serviceSerialOp reports whether op must run under the instance's serial
 // mutex (see the classification above).
@@ -235,7 +250,7 @@ func (o *serviceOps) start(op string, args []byte) uint32 {
 }
 
 func (o *serviceOps) execute(op string, args []byte, long bool) string {
-	if !long {
+	if !long && !serviceUnpooledOp(op) {
 		select {
 		case o.workers <- struct{}{}:
 			defer func() { <-o.workers }()

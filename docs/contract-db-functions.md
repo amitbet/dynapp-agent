@@ -68,10 +68,18 @@ fails the statement.
   fails.
 - If the runtime crashes or restarts during a call, the call fails at once
   and so does the statement.
-- **A function must not use the database.** The connection that called it
-  is busy until the function returns. Waiting on another connection that
-  needs the same lock can deadlock until the 30 s deadline. Compute from
-  the arguments only.
+- **A function must be pure: compute from the arguments only, and make
+  no host calls.** The connection that called it is busy until the
+  function returns, so a database call can deadlock until the 30 s
+  deadline; any other host call, or blocking on other goroutines, stalls
+  the statement (and, with frames, the guest's event loop). The Go SDK
+  fails a host call made inside a function at once with code
+  `InvalidState`.
+- The agent runs `db.*` operations outside its pool of host workers:
+  they wait on their connection (one statement at a time per handle) and
+  on the guest's callbacks, and holding a worker meanwhile could starve
+  the operations the guest needs. A connectionless `db.*` call waits for
+  the default connection without holding a worker either.
 - The calls of one statement run one at a time, in the statement's order.
   Each call is a round trip from the host to the guest. On an Apple M1 Pro
   a 1000-row SELECT takes about 10 ms without a function. A trivial Go
@@ -96,8 +104,9 @@ agent refuses a `functionWire` value it does not support.
   little-endian.
 - Reply: host op `service.frame` with the id (u64), then `0` and one
   tagged value, or `1` and a UTF-8 error message.
-- Called synchronously (`host_call`), `service.frame` waits briefly for
-  the next queued event and returns it (a frame, or a JSON event as
+- Called synchronously (`host_call`), `service.frame` waits briefly (up
+  to 200 µs, less after a long gap between frames) for the next queued
+  event and returns it (a frame, or a JSON event as
   `service.next` would) instead of `{"result":null}`. A statement calling
   a function per row then costs one host call per row in the guest.
 
