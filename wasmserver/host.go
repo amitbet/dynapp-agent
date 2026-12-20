@@ -239,11 +239,15 @@ type NetResponse struct {
 	Headers    map[string]string `json:"headers"`
 	Body       *string           `json:"body"`
 	BodyBase64 *string           `json:"bodyBase64"`
+
+	decoded []byte // a large base64 body, already decoded
 }
 
 // Bytes returns the response body.
 func (r *NetResponse) Bytes() ([]byte, error) {
 	switch {
+	case r.decoded != nil:
+		return r.decoded, nil
 	case r.BodyBase64 != nil:
 		return base64.StdEncoding.DecodeString(*r.BodyBase64)
 	case r.Body != nil:
@@ -259,9 +263,17 @@ var Net netAPI
 
 // Request sends req.
 func (netAPI) Request(req NetRequest) (*NetResponse, error) {
-	var response NetResponse
-	if err := Call("net.request", req, &response); err != nil {
+	args, err := json.Marshal(req)
+	if err != nil {
+		return nil, &Error{Code: "InvalidArgument", Message: err.Error()}
+	}
+	raw, err := CallRaw("net.request", args)
+	if err != nil {
 		return nil, err
+	}
+	var response NetResponse
+	if err := decodeNetResponse(raw, &response); err != nil {
+		return nil, &Error{Code: "Internal", Message: "invalid host reply: " + err.Error()}
 	}
 	return &response, nil
 }
