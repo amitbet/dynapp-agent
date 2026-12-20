@@ -50,16 +50,8 @@ func init() {
 		if args[0] == nil {
 			return nil, nil
 		}
-		data, ok := args[0].([]byte)
-		if !ok || !bytes.HasPrefix(data, magic()) {
-			return nil, errors.New("not packed by this server")
-		}
-		r, err := zlib.NewReader(bytes.NewReader(data[4:]))
-		if err != nil {
-			return nil, err
-		}
-		text, err := io.ReadAll(r)
-		return string(text), err
+		data, _ := args[0].([]byte)
+		return unpack(data)
 	})
 	sqldriver.RegisterFunction("same_value", 1, true, func(args []driver.Value) (driver.Value, error) {
 		return args[0], nil
@@ -91,6 +83,39 @@ func init() {
 }
 
 func main() {}
+
+func unpack(data []byte) (string, error) {
+	if !bytes.HasPrefix(data, magic()) {
+		return "", errors.New("not packed by this server")
+	}
+	r, err := zlib.NewReader(bytes.NewReader(data[4:]))
+	if err != nil {
+		return "", err
+	}
+	text, err := io.ReadAll(r)
+	return string(text), err
+}
+
+var bigKeys = []string{"camera", "lens", "iso", "exposure", "aperture", "focal", "gps", "width", "height", "orientation", "software", "date", "faces", "tags", "rating", "album"}
+
+func bigText(seed *uint64) string {
+	next := func() uint64 {
+		*seed ^= *seed << 13
+		*seed ^= *seed >> 7
+		*seed ^= *seed << 17
+		return *seed
+	}
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for b.Len() < 8000 {
+		if b.Len() > 1 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%q:%q", bigKeys[next()%uint64(len(bigKeys))]+strconv.Itoa(int(next()%50)), strconv.FormatUint(next()%1000000, 36)+"-"+strconv.FormatUint(next()%100000, 16))
+	}
+	b.WriteByte('}')
+	return b.String()
+}
 
 func route(db *sql.DB, req *wasmserver.Request) (any, error) {
 	switch req.Path {
@@ -146,6 +171,30 @@ func route(db *sql.DB, req *wasmserver.Request) (any, error) {
 		var title string
 		err := db.QueryRow(`SELECT unpack_text(body) FROM docs WHERE id = 1`).Scan(&title)
 		return title, err
+	case "/setup-big":
+		// 1000 rows of about 8 KB of JSON-like text that packs to about
+		// 3 KB, the shape of a metadata column.
+		if _, err := db.Exec(`CREATE TABLE big(id INTEGER PRIMARY KEY, body BLOB)`); err != nil {
+			return nil, err
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		seed := uint64(1)
+		for i := 1; i <= 1000; i++ {
+			text := bigText(&seed)
+			if _, err := tx.Exec(`INSERT INTO big(id, body) VALUES (?, pack_text(?))`, i, text); err != nil {
+				return nil, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		var in, out float64
+		err = db.QueryRow(`SELECT avg(length(body)), avg(length(unpack_text(body))) FROM big`).Scan(&in, &out)
+		return map[string]any{"packed": in, "text": out}, err
 	case "/bench":
 		query := `SELECT unpack_text(body) FROM docs`
 		switch req.Query["fn"] {
@@ -153,6 +202,16 @@ func route(db *sql.DB, req *wasmserver.Request) (any, error) {
 			query = `SELECT body FROM docs`
 		case "same":
 			query = `SELECT same_value(id) FROM docs`
+		case "big":
+			query = `SELECT unpack_text(body) FROM big`
+		case "bignoesc":
+			query = `SELECT replace(unpack_text(body), '"', '_') FROM big`
+		case "biglen":
+			// The function's cost without returning its 8 KB to the guest.
+			query = `SELECT length(unpack_text(body)) FROM big`
+		case "bigraw":
+			// The same rows decoded in the guest instead of in SQL.
+			query = `SELECT body FROM big`
 		}
 		started := time.Now()
 		rows, err := db.Query(query)
@@ -161,14 +220,22 @@ func route(db *sql.DB, req *wasmserver.Request) (any, error) {
 		}
 		defer rows.Close()
 		count := 0
+		var decode time.Duration
 		for rows.Next() {
 			var value any
 			if err := rows.Scan(&value); err != nil {
 				return nil, err
 			}
+			if req.Query["fn"] == "bigraw" {
+				at := time.Now()
+				if _, err := unpack(value.([]byte)); err != nil {
+					return nil, err
+				}
+				decode += time.Since(at)
+			}
 			count++
 		}
-		return map[string]any{"rows": count, "micros": time.Since(started).Microseconds()}, rows.Err()
+		return map[string]any{"rows": count, "micros": time.Since(started).Microseconds(), "decodeMicros": decode.Microseconds()}, rows.Err()
 	case "/foreign":
 		// A value packed by another server is refused by this one.
 		var title string

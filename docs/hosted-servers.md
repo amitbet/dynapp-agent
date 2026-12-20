@@ -505,7 +505,8 @@ indexes.
   runtime restarts.
 - Each call is a service event of kind `sqlfn` `{name, args}` in the
   `db.v2` typed encoding. The server answers with one value, an error
-  fails the statement, and each call has a 30 s deadline.
+  fails the statement, and each call has a 30 s deadline. SDKs may ask
+  for binary frames instead (`functionWire: "frames1"`; the Go SDK does).
 - A function must not use the database.
 - Classic servers are refused (`Unavailable`).
 - In Go, call `sqldriver.RegisterFunction(name, nArgs, deterministic, fn)`

@@ -147,7 +147,8 @@ while the statement runs. Arguments arrive as `int64`, `float64`,
   never a built-in SQLite name.
 - The function must not use the database.
 
-Each call costs a host-to-guest round trip, about 70 µs on an Apple M1 Pro.
+Each call is a host-to-guest round trip in binary frames, about 12 µs on an
+Apple M1 Pro, plus about 6 µs per KB of arguments and result.
 See [docs/contract-db-functions.md](../docs/contract-db-functions.md).
 
 `wasmserver.CallRaw(op, argsJSON)` returns an op's raw JSON result for code

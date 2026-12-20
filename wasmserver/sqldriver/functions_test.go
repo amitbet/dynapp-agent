@@ -1,14 +1,18 @@
 package sqldriver
 
 import (
+	"bytes"
 	"database/sql/driver"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/amitbet/dynapp-agent/wasmserver"
+	"github.com/amitbet/dynapp-agent/wasmserver/internal/rt"
 )
 
 func resetFunctions(t *testing.T) {
@@ -103,4 +107,54 @@ func TestRegisterFunctionRejects(t *testing.T) {
 func jsonOf(v driver.Value) string {
 	data, _ := json.Marshal(v)
 	return string(data)
+}
+
+func TestFunctionFrames(t *testing.T) {
+	resetFunctions(t)
+	RegisterFunction("join_args", -1, true, func(args []driver.Value) (driver.Value, error) {
+		return jsonOf(args), nil
+	})
+	RegisterFunction("fail_now", 0, false, func([]driver.Value) (driver.Value, error) { return nil, errors.New("nope") })
+	RegisterFunction("blob_out", 0, false, func([]driver.Value) (driver.Value, error) { return []byte{1, 2}, nil })
+	RegisterFunction("panic_now", 0, false, func([]driver.Value) (driver.Value, error) { panic("boom") })
+	handler := rt.Frames(frameKindSQLFunction)
+	id := []byte{9, 0, 0, 0, 0, 0, 0, 0}
+	frame := func(name string, values ...[]byte) []byte {
+		b := append([]byte{byte(len(name))}, name...)
+		b = append(b, byte(len(values)))
+		for _, v := range values {
+			b = append(b, v...)
+		}
+		return b
+	}
+	i64 := binary.LittleEndian.AppendUint64([]byte{frameInt}, uint64(1<<40))
+	f64 := binary.LittleEndian.AppendUint64([]byte{frameFloat}, math.Float64bits(2.5))
+	text := append(binary.LittleEndian.AppendUint32([]byte{frameText}, 2), "hé"[:2]...)
+	blob := append(binary.LittleEndian.AppendUint32([]byte{frameBlob}, 3), 0, 1, 2)
+	out := handler(frame("join_args", i64, f64, text, []byte{frameNull}, blob), append([]byte{}, id...))
+	if !bytes.HasPrefix(out, id) || out[8] != 0 || out[9] != frameText || string(out[14:]) != `[1099511627776,2.5,"h\ufffd",null,"AAEC"]` {
+		t.Fatalf("%q", out)
+	}
+	if out := handler(frame("blob_out"), append([]byte{}, id...)); !bytes.Equal(out[8:], []byte{0, frameBlob, 2, 0, 0, 0, 1, 2}) {
+		t.Fatalf("%v", out)
+	}
+	for name, message := range map[string]string{"fail_now": "nope", "missing_fn": "no function missing_fn"} {
+		if out := handler(frame(name), append([]byte{}, id...)); out[8] != 1 || !strings.Contains(string(out[9:]), message) {
+			t.Fatalf("%s: %q", name, out)
+		}
+	}
+	if out := handler([]byte{40, 'x'}, append([]byte{}, id...)); out[8] != 1 {
+		t.Fatalf("malformed: %q", out)
+	}
+	if out := handler(frame("join_args", []byte{frameText, 200, 0, 0, 0}), append([]byte{}, id...)); out[8] != 1 {
+		t.Fatalf("overlong: %q", out)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the handler swallowed a panic (wasmserver/service reports it)")
+			}
+		}()
+		handler(frame("panic_now"), append([]byte{}, id...))
+	}()
 }

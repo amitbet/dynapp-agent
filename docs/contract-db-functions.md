@@ -75,10 +75,31 @@ fails the statement.
 - The calls of one statement run one at a time, in the statement's order.
   Each call is a round trip from the host to the guest. On an Apple M1 Pro
   a 1000-row SELECT takes about 10 ms without a function. A trivial Go
-  function adds about 70 µs per row, so the same SELECT takes about 80 ms.
-  The function's own work comes on top of that (zlib inflate in the guest
-  adds about another 100 µs). Prefer an indexed or stored column for scans
-  over very large tables.
+  function adds about 12 µs per row, so the same SELECT takes about 22 ms.
+  With a 3.5 KB BLOB in and 8 KB of text out, the round trip adds about
+  85 µs per row on top of the function's own work. Prefer an indexed or
+  stored column for scans over very large tables.
+
+### Binary frames (`functionWire: "frames1"`)
+
+The JSON event above is the portable form. A guest SDK can instead ask
+for binary frames with `db.open {…, functionWire: "frames1"}`; the Go SDK
+does. Agents that do not know the field ignore it and keep sending JSON
+events, so an SDK that asks for frames must still answer `sqlfn`. An
+agent refuses a `functionWire` value it does not support.
+
+- Event (the `service.next` result): `0x00`, kind `1`, the event id
+  (u64 little-endian), then the name length (u8), the name, the argument
+  count (u8), and each argument as a tag (u8) and its value.
+- Tags: `0` null, `1` int64 (8 bytes), `2` float64 (8 bytes, IEEE bits),
+  `3` text and `4` blob (u32 length, then the bytes). Integers are
+  little-endian.
+- Reply: host op `service.frame` with the id (u64), then `0` and one
+  tagged value, or `1` and a UTF-8 error message.
+- Called synchronously (`host_call`), `service.frame` waits briefly for
+  the next queued event and returns it (a frame, or a JSON event as
+  `service.next` would) instead of `{"result":null}`. A statement calling
+  a function per row then costs one host call per row in the guest.
 
 ## Go SDK
 

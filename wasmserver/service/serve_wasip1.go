@@ -100,7 +100,16 @@ func serve() {
 	quick("service.ready", []byte("{}"))
 	next := []byte("{}")
 	for {
-		id, input, ok := parseEvent(call("service.next", next))
+		event := call("service.next", next)
+		for len(event) >= frameHeaderSize && event[0] == frameMarker {
+			// The agent may answer a frame's reply with the next queued
+			// event, so a run of SQL function calls skips the doorbell.
+			event = serveFrame(event)
+		}
+		if event == nil {
+			continue
+		}
+		id, input, ok := parseEvent(event)
 		if !ok {
 			// Busy or shutting down; the agent ends the runtime when it
 			// is closing.
