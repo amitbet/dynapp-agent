@@ -228,6 +228,50 @@ func (mediaAPI) ExtractImage(path string, atSeconds float64, stream int, maxWidt
 	return decodeB64(out.Base64)
 }
 
+// ExtractImageFit is ExtractImage scaled to fit inside maxWidth x
+// maxHeight (0 for no limit on that side), keeping the aspect ratio.
+// Requires the "media.scenes" capability for maxHeight.
+func (mediaAPI) ExtractImageFit(path string, atSeconds float64, stream, maxWidth, maxHeight int) ([]byte, error) {
+	var out struct {
+		Base64 string `json:"base64"`
+	}
+	if err := Call("media.extractImage", map[string]any{"path": path, "atSeconds": atSeconds, "stream": stream, "maxWidth": maxWidth, "maxHeight": maxHeight}, &out); err != nil {
+		return nil, err
+	}
+	return decodeB64(out.Base64)
+}
+
+// SceneOptions tunes Media.SceneChanges.
+type SceneOptions struct {
+	// Threshold is the scene score (0 to 1, exclusive) a frame must exceed;
+	// 0 means 0.35.
+	Threshold float64 `json:"threshold,omitempty"`
+	// Limit caps the result (1 to 1000); 0 means 120.
+	Limit int `json:"limit,omitempty"`
+	// KeyframesOnly decodes key frames only: much cheaper on long or
+	// high-resolution recordings, at the cost of missing cuts between them.
+	KeyframesOnly bool `json:"keyframesOnly,omitempty"`
+}
+
+// SceneChanges returns the timestamps (seconds) of scene cuts in the first
+// video stream, in order. Requires the "media.scenes" capability.
+func (mediaAPI) SceneChanges(path string, options SceneOptions) ([]float64, error) {
+	var out struct {
+		Seconds []float64 `json:"seconds"`
+	}
+	args := map[string]any{"path": path, "keyframesOnly": options.KeyframesOnly}
+	if options.Threshold > 0 {
+		args["threshold"] = options.Threshold
+	}
+	if options.Limit > 0 {
+		args["limit"] = options.Limit
+	}
+	if err := Call("media.sceneChanges", args, &out); err != nil {
+		return nil, err
+	}
+	return out.Seconds, nil
+}
+
 // ExtractSubtitle converts a subtitle stream (or an external subtitle file
 // when stream < 0) to format "vtt", "srt" or "ass".
 func (mediaAPI) ExtractSubtitle(path string, stream int, format string) ([]byte, error) {

@@ -30,6 +30,8 @@ globalThis.server = {
     }
     if (req.path === "/probe") return { json: host.media.probe(p) };
     if (req.path === "/thumb") return { json: host.media.extractImage({ path: p, atSeconds: 1, stream: -1, maxWidth: 80 }) };
+    if (req.path === "/fit") return { json: host.media.extractImage({ path: p, atSeconds: 1, stream: -1, maxWidth: 80, maxHeight: 30 }) };
+    if (req.path === "/scenes") return { json: host.media.sceneChanges({ path: p, keyframesOnly: req.query.k === "1", limit: Number(req.query.limit || 0) || undefined }) };
     if (req.path === "/subs") return { json: host.media.extractSubtitle({ path: p, stream: -1, format: "vtt" }) };
     if (req.path === "/progressive") return { transcode: { jobId: "p1", path: p, output: "progressive", container: "mp4", videoCodec: "h264", audioCodec: "aac", maxWidth: 96 } };
     if (req.path === "/audio") return { transcode: { jobId: "a1", path: p, output: "progressive", container: "mp3", audioCodec: "mp3", audioBitrate: 64000 } };
@@ -671,5 +673,66 @@ func TestSelectedMKVRemux(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+// TestMediaScenesWithFFmpeg covers media.sceneChanges and maxHeight on
+// media.extractImage. It is skipped when ffmpeg is not installed.
+func TestMediaScenesWithFFmpeg(t *testing.T) {
+	tools := locateMediaTools("")
+	if tools.FFmpeg == "" || tools.FFprobe == "" {
+		t.Skip("ffmpeg and ffprobe are not installed")
+	}
+	if testing.Short() {
+		t.Skip("runs ffmpeg")
+	}
+	media := t.TempDir()
+	movie := filepath.Join(media, "cuts.mp4")
+	// Three 2-second shots: red, blue, test pattern; a key frame every second.
+	generate := exec.Command(tools.FFmpeg, "-nostdin", "-v", "error",
+		"-f", "lavfi", "-i", "color=c=red:s=160x120:r=10:d=2",
+		"-f", "lavfi", "-i", "color=c=blue:s=160x120:r=10:d=2",
+		"-f", "lavfi", "-i", "testsrc=s=160x120:r=10:d=2",
+		"-filter_complex", "[0][1][2]concat=n=3:v=1:a=0", "-g", "10", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", movie)
+	if out, err := generate.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg cannot generate test media (needs libx264): %v %s", err, out)
+	}
+	dyner := newFakeDyner(t, mediaManifest(), mediaSource)
+	m := newTestManager(t, dyner, t.TempDir(), func(o *Options) { o.CallBudget = 5 * time.Second })
+	if _, err := m.Install(context.Background(), "acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetConfig("acme/notes-server", map[string]any{"mediaFolders": []any{media}}); err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := m.Status("acme/notes-server")
+	public := fmt.Sprintf("http://127.0.0.1:%d", entry.PublicPort)
+	for _, k := range []string{"0", "1"} {
+		response, body := get(t, public+"/scenes?k="+k+"&p="+movie, nil)
+		var scenes struct {
+			Seconds []float64 `json:"seconds"`
+		}
+		if err := json.Unmarshal(body, &scenes); response.StatusCode != 200 || err != nil {
+			t.Fatalf("scenes %d %s", response.StatusCode, body)
+		}
+		if len(scenes.Seconds) != 2 || math.Abs(scenes.Seconds[0]-2) > 0.2 || math.Abs(scenes.Seconds[1]-4) > 0.2 {
+			t.Fatalf("keyframesOnly=%s: scene cuts %v, want about [2 4]", k, scenes.Seconds)
+		}
+	}
+	response, body := get(t, public+"/scenes?limit=1&p="+movie, nil)
+	if response.StatusCode != 200 || !strings.Contains(string(body), `"seconds":[2`) || strings.Contains(string(body), ",") {
+		t.Fatalf("limit 1: %d %s", response.StatusCode, body)
+	}
+	response, body = get(t, public+"/fit?p="+movie, nil)
+	var fit struct {
+		Base64 string `json:"base64"`
+	}
+	if err := json.Unmarshal(body, &fit); response.StatusCode != 200 || err != nil {
+		t.Fatalf("fit %d %s", response.StatusCode, body)
+	}
+	data, _ := base64.StdEncoding.DecodeString(fit.Base64)
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || config.Height != 30 || config.Width != 40 {
+		t.Fatalf("fit: %v %dx%d, want 40x30", err, config.Width, config.Height)
 	}
 }

@@ -79,6 +79,7 @@ const prelude = `(function () {
       probe: (path) => call("media.probe", { path: String(path) }),
       extractImage: (options) => call("media.extractImage", options || {}),
       extractSubtitle: (options) => call("media.extractSubtitle", options || {}),
+      sceneChanges: (options) => call("media.sceneChanges", options || {}),
       stopTranscode: (jobId) => { call("media.stopTranscode", { jobId: String(jobId) }); },
     },
     image: {
