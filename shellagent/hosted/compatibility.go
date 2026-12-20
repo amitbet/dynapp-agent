@@ -77,6 +77,7 @@ func (m *Manager) RuntimeInfo() RuntimeInfo {
 		CapHTTPPublic, CapFSRead, CapMediaTools, CapMediaTranscode, CapBodyStream, CapWebSocket, CapServerTick, CapWSBinary, CapWasmService, "config.paths", "server.assets", "image.resize", PermHTTP, PermFiles, PermMedia,
 		// Database v2: named databases, handles, typed values and cursors.
 		CapDatabaseV2}
+	names = append(names, fsCapabilities()...)
 	if m.assistantFactory() != nil {
 		names = append(names, PermAgent, PermSubmit, "assistant.skills", "assistant.prepare", "assistant.complete", "assistant.structuredCompletion", "assistant.customRoutes", "assistant.deleteSession", "assistant.images", "assistant.turnText")
 	}

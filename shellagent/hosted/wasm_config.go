@@ -25,10 +25,16 @@ type wasmMount struct {
 	guestPath string
 }
 
-// wasiMounts lists the mounts every Wasm runtime of this server gets.
-// Capabilities that expose host folders to the guest add theirs here; the
-// service runtime appends its /dynapp device mount.
-func (h *hostAPI) wasiMounts() []wasmMount { return nil }
+// wasiMounts lists the mounts every Wasm runtime of this server gets: the
+// read-only server.files roots (wasi_mounts.go). The service runtime
+// appends its /dynapp device mount.
+func (h *hostAPI) wasiMounts() []wasmMount {
+	var mounts []wasmMount
+	for _, mount := range h.rootMounts() {
+		mounts = append(mounts, wasmMount{fs: &rootFS{root: mount.root}, guestPath: mount.guest})
+	}
+	return mounts
+}
 
 // wasmModuleConfig builds the module config for one instance: reactor
 // start function, clocks, randomness, log writers and the WASI mounts

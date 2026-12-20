@@ -293,6 +293,7 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 		host.work.wg.Add(1)
 		go host.ticks(s)
 	}
+	host.startWatching(s)
 	s.log.Addf("info", "running on 127.0.0.1:%d (instance %s)", record.Port, kit.InstanceID())
 	s.m.logf("hosted server %s running on 127.0.0.1:%d", s.storeID, record.Port)
 	if s.m.opts.OnRunning != nil {

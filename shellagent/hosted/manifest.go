@@ -59,6 +59,8 @@ type Permission struct {
 	// ConfigKey (server.files) names the `paths` config entry that lists
 	// the owner-approved folders.
 	ConfigKey string `json:"configKey,omitempty"`
+	// Watch (server.files) reports changes under the roots (fs.watch).
+	Watch bool `json:"watch,omitempty"`
 	// Transcode (server.media) also allows transcode responses.
 	Transcode bool `json:"transcode,omitempty"`
 	// Databases (server.store) names extra SQLite databases (db.v2).
@@ -401,6 +403,11 @@ func parsePermission(item any) (Permission, error) {
 		}
 		p.ConfigKey = key
 	}
+	if value, present := object["watch"]; present && value != nil {
+		if p.Watch, ok = value.(bool); !ok || p.Permission != PermFiles {
+			return Permission{}, errors.New("watch is allowed only on server.files and must be true or false")
+		}
+	}
 	if value, present := object["transcode"]; present && value != nil {
 		flag, ok := value.(bool)
 		if p.Permission != PermMedia || !ok {
@@ -588,7 +595,7 @@ func (s *Spec) covers(next *Spec) bool {
 				return false
 			}
 		}
-		if p.Transcode && !old.Transcode || p.ConfigKey != old.ConfigKey {
+		if p.Transcode && !old.Transcode || p.Watch && !old.Watch || p.ConfigKey != old.ConfigKey {
 			return false
 		}
 		for _, v := range p.Databases {
