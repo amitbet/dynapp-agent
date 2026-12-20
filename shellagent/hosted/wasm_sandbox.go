@@ -3,7 +3,6 @@ package hosted
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +12,6 @@ import (
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/experimental"
-	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
 // Wasm server ABI v1 (docs/hosted-servers.md, "Wasm servers").
@@ -102,22 +100,8 @@ func (sb *wasmSandbox) compileLocked() error {
 		return nil
 	}
 	ctx := context.Background()
-	config := wazero.NewRuntimeConfig().
-		WithCoreFeatures(wasmCoreFeatures).
-		WithMemoryLimitPages(uint32(sb.memoryLimit / wasmPageSize)).
-		WithCloseOnContextDone(true)
-	// Share compiled code only within this install. Each runtime retains
-	// its own module, host imports, linear memory and watchdog.
-	if h := sb.host; h != nil {
-		if h.parent != nil {
-			h = h.parent
-		}
-		if h.wasmCache != nil {
-			config = config.WithCompilationCache(h.wasmCache)
-		}
-	}
-	runtime := wazero.NewRuntimeWithConfig(ctx, config)
-	if _, err := wasi_snapshot_preview1.Instantiate(ctx, runtime); err != nil {
+	runtime := newWasmRuntime(sb.host, sb.memoryLimit)
+	if err := instantiateWASI(ctx, runtime, nil); err != nil {
 		_ = runtime.Close(ctx)
 		return fmt.Errorf("could not start the Wasm runtime: %w", err)
 	}
@@ -125,28 +109,10 @@ func (sb *wasmSandbox) compileLocked() error {
 		_ = runtime.Close(ctx)
 		return fmt.Errorf("could not start the Wasm runtime: %w", err)
 	}
-	compiled, err := runtime.CompileModule(ctx, sb.code)
+	compiled, err := compileWasm(ctx, runtime, sb.code, wasmCallExport, "build it with a DynApp server SDK")
 	if err != nil {
 		_ = runtime.Close(ctx)
-		return &JSError{Message: "the server code is not a valid WebAssembly module: " + err.Error(), Code: "EvalError"}
-	}
-	exports := compiled.ExportedFunctions()
-	if _, ok := exports[wasmCallExport]; !ok {
-		_ = runtime.Close(ctx)
-		return &JSError{Message: "the WebAssembly module does not export " + wasmCallExport + "; build it with a DynApp server SDK", Code: "EvalError"}
-	}
-	if _, hasStart := exports["_start"]; hasStart {
-		if _, hasInit := exports["_initialize"]; !hasInit {
-			_ = runtime.Close(ctx)
-			return &JSError{Message: "the WebAssembly module is a WASI command; build it as a reactor (Go: -buildmode=c-shared, Rust: crate-type cdylib)", Code: "EvalError"}
-		}
-	}
-	for _, def := range compiled.ImportedFunctions() {
-		module, field, _ := def.Import()
-		if module != wasmHostModule && module != wasi_snapshot_preview1.ModuleName {
-			_ = runtime.Close(ctx)
-			return &JSError{Message: fmt.Sprintf("the WebAssembly module imports %s.%s, which DynApp does not provide", module, field), Code: "EvalError"}
-		}
+		return err
 	}
 	sb.runtime, sb.compiled = runtime, compiled
 	return nil
@@ -197,6 +163,7 @@ func (sb *wasmSandbox) instantiateHostLocked(ctx context.Context, runtime wazero
 			panic(errors.New("host_reply: pointer out of range"))
 		}
 	}).Export("host_reply")
+	exportServiceStubs(builder)
 	_, err := builder.Instantiate(ctx)
 	return err
 }
@@ -219,12 +186,7 @@ func (sb *wasmSandbox) startLocked() (err error) {
 	sb.cancel, sb.callCtx = cancel, ctx
 	sb.watch = newWatchdog(cancel)
 	sb.input, sb.reply, sb.output, sb.outputSet = nil, nil, nil, false
-	config := wazero.NewModuleConfig().
-		WithName("").
-		WithStartFunctions("_initialize").
-		WithSysWalltime().WithSysNanotime().WithSysNanosleep().
-		WithRandSource(rand.Reader).
-		WithStdout(sb.stdout).WithStderr(sb.stderr)
+	config := wasmModuleConfig(sb.host, sb.stdout, sb.stderr)
 	sb.watch.start(sb.budget, sb.wallLimit)
 	module, instErr := sb.runtime.InstantiateModule(ctx, sb.compiled, config)
 	if timeout := sb.watch.stop("WebAssembly startup", nil); timeout != nil {

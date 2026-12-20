@@ -98,6 +98,9 @@ type Spec struct {
 	Tick *TickSpec `json:"tick,omitempty"`
 	// MemoryMB is server.memoryMB (0 = the 128 MB default).
 	MemoryMB int `json:"memoryMB,omitempty"`
+	// Service is server.service: one long-running Wasm instance handles
+	// every call concurrently (service_manifest.go).
+	Service bool `json:"service,omitempty"`
 }
 
 // Has reports whether the server declares permission.
@@ -299,6 +302,9 @@ func ParseSpec(block any) (*Spec, error) {
 		return nil, err
 	}
 	if err := spec.requirements(raw); err != nil {
+		return nil, err
+	}
+	if err := spec.parseService(raw); err != nil {
 		return nil, err
 	}
 	return spec, nil
@@ -581,5 +587,5 @@ func (s *Spec) covers(next *Spec) bool {
 			return false
 		}
 	}
-	return s.coversPublic(next) && s.coversRealtime(next)
+	return s.coversPublic(next) && s.coversRealtime(next) && s.coversService(next)
 }

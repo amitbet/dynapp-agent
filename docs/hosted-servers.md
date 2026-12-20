@@ -304,6 +304,28 @@ additions: Go `Server.Tick`, `WSEvent.Binary`, `WSReply.SendBinary`,
 `WS.SendBinary/SendMany/SendManyBinary`; Rust `Server::on_tick`,
 `WsEvent.binary`, `WsReply.send_binary`, `host::ws::send_binary/send_many`.
 
+### Service mode (`"service": true`)
+
+With `"service": true` (capability `wasm.service`, Wasm only, not with
+`isolatedJobs`) the agent keeps one instance running for the life of the
+server instead of calling the module once per call. Every call (request,
+hook, tick, WebSocket event, assistant call) becomes an event that the
+guest handles concurrently; host calls are asynchronous and many run in
+parallel; goroutines and timers keep running between requests. The
+execution budget (10 s) caps guest execution between yields (host calls,
+idling) rather than a whole call, and each event has a 3-minute reply
+deadline that fails only that event. A trap, a returning serve loop or an
+exceeded budget fails every event in flight and restarts the runtime
+(crash-loop rules as usual). Limits: 64 events and 256 host ops in flight,
+32 host ops executing at once. `parallelGet` is ignored in service mode.
+
+The module exports `dynapp_serve()` and imports `host_start`, `host_done`
+and `host_result` besides ABI v1; completions ring the `/dynapp/events`
+device, and the agent's `poll_oneoff` lets the guest sleep until one
+arrives. Go: add `import _ "github.com/amitbet/dynapp-agent/wasmserver/service"`.
+The full contract, including the wire protocol for other SDKs, is in
+[contract-service-mode.md](contract-service-mode.md).
+
 ## HTTP surface
 
 On `127.0.0.1:<port>`:
@@ -431,7 +453,7 @@ Make it idempotent. An error prevents deletion.
 
 Optional fields inside the server block are `minAgentVersion` (a three-part numeric version, for example `"0.1.133"`) and `requires` (an array of capability names). The agent checks them before fetching the runnable, before replacing an existing installation and on startup. An unknown or development agent version cannot meet a declared minimum. Older agents that predate these fields can ignore them. Upgrade the agent before relying on these checks.
 
-Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, blobs.read, blobs.zip, net.download, server.tick, ws.binary, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
+Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, blobs.read, blobs.zip, net.download, server.tick, ws.binary, wasm.service, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
 
 ### Isolated background jobs
 

@@ -16,7 +16,8 @@
 // The DynApp agent runs the module with wazero, 128 MB of memory (app.json
 // server.memoryMB raises it to 1024) and a 10-second budget per call. Calls are serialized; package-level state
 // survives between calls until the runtime restarts. Do not start goroutines
-// that must outlive a call. Host APIs (DB, Blobs, Secrets, Net, Config, Log)
+// that must outlive a call (service mode, package wasmserver/service, runs
+// one long-lived instance with concurrent handlers instead). Host APIs (DB, Blobs, Secrets, Net, Config, Log)
 // need the matching server.permissions entry in app.json.
 package wasmserver
 
@@ -27,7 +28,11 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sort"
+
+	"github.com/amitbet/dynapp-agent/wasmserver/internal/rt"
 )
+
+func init() { rt.Dispatch = dispatch }
 
 // Request is the HTTP request the agent passes to Handle. Binary bodies
 // (images, audio, octet-stream, non-UTF-8) arrive in BodyBase64.

@@ -45,7 +45,8 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o content/server.wasm .
 - Return `*wasmserver.Error` to report a code. A panic becomes a `Panic`
   error and does not restart the runtime; a call over its 10 s budget does.
 - Package-level state survives between calls until the runtime restarts.
-  Calls are serialized; don't start goroutines that must outlive a call.
+  Calls are serialized; don't start goroutines that must outlive a call
+  (or use service mode, below).
   `net/http` and the filesystem are not available: use `Net` and `DB`/`Blobs`.
 
 Unit-test handlers natively: set `wasmserver.TestHost` to fake host calls
@@ -120,3 +121,42 @@ See section 4d of the hosted contract. Declare what you use in
   could not take it.
 - `"memoryMB": 512` (128–1024, default 128) raises the module's memory
   limit; entries may be up to 64 MiB.
+
+## Service mode: one long-running, concurrent instance
+
+Declare `"service": true` (with `"runtime": "wasm"` and
+`"requires": ["wasm.service"]`) and add a blank import:
+
+```go
+import (
+	"github.com/amitbet/dynapp-agent/wasmserver"
+	_ "github.com/amitbet/dynapp-agent/wasmserver/service"
+)
+```
+
+The agent then starts the module once and keeps it running. Requests,
+hooks, ticks, WebSocket events and assistant calls are delivered as events,
+each handled in its own goroutine, and every host call (`DB`, `Net`,
+`Blobs`, `Call`, …) parks only its own goroutine while the host works, so
+slow calls overlap (up to 32 run on the host at once).
+
+- **Handlers run concurrently and must be goroutine-safe.** Guard shared
+  package-level state with `sync.Mutex`, `sync/atomic` or channels.
+- **Goroutines, tickers and timers keep running between requests**, for the
+  life of the runtime. Start background loops in `OnStart`: it runs again
+  when the runtime restarts. An unrecovered panic in a background goroutine
+  crashes the runtime (a panic inside a handler still becomes a `Panic`
+  error reply).
+- The 10 s budget caps computation between host calls or idle periods, not
+  a whole request; each event must be answered within 3 minutes, and a
+  missed deadline fails only that event.
+- Statements on the default `DB` connection run one at a time; do not run
+  `BEGIN`…`COMMIT` on it from concurrent handlers.
+- `Server.ParallelGET` is ignored in service mode.
+- Host calls from `init` are synchronous; the asynchronous mode starts when
+  the agent calls the serve loop.
+
+Without `"service": true` the same module runs in the default per-call
+mode. Native tests (`TestHost`, `Dispatch`) are unchanged. See
+[testdata/serviceguest](testdata/serviceguest/main.go) and
+[docs/contract-service-mode.md](../docs/contract-service-mode.md).
