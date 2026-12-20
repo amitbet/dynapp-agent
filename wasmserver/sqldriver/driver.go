@@ -163,6 +163,9 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if c.readOnly {
 		args["readOnly"] = true
 	}
+	if decl := registeredFunctions(); decl != nil {
+		args["functions"] = decl
+	}
 	payload, _ := json.Marshal(args)
 	raw, err := wasmserver.CallRaw("db.open", payload)
 	if err != nil {

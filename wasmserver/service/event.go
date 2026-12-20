@@ -56,3 +56,21 @@ func parseEvent(reply []byte) (uint64, []byte, bool) {
 	input = append(input, '}')
 	return ev.ID, input, true
 }
+
+// splitCall slices the kind and input out of a call parseEvent built
+// ({"kind":"…","input":…}) without decoding it.
+func splitCall(call []byte) (string, []byte, bool) {
+	rest, ok := bytes.CutPrefix(call, []byte(`{"kind":"`))
+	if !ok {
+		return "", nil, false
+	}
+	end := bytes.IndexAny(rest, `"\\`)
+	if end <= 0 || rest[end] != '"' {
+		return "", nil, false
+	}
+	body, ok := bytes.CutPrefix(rest[end+1:], []byte(`,"input":`))
+	if !ok || len(body) < 2 || body[len(body)-1] != '}' {
+		return "", nil, false
+	}
+	return string(rest[:end]), body[:len(body)-1], true
+}
