@@ -51,3 +51,21 @@ func Handler(kind string) KindHandler {
 // DispatchKind runs handler on input and returns the reply envelope
 // without decoding the call twice. Set by package wasmserver.
 var DispatchKind func(handler KindHandler, input []byte) []byte
+
+// FrameHandler answers one binary event frame (see the agent's
+// shellagent/hosted/db_functions_frame.go): payload in, reply appended to
+// out and returned. payload is not reused after the call.
+type FrameHandler func(payload, out []byte) []byte
+
+var frames [256]atomic.Pointer[FrameHandler]
+
+// HandleFrames registers fn for frames of kind.
+func HandleFrames(kind byte, fn FrameHandler) { frames[kind].Store(&fn) }
+
+// Frames returns the handler for frames of kind, or nil.
+func Frames(kind byte) FrameHandler {
+	if fn := frames[kind].Load(); fn != nil {
+		return *fn
+	}
+	return nil
+}

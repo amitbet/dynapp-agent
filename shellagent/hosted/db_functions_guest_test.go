@@ -201,17 +201,24 @@ func TestSQLFunctionsClassicRefused(t *testing.T) {
 func BenchmarkSQLFunctionWasmSelect1000(b *testing.B) {
 	sb, _ := startSQLFnService(b, "a")
 	sqlfnPath(b, sb, "/setup?n=1000")
-	for _, variant := range []struct{ name, path string }{{"plain", "/bench?fn=0"}, {"same_value", "/bench?fn=same"}, {"unpack_text", "/bench?fn=1"}} {
+	sizes := sqlfnPath(b, sb, "/setup-big").(map[string]any)
+	b.Logf("big rows: %.0f-byte packed blob in, %.0f-byte text out", sizes["packed"], sizes["text"])
+	for _, variant := range []struct{ name, path string }{{"plain", "/bench?fn=0"}, {"same_value", "/bench?fn=same"}, {"unpack_text", "/bench?fn=1"},
+		{"big/decode_in_guest", "/bench?fn=bigraw"}, {"big/unpack_text", "/bench?fn=big"}, {"big/length_unpack_text", "/bench?fn=biglen"}, {"big/noesc", "/bench?fn=bignoesc"}} {
 		b.Run(variant.name, func(b *testing.B) {
-			var guestMicros float64
+			var guestMicros, decodeMicros float64
 			for b.Loop() {
 				result := sqlfnPath(b, sb, variant.path).(map[string]any)
 				if result["rows"] != float64(1000) {
 					b.Fatal(result)
 				}
 				guestMicros += result["micros"].(float64)
+				decodeMicros += result["decodeMicros"].(float64)
 			}
 			b.ReportMetric(guestMicros/float64(b.N)/1000, "µs/row")
+			if decodeMicros > 0 {
+				b.ReportMetric(decodeMicros/float64(b.N)/1000, "decode-µs/row")
+			}
 		})
 	}
 }

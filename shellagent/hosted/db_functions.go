@@ -109,6 +109,8 @@ func errFunctionsNeedService() error {
 type sqlFunctionBinding struct {
 	name   string
 	caller sqlFunctionCaller
+	// frames: calls use the binary frame wire (db_functions_frame.go).
+	frames bool
 }
 
 var sqlFunctionBindings struct {
@@ -144,7 +146,7 @@ func sqlFunctionBindingCount() int {
 
 // installSQLFunctions creates specs on hd's connection. On error the
 // caller closes the handle (which unbinds what was created).
-func installSQLFunctions(hd *dbHandle, caller sqlFunctionCaller, specs []sqlFunctionSpec) error {
+func installSQLFunctions(hd *dbHandle, caller sqlFunctionCaller, specs []sqlFunctionSpec, frames bool) error {
 	ctx := context.Background()
 	for _, spec := range specs {
 		var known int
@@ -161,7 +163,7 @@ func installSQLFunctions(hd *dbHandle, caller sqlFunctionCaller, specs []sqlFunc
 			return err
 		}
 		for _, spec := range specs {
-			id := bindSQLFunction(&sqlFunctionBinding{name: spec.Name, caller: caller})
+			id := bindSQLFunction(&sqlFunctionBinding{name: spec.Name, caller: caller, frames: frames})
 			hd.functions = append(hd.functions, id)
 			flags := int32(sqlite3.SQLITE_UTF8)
 			if spec.Deterministic {
@@ -251,6 +253,10 @@ func sqlFunctionTrampoline(tls *libc.TLS, ctx uintptr, argc int32, argv uintptr)
 	sqlFunctionBindings.RUnlock()
 	if binding == nil {
 		setSQLError(tls, ctx, "this SQL function is no longer available")
+		return
+	}
+	if binding.frames {
+		callSQLFunctionFrame(tls, ctx, argc, argv, binding)
 		return
 	}
 	input := make([]byte, 0, 64+16*int(argc))
@@ -425,6 +431,15 @@ func (inst *serviceInstance) callSQLFunction(input []byte) (json.RawMessage, err
 	message = append(message, `,"kind":"sqlfn","input":`...)
 	message = append(message, input...)
 	message = append(message, "}}"...)
+	reply, err := inst.awaitSQLFunction(id, message)
+	if err != nil {
+		return nil, err
+	}
+	return decodeEnvelope(reply)
+}
+
+// awaitSQLFunction enqueues one callback event and waits for its reply.
+func (inst *serviceInstance) awaitSQLFunction(id uint64, message []byte) ([]byte, error) {
 	ev := &serviceEvent{id: id, message: message, reply: make(chan []byte, 1)}
 	if !inst.enqueue(ev) {
 		return nil, inst.lostError()
@@ -435,7 +450,7 @@ func (inst *serviceInstance) callSQLFunction(input []byte) (json.RawMessage, err
 	for spinUntil := time.Now().Add(sqlFunctionSpin); time.Now().Before(spinUntil); {
 		select {
 		case reply := <-ev.reply:
-			return decodeEnvelope(reply)
+			return reply, nil
 		default:
 			runtime.Gosched()
 		}
@@ -444,11 +459,11 @@ func (inst *serviceInstance) callSQLFunction(input []byte) (json.RawMessage, err
 	defer timer.Stop()
 	select {
 	case reply := <-ev.reply:
-		return decodeEnvelope(reply)
+		return reply, nil
 	case <-inst.dead:
 		select {
 		case reply := <-ev.reply:
-			return decodeEnvelope(reply)
+			return reply, nil
 		default:
 		}
 		return nil, inst.lostError()

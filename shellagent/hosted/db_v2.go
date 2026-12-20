@@ -201,6 +201,8 @@ func (h *hostAPI) dbOpen(ctx context.Context, payload json.RawMessage) (any, err
 		Attach    []string          `json:"attach"`
 		ReadOnly  bool              `json:"readOnly"`
 		Functions []sqlFunctionSpec `json:"functions"`
+		// FunctionWire selects how function calls travel (db_functions_frame.go).
+		FunctionWire string `json:"functionWire"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -212,6 +214,9 @@ func (h *hostAPI) dbOpen(ctx context.Context, payload json.RawMessage) (any, err
 		}
 		if caller = sqlFunctionCallerFrom(ctx); caller == nil {
 			return nil, errFunctionsNeedService()
+		}
+		if err := checkSQLFunctionWire(args.FunctionWire, caller); err != nil {
+			return nil, err
 		}
 	}
 	main := args.Main
@@ -243,7 +248,7 @@ func (h *hostAPI) dbOpen(ctx context.Context, payload json.RawMessage) (any, err
 	h.dbs.mu.Unlock()
 	hd, err := h.openHandle(main, args.Attach, args.ReadOnly)
 	if err == nil && len(args.Functions) > 0 {
-		if err = installSQLFunctions(hd, caller, args.Functions); err != nil {
+		if err = installSQLFunctions(hd, caller, args.Functions, args.FunctionWire == sqlFunctionWireFrames); err != nil {
 			hd.closeConn()
 		}
 	}

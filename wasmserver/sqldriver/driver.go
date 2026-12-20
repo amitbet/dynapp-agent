@@ -165,6 +165,7 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 	if decl := registeredFunctions(); decl != nil {
 		args["functions"] = decl
+		args["functionWire"] = functionWire
 	}
 	payload, _ := json.Marshal(args)
 	raw, err := wasmserver.CallRaw("db.open", payload)

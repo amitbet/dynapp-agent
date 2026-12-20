@@ -74,3 +74,9 @@ func splitCall(call []byte) (string, []byte, bool) {
 	}
 	return string(rest[:end]), body[:len(body)-1], true
 }
+
+// Binary event frames: 0x00, kind, id (u64 LE), payload.
+const (
+	frameMarker     = 0x00
+	frameHeaderSize = 10
+)

@@ -474,6 +474,8 @@ func (inst *serviceInstance) serviceOp(id uint32, op string, args []byte) {
 		inst.ops.complete(id, []byte(`{"result":null}`))
 	case "service.reply":
 		inst.ops.complete(id, []byte(inst.reply(args)))
+	case "service.frame":
+		inst.ops.complete(id, []byte(inst.frameReply(args, false)))
 	case "service.next":
 		inst.mu.Lock()
 		defer inst.mu.Unlock()
@@ -501,6 +503,8 @@ func (inst *serviceInstance) syncServiceOp(op string, args []byte) string {
 		return `{"result":null}`
 	case "service.reply":
 		return inst.reply(args)
+	case "service.frame":
+		return inst.frameReply(args, true)
 	case "service.next":
 		return encodeReply(nil, invalid("service.next is a long-poll; start it with host_start"))
 	}

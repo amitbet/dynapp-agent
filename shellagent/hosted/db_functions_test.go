@@ -2,9 +2,11 @@ package hosted
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,8 +18,9 @@ import (
 
 // goCaller runs SQL functions in Go, standing in for a service guest.
 type goCaller struct {
-	calls atomic.Int64
-	fn    func(name string, args []any) (any, error)
+	calls  atomic.Int64
+	framed atomic.Int64
+	fn     func(name string, args []any) (any, error)
 }
 
 func (c *goCaller) callSQLFunction(input []byte) (json.RawMessage, error) {
@@ -45,6 +48,59 @@ func (c *goCaller) callSQLFunction(input []byte) (json.RawMessage, error) {
 	return appendTypedValue(nil, result), nil
 }
 
+// callSQLFunctionFrame decodes a frame (db_functions_frame.go) and
+// encodes the reply independently of the host's own codec.
+func (c *goCaller) callSQLFunctionFrame(frame []byte) ([]byte, error) {
+	c.calls.Add(1)
+	c.framed.Add(1)
+	b := frame[frameHeaderSize:] // the header is the runtime's to fill
+	name := string(b[1 : 1+b[0]])
+	b = b[1+b[0]:]
+	args := make([]any, b[0])
+	b = b[1:]
+	for i := range args {
+		tag := b[0]
+		b = b[1:]
+		switch tag {
+		case 1:
+			args[i] = int64(binary.LittleEndian.Uint64(b))
+			b = b[8:]
+		case 2:
+			args[i] = math.Float64frombits(binary.LittleEndian.Uint64(b))
+			b = b[8:]
+		case 3, 4:
+			n := binary.LittleEndian.Uint32(b)
+			data := append([]byte{}, b[4:4+n]...)
+			b = b[4+n:]
+			if tag == 3 {
+				args[i] = string(data)
+			} else {
+				args[i] = data
+			}
+		}
+	}
+	result, err := c.fn(name, args)
+	if err != nil {
+		return append([]byte{1}, err.Error()...), nil
+	}
+	out := []byte{0}
+	switch v := result.(type) {
+	case nil:
+		out = append(out, 0)
+	case int64:
+		out = binary.LittleEndian.AppendUint64(append(out, 1), uint64(v))
+	case float64:
+		out = binary.LittleEndian.AppendUint64(append(out, 2), math.Float64bits(v))
+	case string:
+		out = append(binary.LittleEndian.AppendUint32(append(out, 3), uint32(len(v))), v...)
+	case []byte:
+		out = append(binary.LittleEndian.AppendUint32(append(out, 4), uint32(len(v))), v...)
+	default:
+		return nil, fmt.Errorf("unsupported %T", result)
+	}
+	return out, nil
+}
+
 func reverse(s string) string {
 	r := []rune(s)
 	for i, j := 0, len(r)-1; i < j; i, j = i+1, j-1 {
@@ -67,6 +123,12 @@ func callWith(t testing.TB, h *hostAPI, ctx context.Context, op string, args any
 }
 
 func TestSQLFunctionsOnHandle(t *testing.T) {
+	for _, wire := range []string{"", sqlFunctionWireFrames} {
+		t.Run("wire="+wire, func(t *testing.T) { testSQLFunctionsOnHandle(t, wire) })
+	}
+}
+
+func testSQLFunctionsOnHandle(t *testing.T, wire string) {
 	h := newDBHost(t, "catalog")
 	caller := &goCaller{fn: func(name string, args []any) (any, error) {
 		switch name {
@@ -91,7 +153,7 @@ func TestSQLFunctionsOnHandle(t *testing.T) {
 	ctx := withSQLFunctionCaller(context.Background(), caller)
 	functions := []map[string]any{{"name": "rev_text", "nArgs": 1, "deterministic": true}, {"name": "add_all", "nArgs": -1},
 		{"name": "echo_value", "nArgs": 1}, {"name": "fail_always", "nArgs": 0}}
-	raw, herr := callWith(t, h, ctx, "db.open", map[string]any{"main": "catalog", "functions": functions})
+	raw, herr := callWith(t, h, ctx, "db.open", map[string]any{"main": "catalog", "functions": functions, "functionWire": wire})
 	if herr != nil {
 		t.Fatal(herr)
 	}
@@ -149,6 +211,9 @@ func TestSQLFunctionsOnHandle(t *testing.T) {
 	if _, herr := callWith(t, h, ctx, "db.query", map[string]any{"conn": second.Conn, "sql": "SELECT rev_text('a')"}); herr == nil {
 		t.Fatal("second handle took the first arity")
 	}
+	if framed := caller.framed.Load(); (wire == "") != (framed == 0) {
+		t.Fatalf("wire %q: %d framed calls", wire, framed)
+	}
 	bindings := sqlFunctionBindingCount()
 	h.mustCall(t, "db.close", map[string]any{"conn": second.Conn})
 	if sqlFunctionBindingCount() != bindings-1 {
@@ -174,6 +239,9 @@ func TestSQLFunctionDeclarationsRefused(t *testing.T) {
 	many := []any{}
 	for i := 0; i < maxSQLFunctions+1; i++ {
 		many = append(many, map[string]any{"name": fmt.Sprintf("fn_%d", i), "nArgs": 1})
+	}
+	if _, herr := callWith(t, h, ctx, "db.open", map[string]any{"functions": []any{map[string]any{"name": "fine_name", "nArgs": 1}}, "functionWire": "frames9"}); herr == nil || !strings.Contains(herr.Message, "frames1") {
+		t.Fatalf("unknown wire: %v", herr)
 	}
 	if _, herr := callWith(t, h, ctx, "db.open", map[string]any{"functions": many}); herr == nil {
 		t.Fatal("33 functions")
