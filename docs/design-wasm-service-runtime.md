@@ -52,7 +52,12 @@ Service mode keeps one instance running for the life of the server:
   is capped by the call budget (default 10 s); each yield restarts the
   budget. There is no wall clock on `dynapp_serve`. Each event still has a
   3 min reply deadline; a missed deadline fails that event only.
-- Limits: 64 events in flight, 256 async ops in flight per instance.
+- Limits: 64 events in flight, 256 async ops outstanding per instance.
+  An op is outstanding from `host_start` until the guest collects its
+  reply with `host_result`, so completed replies the guest has not taken
+  count too. While uncollected replies hold more than 64 MiB, new ops
+  complete at once with code `Busy`. A guest that leaves more than 4096
+  ids uncollected (Busy ones included) traps.
 
 ABI additions (module `dynapp`, all i32):
 

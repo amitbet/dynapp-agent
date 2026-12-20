@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -31,11 +32,18 @@ import (
 // so they suit startup code that runs before dynapp_serve).
 //
 // Limits per instance: serviceWorkers ops execute at once; up to
-// maxServiceOps may be in flight (running or waiting for a worker). One
-// more completes immediately with code Busy. Long-poll ops
-// (serviceLongPollOps) and service.next do not use workers or count
-// against maxServiceOps: they wait for something to deliver, so they have
-// their own small allowance (maxServiceLongPolls, maxServiceNexts).
+// maxServiceOps may be outstanding: started and not yet collected with
+// host_result (running, waiting for a worker, or completed with the reply
+// held for the guest). One more completes immediately with code Busy, as
+// does any op started while the uncollected replies hold more than
+// maxRetainedResultBytes, so a guest that starts ops faster than it
+// collects them cannot grow host memory outside its own memory limit.
+// Long-poll ops (serviceLongPollOps) and service.next do not use workers
+// or count against maxServiceOps: they wait for something to deliver, so
+// they have their own small allowance (maxServiceLongPolls,
+// maxServiceNexts), also held until collected. A guest that leaves more
+// than maxUncollectedOps ids (of any kind, Busy replies included)
+// uncollected traps. Everything held is freed with the instance.
 //
 // Concurrency classification. Classic Wasm servers already reach
 // hostAPI.run from several goroutines: read workers and isolated jobs
@@ -70,6 +78,13 @@ const (
 	serviceWorkers      = 32
 	maxServiceOps       = 256
 	maxServiceLongPolls = 8
+	// maxRetainedResultBytes bounds the completed replies waiting for
+	// host_result (checked when an op starts; ops already running may
+	// add their replies beyond it).
+	maxRetainedResultBytes = 64 << 20
+	// maxUncollectedOps bounds the ids started and not collected, of
+	// every kind.
+	maxUncollectedOps = 4096
 )
 
 // serviceLongPollOps complete when there is something to deliver.
@@ -98,12 +113,16 @@ func isJSONNull(raw json.RawMessage) bool {
 type serviceOps struct {
 	inst *serviceInstance
 
-	mu        sync.Mutex
-	nextID    uint32
-	results   map[uint32][]byte
-	done      []uint32
-	inFlight  int
-	longPolls int
+	mu      sync.Mutex
+	nextID  uint32
+	results map[uint32][]byte
+	done    []uint32
+	// held lists the started ids not yet collected, with the allowance
+	// each counts against (outstanding or longPolls).
+	held        map[uint32]opAllowance
+	outstanding int
+	longPolls   int
+	retained    int64 // bytes in results
 
 	bell    chan struct{} // capacity 1; rung on each completion
 	workers chan struct{} // semaphore of serviceWorkers
@@ -111,9 +130,19 @@ type serviceOps struct {
 	wg      sync.WaitGroup
 }
 
+// opAllowance is what an id counts against until it is collected.
+type opAllowance uint8
+
+const (
+	allowanceNone opAllowance = iota // service.* and refused ops
+	allowanceOps
+	allowanceLongPoll
+)
+
 func (o *serviceOps) init(inst *serviceInstance) {
 	o.inst = inst
 	o.results = map[uint32][]byte{}
+	o.held = map[uint32]opAllowance{}
 	o.bell = make(chan struct{}, 1)
 	o.workers = make(chan struct{}, serviceWorkers)
 }
@@ -130,7 +159,7 @@ func (o *serviceOps) newIDLocked() uint32 {
 		if o.nextID == 0 {
 			continue
 		}
-		if _, used := o.results[o.nextID]; !used {
+		if _, used := o.held[o.nextID]; !used {
 			return o.nextID
 		}
 	}
@@ -139,7 +168,14 @@ func (o *serviceOps) newIDLocked() uint32 {
 // complete stores id's reply and rings the doorbell.
 func (o *serviceOps) complete(id uint32, reply []byte) {
 	o.mu.Lock()
+	if _, held := o.held[id]; !held {
+		// The guest is gone or never had this id (a late service.next
+		// completion after a restart); nothing will collect it.
+		o.mu.Unlock()
+		return
+	}
 	o.results[id] = reply
+	o.retained += int64(len(reply))
 	o.done = append(o.done, id)
 	o.mu.Unlock()
 	select {
@@ -151,7 +187,12 @@ func (o *serviceOps) complete(id uint32, reply []byte) {
 // start begins op as id. It never blocks the guest.
 func (o *serviceOps) start(op string, args []byte) uint32 {
 	o.mu.Lock()
+	if len(o.held) >= maxUncollectedOps {
+		o.mu.Unlock()
+		panic(fmt.Errorf("host_start: %d host operations were started and never collected with host_result", maxUncollectedOps))
+	}
 	id := o.newIDLocked()
+	o.held[id] = allowanceNone
 	o.mu.Unlock()
 	inst := o.inst
 	if strings.HasPrefix(op, "service.") {
@@ -169,28 +210,26 @@ func (o *serviceOps) start(op string, args []byte) uint32 {
 		o.mu.Unlock()
 		o.complete(id, []byte(busyReply("too many long-poll host operations outstanding")))
 		return id
-	case !long && o.inFlight >= maxServiceOps:
+	case !long && o.outstanding >= maxServiceOps:
 		o.mu.Unlock()
-		o.complete(id, []byte(busyReply("too many host operations in flight")))
+		o.complete(id, []byte(busyReply(fmt.Sprintf("too many host operations outstanding (%d started and not collected)", maxServiceOps))))
+		return id
+	case o.retained > maxRetainedResultBytes:
+		o.mu.Unlock()
+		o.complete(id, []byte(busyReply(fmt.Sprintf("completed host operation results waiting to be collected hold more than %d MiB", maxRetainedResultBytes>>20))))
 		return id
 	case long:
 		o.longPolls++
+		o.held[id] = allowanceLongPoll
 	default:
-		o.inFlight++
+		o.outstanding++
+		o.held[id] = allowanceOps
 	}
 	o.wg.Add(1)
 	o.mu.Unlock()
 	go func() {
 		defer o.wg.Done()
-		reply := o.execute(op, args, long)
-		o.mu.Lock()
-		if long {
-			o.longPolls--
-		} else {
-			o.inFlight--
-		}
-		o.mu.Unlock()
-		o.complete(id, []byte(reply))
+		o.complete(id, []byte(o.execute(op, args, long)))
 	}()
 	return id
 }
@@ -236,13 +275,24 @@ func (o *serviceOps) take(max int) (ids []uint32, sizes []uint32) {
 	return ids, sizes
 }
 
-// result removes and returns id's reply.
+// result removes and returns id's reply, releasing its allowance.
 func (o *serviceOps) result(id uint32) ([]byte, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	reply, ok := o.results[id]
+	if !ok {
+		return nil, false
+	}
 	delete(o.results, id)
-	return reply, ok
+	o.retained -= int64(len(reply))
+	switch o.held[id] {
+	case allowanceOps:
+		o.outstanding--
+	case allowanceLongPoll:
+		o.longPolls--
+	}
+	delete(o.held, id)
+	return reply, true
 }
 
 // wait waits for running ops until timeout fires.
