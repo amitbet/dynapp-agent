@@ -224,7 +224,8 @@ func (sb *wasmSandbox) startLocked() (err error) {
 		WithStartFunctions("_initialize").
 		WithSysWalltime().WithSysNanotime().WithSysNanosleep().
 		WithRandSource(rand.Reader).
-		WithStdout(sb.stdout).WithStderr(sb.stderr)
+		WithStdout(sb.stdout).WithStderr(sb.stderr).
+		WithFSConfig(sb.host.wasiFSConfig(wazero.NewFSConfig()))
 	sb.watch.start(sb.budget, sb.wallLimit)
 	module, instErr := sb.runtime.InstantiateModule(ctx, sb.compiled, config)
 	if timeout := sb.watch.stop("WebAssembly startup", nil); timeout != nil {

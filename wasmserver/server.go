@@ -191,6 +191,11 @@ type Server struct {
 	// stop ticks until the next request or WebSocket event. Without Tick,
 	// the first tick pauses.
 	Tick func(ctx *TickContext) (pause bool, err error)
+	// OnFsChange receives coalesced changes under the server.files roots
+	// when app.json sets "watch": true (agent capability fs.watch), one
+	// batch per call, serialized with other calls. Service-mode servers
+	// use FS.Watch instead.
+	OnFsChange func(ctx *FsChangeContext) error
 }
 
 // Assistant describes the MCP tools a coding agent may use.
@@ -366,6 +371,9 @@ func run(kind string, input json.RawMessage) (any, error) {
 		if args.Name == "onTick" {
 			return tick(server, input)
 		}
+		if args.Name == "onFsChange" {
+			return nil, fsChange(server, input)
+		}
 		var hook func(*HookContext) error
 		switch args.Name {
 		case "onInstall":
@@ -505,4 +513,17 @@ func tick(server *Server, input json.RawMessage) (any, error) {
 
 func marshalCall(kind string, input any) ([]byte, error) {
 	return json.Marshal(map[string]any{"kind": kind, "input": input})
+}
+
+func fsChange(server *Server, input json.RawMessage) error {
+	if server.OnFsChange == nil {
+		return nil
+	}
+	var args struct {
+		Ctx FsChangeContext `json:"ctx"`
+	}
+	if err := json.Unmarshal(input, &args); err != nil {
+		return &Error{Code: "Internal", Message: "invalid onFsChange input: " + err.Error()}
+	}
+	return server.OnFsChange(&args.Ctx)
 }

@@ -76,6 +76,8 @@ type hostAPI struct {
 	ws     *wsHub
 	assets *assetStore
 	tick   *tickLoop
+	// watching is server.files "watch" (watch.go).
+	watching watchState
 
 	work      backgroundWork
 	blobMu    sync.Mutex
@@ -149,6 +151,8 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 		return h.workOp(op, payload)
 	case "fs.roots", "fs.list", "fs.stat", "fs.read":
 		return h.fsOp(op, payload)
+	case "fs.watch":
+		return h.fsWatchOp(ctx, payload)
 	case "media.indexKeyframes":
 		return h.indexKeyframes(payload)
 	case "media.remuxPlan":

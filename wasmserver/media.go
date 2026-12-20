@@ -138,6 +138,11 @@ type FileInfo struct {
 type Root struct {
 	Path string `json:"path"`
 	Name string `json:"name"`
+	// GuestPath is where the root is mounted read-only in the module's
+	// file system (agent capability fs.wasi), so os.Open, os.ReadDir and
+	// filepath.WalkDir work on it. It equals Path on macOS and Linux; on
+	// Windows C:\Photos mounts at /c/Photos. Empty on older agents.
+	GuestPath string `json:"guestPath,omitempty"`
 }
 
 type fsAPI struct{}

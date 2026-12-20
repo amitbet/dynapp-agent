@@ -88,7 +88,9 @@ See section 4c of the hosted contract for the manifest (`server.http`,
   unless the client sent a DynApp token. `req.QueryAll`, `req.RemoteAddr`,
   `req.Scheme` and `req.Host` are set, and `authorization`/`cookie` headers
   pass through so the server can authenticate its own clients.
-- `FS.Roots/List/Stat/Read` read the owner's folders (`server.files`).
+- `FS.Roots/List/Stat/Read` read the owner's folders (`server.files`);
+  with agent capability `fs.wasi` the folders are also mounted read-only
+  (below).
 - `Media.Probe/ExtractImage/ExtractSubtitle/StopTranscode` run host
   ffprobe/ffmpeg (`server.media`); code `Unavailable` without them.
 - `Image.Info/Resize` decode and scale on the host.
@@ -102,6 +104,27 @@ See section 4c of the hosted contract for the manifest (`server.http`,
 
 [testdata/mediaguest](testdata/mediaguest/main.go) uses these helpers; the
 agent's tests build and run it.
+
+## Folder mounts and file watching (agent capabilities `fs.wasi`, `fs.watch`)
+
+See [docs/contract-fs-wasi-watch.md](../docs/contract-fs-wasi-watch.md).
+
+- With `server.files`, each owner folder is mounted read-only in the
+  module's file system at `Root.GuestPath` (equal to `Root.Path` on macOS
+  and Linux; `C:\Photos` → `/c/Photos` on Windows). Use `os.Open`,
+  `os.ReadFile`, `os.ReadDir` and `filepath.WalkDir` directly; writes fail
+  with "read-only file system". `FS.GuestPath(hostPath)` converts a host
+  path from `FS.List` or a watch batch. This is much faster than
+  `FS.Read`/`FS.List` (agent benchmark on an M1 Pro: a 20 MB
+  `os.ReadFile` in ~0.13 s vs ~18 s through 1 MiB `FS.Read` calls; a
+  5000-entry `os.ReadDir` in ~50 ms vs ~1 s for `FS.List`).
+- Add `"watch": true` to `server.files` to get changes:
+  `Server.OnFsChange(ctx *FsChangeContext)` receives each coalesced batch
+  (`Changes []WatchChange{Path, Op}`, `Overflow []string` roots to rescan)
+  in call mode. A service-mode server ranges over `FS.Watch(ctx)` instead.
+
+[testdata/fsguest](testdata/fsguest/main.go) uses the mounts; the agent's
+tests and benchmarks build and run it.
 
 ## Real-time servers: ticks, binary WebSockets, memory
 

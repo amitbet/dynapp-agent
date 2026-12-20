@@ -36,7 +36,10 @@ type FileEntry struct {
 type fileRoot struct {
 	Path string `json:"path"`
 	Name string `json:"name"`
-	real string
+	// GuestPath is where the Wasm runtime mounts the root (fs.wasi);
+	// empty for the JavaScript runtime.
+	GuestPath string `json:"guestPath,omitempty"`
+	real      string
 }
 
 // fileRoots returns the owner's configured roots that exist, with their
@@ -75,7 +78,11 @@ func (h *hostAPI) fileRoots() []fileRoot {
 		if name == string(filepath.Separator) || name == "." || name == "" {
 			name = clean
 		}
-		roots = append(roots, fileRoot{Path: clean, Name: name, real: real})
+		root := fileRoot{Path: clean, Name: name, real: real}
+		if h.spec.Runtime == RuntimeWasm {
+			root.GuestPath = guestMountPath(clean, runtime.GOOS)
+		}
+		roots = append(roots, root)
 	}
 	return roots
 }

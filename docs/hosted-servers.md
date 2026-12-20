@@ -454,7 +454,7 @@ The wire contract is section 4c of the DynApp repository's
 Everything is generic: any server that speaks a third-party protocol or
 serves large files can use it. Capability names for `server.requires`:
 `http.public`, `fs.read`, `media.tools`, `media.transcode`, `body.stream`,
-`ws` (and `ws.binary`, below). `runtimeInfo` also reports `mediaTools` and `imageDecoder`.
+`ws` (and `ws.binary`, below; `fs.wasi` and `fs.watch` are further down). `runtimeInfo` also reports `mediaTools` and `imageDecoder`.
 
 WebSockets work on both listeners: `server.http.websocket` paths upgrade
 on the public listener, and `server.websocket` paths on the
@@ -508,6 +508,38 @@ on (`ListenerMode` `lan`); otherwise the public listener is loopback-only.
   WebSocket frames by raw size (4 MiB per connection, 32 MiB per server), and closes LAN
   connections when their address is revoked.
 - A runtime restart stops transcodes and closes WebSockets.
+
+## Read-only folder mounts and file watching (`fs.wasi`, `fs.watch`)
+
+Contract: [`contract-fs-wasi-watch.md`](contract-fs-wasi-watch.md).
+
+- **Mounts.** For a Wasm server with `server.files`, `wasm_sandbox.go`
+  (`startLocked`) applies `hostAPI.wasiFSConfig`, which mounts each
+  existing root at `guestMountPath(root.Path)` (the host path in slash
+  form; Windows `C:\Photos` → `/c/Photos`, UNC under `/unc`). The mount
+  is `rootFS` in `wasi_mounts.go`: an `experimental/sys.FS` that opens an
+  `os.Root` at the root's real path for every operation, refuses every
+  write with `EROFS`, applies `validateNamespace` to every name on Windows
+  and opens only regular files and folders. `fs.roots` adds `guestPath`.
+  `SetConfig` restarts a running server, so mounts follow the folder list.
+  Isolated workers (parallel reads, isolated jobs) get the same mounts.
+- **Watching.** `server.files` `"watch": true` (`Permission.Watch`; adding
+  it fails `Spec.covers`). `watch.go` holds the hub (coalescing, the 4096
+  path cap and per-root overflow), the `fs.watch` op (`hostAPI.watchNext`)
+  and the `onFsChange` loop, started from `server.go` `startLocked` and
+  stopped by the server's work context. Native watchers:
+  `watch_darwin.go` (FSEvents through purego, so `CGO_ENABLED=0` builds
+  work: one stream per server on a private dispatch queue),
+  `watch_linux.go` (inotify, a watch per folder, new folders added and
+  their entries reported), `watch_windows.go` (recursive overlapped
+  `ReadDirectoryChangesW`, cancelled on stop). Event decoding for every
+  platform is in `watch_parse.go` without build tags, so it is tested
+  everywhere. `fs.watch` is in `RuntimeInfo` only where a native watcher
+  exists (`watchSupported`).
+- **One consumer.** `Spec.watchByHook` decides: call mode delivers through
+  the `onFsChange` hook and `fs.watch` answers `Unavailable`; service mode
+  (`"service": true`) must return false there so the guest long-polls
+  `fs.watch` instead and no hook loop starts.
 
 ## Real-time servers: ticks, binary WebSockets, memory
 
