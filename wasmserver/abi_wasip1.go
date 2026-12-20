@@ -48,3 +48,6 @@ func transport(op string, args []byte) []byte {
 	}
 	return reply
 }
+
+// hosted reports whether host calls reach a real agent.
+func hosted() bool { return true }

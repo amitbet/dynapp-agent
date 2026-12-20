@@ -316,7 +316,7 @@ hook, tick, WebSocket event, assistant call) becomes an event that the
 guest handles concurrently; host calls are asynchronous and many run in
 parallel; goroutines and timers keep running between requests. The
 execution budget (10 s) caps guest execution between yields (host calls,
-idling) rather than a whole call, and each event has a 3-minute reply
+idling; Go guests call `wasmserver.Yield()` in long CPU loops) rather than a whole call, and each event has a 3-minute reply
 deadline that fails only that event. A trap, a returning serve loop or an
 exceeded budget fails every event in flight and restarts the runtime
 (crash-loop rules as usual). Limits: 64 events and 256 host ops in flight,

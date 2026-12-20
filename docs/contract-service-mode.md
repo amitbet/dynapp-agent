@@ -54,6 +54,9 @@ event, one at a time; goroutines run only inside a call. With service mode:
   default) between yields: a host call, or the runtime going idle. Each
   yield restarts the budget. There is no wall clock on the instance as a
   whole. Code that computes for longer without yielding stops the runtime.
+  Go servers call `wasmserver.Yield()` inside long CPU-bound loops (index
+  builds, large file parses): it makes a cheap host call at most once a
+  second and is a no-op in native builds. WASI file I/O is not a yield.
 - **Reply deadline.** Each event must be answered within 3 minutes. A
   missed deadline fails that event only (HTTP 504 for a request); the
   runtime keeps running, and a late reply is discarded.

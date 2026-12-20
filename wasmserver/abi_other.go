@@ -26,3 +26,6 @@ func Dispatch(kind string, input any) []byte {
 	}
 	return dispatch(payload)
 }
+
+// hosted reports whether host calls reach a real agent.
+func hosted() bool { return false }
