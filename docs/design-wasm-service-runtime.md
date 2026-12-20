@@ -90,7 +90,8 @@ something to deliver.
 2. Connection handles. `db.open {main?, attach?, readOnly?}` → `{conn}`.
    `main` names a declared database (default: the classic `db.sqlite`);
    `attach` lists declared databases (or `"main"` for `db.sqlite`), attached
-   under their own names; `readOnly` sets `PRAGMA query_only=ON`. After the
+   under their own names; `readOnly` opens every file with SQLite's
+read-only flag (`mode=ro`). After the
    host attaches, `SQLITE_LIMIT_ATTACHED` is lowered to the attached count,
    so SQL can never `ATTACH` or `VACUUM INTO` anything else. `db.close
    {conn}`. At most 16 handles per instance; all close when the runtime

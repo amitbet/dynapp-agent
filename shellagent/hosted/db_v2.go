@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -271,11 +272,43 @@ func sqliteDSN(path string) string {
 	return "file:" + filepath.ToSlash(path) + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 }
 
+// sqliteReadOnlyURI opens path with SQLite's own read-only flag: no SQL
+// on the connection can write it, and opening it changes nothing (no
+// journal-mode switch). It reads a WAL database, including while a
+// writer has it open.
+func sqliteReadOnlyURI(path string) string {
+	return "file:" + filepath.ToSlash(path) + "?mode=ro"
+}
+
+// ensureDatabase creates an empty WAL database at path if there is none,
+// so a read-only handle can open a declared database before any writer
+// has.
+func ensureDatabase(path string) error {
+	if _, err := os.Stat(path); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return db.Ping()
+}
+
 func (h *hostAPI) openHandle(main string, attach []string, readOnly bool) (*dbHandle, error) {
 	if err := os.MkdirAll(filepath.Join(h.dataDir, "databases"), 0o700); err != nil {
 		return nil, &hostError{Code: "DatabaseError", Message: err.Error()}
 	}
-	db, err := sql.Open("sqlite", sqliteDSN(databaseFile(h.dataDir, main)))
+	dsn := sqliteDSN(databaseFile(h.dataDir, main))
+	if readOnly {
+		for _, name := range append([]string{main}, attach...) {
+			if err := ensureDatabase(databaseFile(h.dataDir, name)); err != nil {
+				return nil, &hostError{Code: "DatabaseError", Message: err.Error()}
+			}
+		}
+		dsn = sqliteReadOnlyURI(databaseFile(h.dataDir, main)) + "&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, &hostError{Code: "DatabaseError", Message: err.Error()}
 	}
@@ -296,7 +329,14 @@ func (h *hostAPI) openHandle(main string, attach []string, readOnly bool) (*dbHa
 		if name == "main" {
 			schema = storeSchema
 		}
-		if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS "`+schema+`"`, databaseFile(h.dataDir, name)); err != nil {
+		file := databaseFile(h.dataDir, name)
+		if readOnly {
+			if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS "`+schema+`"`, sqliteReadOnlyURI(file)); err != nil {
+				return fail(err)
+			}
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS "`+schema+`"`, file); err != nil {
 			return fail(err)
 		}
 		var mode string
@@ -309,6 +349,8 @@ func (h *hostAPI) openHandle(main string, attach []string, readOnly bool) (*dbHa
 		return fail(err)
 	}
 	if readOnly {
+		// The files are read-only already; this also refuses temp tables.
+		// SQL may turn it off, which reaches no file.
 		if _, err := conn.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
 			return fail(err)
 		}

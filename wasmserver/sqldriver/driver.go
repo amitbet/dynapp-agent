@@ -15,7 +15,8 @@
 //
 //	attach=a,b          attach declared databases under their names
 //	                    ("main" attaches db.sqlite as "store")
-//	mode=ro             PRAGMA query_only=ON on every connection
+//	mode=ro             open every connection read-only (SQLite's
+//	                    read-only flag on each file)
 //	_pragma=name(value) run PRAGMA name=value on every new connection
 //	                    (repeatable; _pragma=query_only(1) is mode=ro)
 //	_txlock=immediate   BEGIN IMMEDIATE (or deferred, exclusive)

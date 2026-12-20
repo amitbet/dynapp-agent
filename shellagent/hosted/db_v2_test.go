@@ -437,3 +437,60 @@ func TestBackupRestoreNamedDatabases(t *testing.T) {
 		t.Fatalf("restored %s", raw)
 	}
 }
+
+// TestDatabaseReadOnlyHandles: a read-only handle opens its files with
+// SQLite's read-only flag, so SQL cannot write them even after turning
+// query_only off; it reads a WAL database while a writer has it open,
+// and opening it changes nothing on disk.
+func TestDatabaseReadOnlyHandles(t *testing.T) {
+	h := newDBHost(t, "catalog", "curation", "fresh")
+	writer := openConn(t, h, map[string]any{"main": "catalog", "attach": []string{"curation"}})
+	h.mustCall(t, "db.exec", map[string]any{"conn": writer, "sql": "CREATE TABLE photos(path TEXT); CREATE TABLE curation.likes(n); INSERT INTO photos VALUES ('a')"})
+
+	ro := openConn(t, h, map[string]any{"main": "catalog", "attach": []string{"curation"}, "readOnly": true})
+	for _, file := range []string{"catalog.sqlite-shm", "catalog.sqlite-wal"} {
+		if _, err := os.Stat(filepath.Join(h.dataDir, "databases", file)); err != nil {
+			t.Fatalf("the writer's WAL files: %v", err)
+		}
+	}
+	h.mustCall(t, "db.exec", map[string]any{"conn": ro, "sql": "PRAGMA query_only=OFF"})
+	for _, statement := range []string{"INSERT INTO photos VALUES ('x')", "INSERT INTO curation.likes VALUES (1)", "CREATE TABLE more(x)",
+		"PRAGMA journal_mode=DELETE", "PRAGMA curation.user_version=7"} {
+		_, err := h.tryCall("db.exec", map[string]any{"conn": ro, "sql": statement})
+		if statement == "PRAGMA journal_mode=DELETE" {
+			// Reports the mode it could not change.
+			continue
+		}
+		if err == nil || !strings.Contains(strings.ToLower(err.Message), "readonly") {
+			t.Fatalf("%s on a read-only handle: %v", statement, err)
+		}
+	}
+	// The reader sees the writer's committed rows, WAL included.
+	h.mustCall(t, "db.exec", map[string]any{"conn": writer, "sql": "INSERT INTO photos VALUES ('b')"})
+	var page typedPage
+	if err := json.Unmarshal(h.mustCall(t, "db.query", map[string]any{"conn": ro, "typed": true, "sql": "SELECT count(*) FROM photos"}), &page); err != nil ||
+		len(page.Rows) != 1 || string(page.Rows[0][0]) != "2" {
+		t.Fatalf("reader: %+v %v", page, err)
+	}
+	var mode string
+	_ = json.Unmarshal(h.mustCall(t, "db.query", map[string]any{"conn": writer, "typed": true, "sql": "PRAGMA journal_mode"}), &page)
+	if mode = string(page.Rows[0][0]); mode != `"wal"` {
+		t.Fatalf("journal mode %s", mode)
+	}
+	h.mustCall(t, "db.close", map[string]any{"conn": ro})
+	h.mustCall(t, "db.close", map[string]any{"conn": writer})
+
+	// With no writer open (no -shm), and for a database nobody wrote yet.
+	if _, err := os.Stat(filepath.Join(h.dataDir, "databases", "catalog.sqlite-shm")); err == nil {
+		t.Fatal("the -shm outlived the last connection")
+	}
+	ro = openConn(t, h, map[string]any{"main": "catalog", "readOnly": true})
+	if err := json.Unmarshal(h.mustCall(t, "db.query", map[string]any{"conn": ro, "typed": true, "sql": "SELECT count(*) FROM photos"}), &page); err != nil ||
+		string(page.Rows[0][0]) != "2" {
+		t.Fatalf("reader without a writer: %+v %v", page, err)
+	}
+	fresh := openConn(t, h, map[string]any{"main": "fresh", "readOnly": true})
+	if _, err := h.tryCall("db.exec", map[string]any{"conn": fresh, "sql": "PRAGMA query_only=OFF; CREATE TABLE x(y)"}); err == nil {
+		t.Fatal("wrote a fresh database through a read-only handle")
+	}
+}
