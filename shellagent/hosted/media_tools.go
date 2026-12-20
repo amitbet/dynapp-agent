@@ -222,6 +222,18 @@ func (in *mediaInput) close() {
 }
 
 // extraFiles returns the descriptors to inherit (none on Windows).
+// rewind moves the inherited descriptors back to the start, so a second
+// tool run on the same input reads the whole file (a child shares the
+// file offset).
+func (in *mediaInput) rewind() error {
+	for _, file := range in.files {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return &hostError{Code: "IOError", Message: err.Error()}
+		}
+	}
+	return nil
+}
+
 func (in *mediaInput) extraFiles() []*os.File {
 	if !fdInputs || in == nil {
 		return nil
@@ -368,6 +380,9 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		Threshold     json.Number `json:"threshold"`
 		Limit         json.Number `json:"limit"`
 		KeyframesOnly bool        `json:"keyframesOnly"`
+		// media.extractImage: a still image (HEIF/AVIF) whose tile grid
+		// should be assembled.
+		Still bool `json:"still"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -429,7 +444,19 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		if err != nil {
 			return nil, invalid("maxHeight must be 0 to 7680")
 		}
-		data, err := runTool(ctx, extractTimeout, maxExtractedImage, tools.FFmpeg, input.extraFiles(), extractImageArgs(input.arg, at, stream, maxWidth, maxHeight)...)
+		var data []byte
+		if args.Still && stream < 0 {
+			// HEIF and AVIF photos are usually a grid of tiles in stream
+			// group 0; the first video stream is only one tile. A file
+			// without a group fails at once and is read the usual way.
+			data, err = runTool(ctx, extractTimeout, maxExtractedImage, tools.FFmpeg, input.extraFiles(), extractGridArgs(input.arg, maxWidth, maxHeight)...)
+		}
+		if data == nil {
+			if err = input.rewind(); err != nil {
+				return nil, err
+			}
+			data, err = runTool(ctx, extractTimeout, maxExtractedImage, tools.FFmpeg, input.extraFiles(), extractImageArgs(input.arg, at, stream, maxWidth, maxHeight)...)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -515,6 +542,35 @@ func parseSceneTimes(data []byte, limit int) []float64 {
 	return times
 }
 
+// fitFilter scales into maxWidth x maxHeight (0 = no limit), keeping the
+// aspect ratio; "" when neither is set.
+func fitFilter(maxWidth, maxHeight int) string {
+	switch {
+	case maxHeight > 0:
+		w, h := "iw", "min(ih,"+strconv.Itoa(maxHeight)+")"
+		if maxWidth > 0 {
+			w = "min(iw," + strconv.Itoa(maxWidth) + ")"
+		}
+		return "scale=w='" + w + "':h='" + h + "':force_original_aspect_ratio=decrease"
+	case maxWidth > 0:
+		return "scale=w='min(iw," + strconv.Itoa(maxWidth) + ")':h=-2"
+	}
+	return ""
+}
+
+// extractGridArgs assembles stream group 0 (a HEIF/AVIF tile grid) into
+// one JPEG.
+func extractGridArgs(input string, maxWidth, maxHeight int) []string {
+	args := append([]string{}, baseToolArgs...)
+	args = append(append(args, inputGuard...), "-i", input)
+	filter := fitFilter(maxWidth, maxHeight)
+	if filter == "" {
+		filter = "null"
+	}
+	args = append(args, "-filter_complex", "[0:g:0]"+filter+"[still]", "-map", "[still]", "-frames:v", "1")
+	return append(args, "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "-protocol_whitelist", "pipe", "pipe:1")
+}
+
 // extractImageArgs grabs one JPEG frame at seconds, or an attached picture
 // when stream >= 0. With maxHeight the frame fits inside maxWidth x
 // maxHeight (either may be 0 for no limit), keeping its aspect ratio.
@@ -530,15 +586,8 @@ func extractImageArgs(input string, seconds float64, stream, maxWidth, maxHeight
 		args = append(args, "-map", "0:v:0")
 	}
 	args = append(args, "-frames:v", "1", "-an", "-sn", "-dn")
-	switch {
-	case maxHeight > 0:
-		w, h := "iw", "min(ih,"+strconv.Itoa(maxHeight)+")"
-		if maxWidth > 0 {
-			w = "min(iw," + strconv.Itoa(maxWidth) + ")"
-		}
-		args = append(args, "-vf", "scale=w='"+w+"':h='"+h+"':force_original_aspect_ratio=decrease")
-	case maxWidth > 0:
-		args = append(args, "-vf", "scale=w='min(iw,"+strconv.Itoa(maxWidth)+")':h=-2")
+	if filter := fitFilter(maxWidth, maxHeight); filter != "" {
+		args = append(args, "-vf", filter)
 	}
 	return append(args, "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "-protocol_whitelist", "pipe", "pipe:1")
 }

@@ -31,6 +31,7 @@ globalThis.server = {
     if (req.path === "/probe") return { json: host.media.probe(p) };
     if (req.path === "/thumb") return { json: host.media.extractImage({ path: p, atSeconds: 1, stream: -1, maxWidth: 80 }) };
     if (req.path === "/fit") return { json: host.media.extractImage({ path: p, atSeconds: 1, stream: -1, maxWidth: 80, maxHeight: 30 }) };
+    if (req.path === "/still") return { json: host.media.extractImage({ path: p, still: true, maxWidth: 400, maxHeight: 400 }) };
     if (req.path === "/scenes") return { json: host.media.sceneChanges({ path: p, keyframesOnly: req.query.k === "1", limit: Number(req.query.limit || 0) || undefined }) };
     if (req.path === "/subs") return { json: host.media.extractSubtitle({ path: p, stream: -1, format: "vtt" }) };
     if (req.path === "/progressive") return { transcode: { jobId: "p1", path: p, output: "progressive", container: "mp4", videoCodec: "h264", audioCodec: "aac", maxWidth: 96 } };
@@ -722,6 +723,35 @@ func TestMediaScenesWithFFmpeg(t *testing.T) {
 	response, body := get(t, public+"/scenes?limit=1&p="+movie, nil)
 	if response.StatusCode != 200 || !strings.Contains(string(body), `"seconds":[2`) || strings.Contains(string(body), ",") {
 		t.Fatalf("limit 1: %d %s", response.StatusCode, body)
+	}
+	// A tiled HEIF still: the grid is assembled, not its first 512x512
+	// tile; a file without a grid falls back to the first video stream.
+	// testdata/grid.heic is 1600x1200 in 24 tiles of 512x512 (macOS sips).
+	still := filepath.Join(media, "grid.heic")
+	if data, err := os.ReadFile(filepath.Join("testdata", "grid.heic")); err != nil {
+		t.Fatal(err)
+	} else if err = os.WriteFile(still, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		path string
+		w, h int
+	}{{still, 400, 300}, {movie, 160, 120}} {
+		if c.path == "" {
+			continue
+		}
+		response, body := get(t, public+"/still?p="+c.path, nil)
+		var out struct {
+			Base64 string `json:"base64"`
+		}
+		if err := json.Unmarshal(body, &out); response.StatusCode != 200 || err != nil {
+			t.Fatalf("still %s: %d %s", c.path, response.StatusCode, body)
+		}
+		data, _ := base64.StdEncoding.DecodeString(out.Base64)
+		config, _, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil || config.Width != c.w || config.Height != c.h {
+			t.Fatalf("still %s: %v %dx%d, want %dx%d", c.path, err, config.Width, config.Height, c.w, c.h)
+		}
 	}
 	response, body = get(t, public+"/fit?p="+movie, nil)
 	var fit struct {

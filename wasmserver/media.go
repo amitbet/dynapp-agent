@@ -228,14 +228,33 @@ func (mediaAPI) ExtractImage(path string, atSeconds float64, stream int, maxWidt
 	return decodeB64(out.Base64)
 }
 
-// ExtractImageFit is ExtractImage scaled to fit inside maxWidth x
-// maxHeight (0 for no limit on that side), keeping the aspect ratio.
-// Requires the "media.scenes" capability for maxHeight.
-func (mediaAPI) ExtractImageFit(path string, atSeconds float64, stream, maxWidth, maxHeight int) ([]byte, error) {
+// ExtractOptions selects the frame Media.Extract returns.
+type ExtractOptions struct {
+	// AtSeconds is the position of a video frame.
+	AtSeconds float64 `json:"atSeconds,omitempty"`
+	// Stream is an attached-picture stream index, or -1 for the first
+	// video stream. Set it explicitly: 0 is a valid stream index.
+	Stream int `json:"stream"`
+	// MaxWidth and MaxHeight bound the JPEG, keeping the aspect ratio
+	// (0 = no limit). MaxHeight needs the "media.scenes" capability.
+	MaxWidth  int `json:"maxWidth,omitempty"`
+	MaxHeight int `json:"maxHeight,omitempty"`
+	// Still marks a still image (HEIF/AVIF): the host assembles its tile
+	// grid instead of returning the first tile. Needs "media.scenes".
+	Still bool `json:"still,omitempty"`
+}
+
+// Extract returns one JPEG frame as ExtractOptions describe. Use Stream -1
+// for the first video stream.
+func (mediaAPI) Extract(path string, options ExtractOptions) ([]byte, error) {
 	var out struct {
 		Base64 string `json:"base64"`
 	}
-	if err := Call("media.extractImage", map[string]any{"path": path, "atSeconds": atSeconds, "stream": stream, "maxWidth": maxWidth, "maxHeight": maxHeight}, &out); err != nil {
+	args := map[string]any{"path": path, "stream": options.Stream, "maxWidth": options.MaxWidth, "maxHeight": options.MaxHeight, "still": options.Still}
+	if options.AtSeconds > 0 {
+		args["atSeconds"] = options.AtSeconds
+	}
+	if err := Call("media.extractImage", args, &out); err != nil {
 		return nil, err
 	}
 	return decodeB64(out.Base64)
