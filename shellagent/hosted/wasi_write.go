@@ -439,7 +439,9 @@ func (r *rootFS) Unlink(name string) experimentalsys.Errno {
 }
 
 // Rename moves within the mount; os.Root confines both ends. Replacing an
-// existing destination frees its space.
+// existing destination frees its space. A rename onto the same file (the
+// same path, or a case-only alias on a case-insensitive file system)
+// replaces nothing and frees nothing.
 func (r *rootFS) Rename(from, to string) experimentalsys.Errno {
 	if !r.write {
 		return experimentalsys.EROFS
@@ -454,7 +456,13 @@ func (r *rootFS) Rename(from, to string) experimentalsys.Errno {
 		}
 		var freed int64
 		if info, err := root.Lstat(toRel); err == nil {
-			freed = entrySize(info)
+			fromInfo, err := root.Lstat(fromRel)
+			if err != nil {
+				return wasiErrno(err)
+			}
+			if !os.SameFile(fromInfo, info) {
+				freed = entrySize(info)
+			}
 		}
 		if err := root.Rename(fromRel, toRel); err != nil {
 			return wasiErrno(err)

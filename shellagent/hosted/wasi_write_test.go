@@ -418,3 +418,45 @@ func TestDiskQuotaConcurrent(t *testing.T) {
 		t.Fatalf("used %d, measured %d, limit %d (%v)", used, measured, limit, err)
 	}
 }
+
+// TestRenameOntoSelfKeepsQuota renames a file onto itself and, on a
+// case-insensitive file system, onto a case-only alias: neither frees
+// space, so neither may lower the usage.
+func TestRenameOntoSelfKeepsQuota(t *testing.T) {
+	dir := t.TempDir()
+	quota := &diskQuota{limit: 1 << 20}
+	rfs := &rootFS{root: fileRoot{Path: dir, real: dir}, write: true, quota: quota}
+	f, errno := rfs.OpenFile("file.bin", experimentalsys.O_WRONLY|experimentalsys.O_CREAT, 0o644)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	if _, errno := f.Write(make([]byte, 4096)); errno != 0 {
+		t.Fatal(errno)
+	}
+	f.Close()
+	want := int64(4096 + diskEntryBytes)
+	for i := 0; i < 3; i++ {
+		if errno := rfs.Rename("file.bin", "file.bin"); errno != 0 {
+			t.Fatal(errno)
+		}
+		if used, _ := quota.usage(); used != want {
+			t.Fatalf("rename onto itself: used %d, want %d", used, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "FILE.BIN")); err != nil {
+		t.Log("case-sensitive file system: skipping the case-only rename")
+		return
+	}
+	for i, name := range []string{"FILE.bin", "File.Bin", "file.bin"} {
+		from := []string{"file.bin", "FILE.bin", "File.Bin"}[i]
+		if errno := rfs.Rename(from, name); errno != 0 {
+			t.Fatal(errno)
+		}
+		if used, _ := quota.usage(); used != want {
+			t.Fatalf("case-only rename %s → %s: used %d, want %d", from, name, used, want)
+		}
+	}
+	if measured, err := diskUsage(dir); err != nil || measured != want {
+		t.Fatalf("measured %d (%v), want %d", measured, err, want)
+	}
+}
