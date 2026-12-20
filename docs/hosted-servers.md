@@ -112,6 +112,7 @@ throws `PermissionDenied`):
 | --- | --- | --- |
 | `host.db.exec(sql, params?)` → `{changes, lastInsertRowid}` | `server.store` | modernc SQLite with FTS5, `data/db.sqlite`; params array or named object |
 | `host.db.query(sql, params?)` → rows | `server.store` | at most 10 000 rows; `ATTACH`, `VACUUM INTO` and extensions are refused |
+| `db.open` / `db.close`, `db.next` / `db.closeCursor`, `conn` / `typed` on `db.exec` / `db.query` | `server.store` | database v2 (`db.v2`): named databases, connection handles, typed values and cursors; see below |
 | `host.blobs.put(key, base64, mime?)`, `get`, `delete`, `usage` | `server.blobs` | keys `^[A-Za-z0-9._-]{1,128}$`, quota enforced, 64 MiB per blob |
 | `host.secrets.scan(text)`, `host.secrets.redact(text, spans?)` | `server.secrets` | UTF-16 offsets; scanning is pluggable (below) |
 | `host.config.get()` | – | defaults applied, secrets included |
@@ -279,7 +280,9 @@ data}`, `crypto.pbkdf2` `{password, salt, iterations, length, hash?}`,
 `{key, iv, ciphertext, aad?}`, `crypto.sealKeyPair` `{}`, `crypto.seal`
 `{publicKey, plaintext}`, `crypto.open` `{privateKey, sealed}`,
 `crypto.timingSafeEqual` `{a, b}`, `crypto.utf8ToBase64` `{text}`,
-`crypto.base64ToUtf8` `{data}`. Permissions are checked exactly as for JS.
+`crypto.base64ToUtf8` `{data}`; database v2 `db.open` `{main?, attach?,
+readOnly?}`, `db.close` `{conn}`, `db.next` / `db.closeCursor` `{cursor}`,
+and `conn`, `typed`, `pageRows` on `db.exec` / `db.query`. Permissions are checked exactly as for JS.
 Secret spans are UTF-16 code-unit offsets in both runtimes.
 
 ### SDKs
@@ -453,7 +456,7 @@ Make it idempotent. An error prevents deletion.
 
 Optional fields inside the server block are `minAgentVersion` (a three-part numeric version, for example `"0.1.133"`) and `requires` (an array of capability names). The agent checks them before fetching the runnable, before replacing an existing installation and on startup. An unknown or development agent version cannot meet a declared minimum. Older agents that predate these fields can ignore them. Upgrade the agent before relying on these checks.
 
-Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, blobs.read, blobs.zip, net.download, server.tick, ws.binary, wasm.service, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
+Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, db.v2, blobs.read, blobs.zip, net.download, server.tick, ws.binary, wasm.service, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
 
 ### Isolated background jobs
 
@@ -468,6 +471,26 @@ The hostedServers management RPCs require servers.manage on an owned device. bac
 Archives are private, unencrypted ZIP files under StateDir/hosted-snapshots/owner/app/<sha256>.zip. They include SQLite, committed blobs and assistant sessions and events. They exclude code, logs, configuration, provider resume handles, in-flight downloads and machine identity. Keep them protected and remove old archives when no longer needed. Uninstalling a server leaves its backups in place.
 
 To migrate, install the same server version on the destination, transfer the archive privately into its matching snapshots directory, verify the digest against the source, then restore by ID. Only restore trusted archives. The destination keeps its own signing key, configuration and grants. Select or share that instance separately. Snapshot restore replaces data in full and does not merge concurrent changes.
+
+### Database v2 (`db.v2`)
+
+`server.store` may declare up to 8 extra SQLite databases,
+`"databases": ["catalog", "curation"]`, stored as
+`data/databases/<name>.sqlite` and included in snapshots. Adding a name
+pauses automatic updates. `db.open {main?, attach?, readOnly?}` returns a
+connection handle (at most 16 per runtime instance; all close when the
+runtime restarts) with the declared databases attached under their names;
+`SQLITE_LIMIT_ATTACHED` then equals the attached count and `DETACH` is
+refused, so SQL cannot reach other files. `db.exec` / `db.query` take an
+optional `conn`; `typed: true` returns `{columns, types, rows, cursor?}`
+with lossless values (integers, floats with `.` or `e`, `{"b": base64}`
+blobs, `{"t": RFC3339}` times) in pages of `pageRows` (default 1000, at
+most 10 000, about 4 MiB) continued with `db.next` and no total row cap.
+Parameters accept the same typed forms. The Go SDK package
+`wasmserver/sqldriver` is a `database/sql` driver (`"dynapp"`) over these
+ops. `dynapp-shell-agent hosted import-db <storeId> <name|main> <file>`
+copies an existing SQLite file into a stopped server. Full contract:
+[contract-db-v2.md](contract-db-v2.md).
 
 ## Public HTTP, media folders and host-streamed bodies (0.1.138+)
 

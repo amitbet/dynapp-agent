@@ -353,5 +353,8 @@ func (w *isolatedWorker) call(s *server, h *hostAPI, source []byte, where, kind 
 			return nil, errors.New(where + " left a transaction open")
 		}
 	}
+	if err == nil && w.host.rollbackHandles() {
+		return nil, errors.New(where + " left a transaction open")
+	}
 	return out, err
 }

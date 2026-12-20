@@ -61,6 +61,8 @@ type Permission struct {
 	ConfigKey string `json:"configKey,omitempty"`
 	// Transcode (server.media) also allows transcode responses.
 	Transcode bool `json:"transcode,omitempty"`
+	// Databases (server.store) names extra SQLite databases (db.v2).
+	Databases []string `json:"databases,omitempty"`
 }
 
 // ConfigField is one entry of server.config.
@@ -406,6 +408,9 @@ func parsePermission(item any) (Permission, error) {
 		}
 		p.Transcode = flag
 	}
+	if err := p.parseDatabases(object); err != nil {
+		return Permission{}, err
+	}
 	return p, nil
 }
 
@@ -585,6 +590,11 @@ func (s *Spec) covers(next *Spec) bool {
 		}
 		if p.Transcode && !old.Transcode || p.ConfigKey != old.ConfigKey {
 			return false
+		}
+		for _, v := range p.Databases {
+			if !slices.Contains(old.Databases, v) {
+				return false
+			}
 		}
 	}
 	return s.coversPublic(next) && s.coversRealtime(next) && s.coversService(next)
