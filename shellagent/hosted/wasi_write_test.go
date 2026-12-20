@@ -274,7 +274,7 @@ func TestWriteManifest(t *testing.T) {
 
 // diskServer installs the fs guest with server.disk and a writable
 // server.files on the public listener.
-func diskServer(t *testing.T) (*Manager, func(path string, headers map[string]string) (int, string, string)) {
+func diskServer(t *testing.T, customize ...func(server map[string]any)) (*Manager, func(path string, headers map[string]string) (int, string, string)) {
 	t.Helper()
 	manifest := publicManifest(0)
 	server := manifest["server"].(map[string]any)
@@ -286,6 +286,9 @@ func diskServer(t *testing.T) (*Manager, func(path string, headers map[string]st
 		}
 	}
 	server["permissions"] = append(server["permissions"].([]any), perm(PermDisk, "quotaMB", float64(8)))
+	for _, change := range customize {
+		change(server)
+	}
 	dyner := newFakeDyner(t, manifest, string(fsGuestModule(t)))
 	dyner.entry = "server.wasm"
 	m := newTestManager(t, dyner, t.TempDir(), func(o *Options) { o.CallBudget = 5 * time.Second })

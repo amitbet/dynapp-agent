@@ -126,6 +126,13 @@ func init() {
 				n, _ := strconv.Atoi(req.Query["n"])
 				size, _ := strconv.Atoi(req.Query["size"])
 				return wasmserver.JSON(200, map[string]any{"err": errText(writeMany(req.Query["p"], n, size))}), nil
+			case "/convert":
+				if dir := req.Query["mkdir"]; dir != "" {
+					_ = os.MkdirAll(dir, 0o700)
+				}
+				n, err := wasmserver.Media.Convert(wasmserver.ConvertOptions{To: req.Query["to"], TranscodeBody: wasmserver.TranscodeBody{
+					Path: req.Query["p"], Container: "mp4", VideoCodec: "h264", AudioCodec: "aac"}})
+				return wasmserver.JSON(200, map[string]any{"bytes": n, "err": errText(err)}), nil
 			case "/serve":
 				return &wasmserver.Response{File: &wasmserver.FileBody{GuestPath: req.Query["g"], Path: req.Query["p"]}}, nil
 			}

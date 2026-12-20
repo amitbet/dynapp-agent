@@ -266,6 +266,29 @@ func (mediaAPI) Extract(path string, options ExtractOptions) ([]byte, error) {
 	return decodeB64(out.Base64)
 }
 
+// ConvertOptions is a media.convert request: TranscodeBody's encoder
+// fields (Output, JobID and the HLS fields do not apply) plus To, the
+// output's path on the private disk (DiskPath, /data). To's folder must
+// exist; an existing file is replaced.
+type ConvertOptions struct {
+	TranscodeBody
+	To string `json:"to"`
+}
+
+// Convert runs ffmpeg on the host and writes a complete file (MP4 with its
+// index first) to the private disk, counted against its quota. It returns
+// the size in bytes. Needs server.media "transcode", server.disk and the
+// "media.convert" capability. In service mode only the calling goroutine
+// waits; a long conversion is best started outside a request handler or
+// shared between requests.
+func (mediaAPI) Convert(options ConvertOptions) (int64, error) {
+	var out struct {
+		Bytes int64 `json:"bytes"`
+	}
+	err := Call("media.convert", options, &out)
+	return out.Bytes, err
+}
+
 // SceneOptions tunes Media.SceneChanges.
 type SceneOptions struct {
 	// Threshold is the scene score (0 to 1, exclusive) a frame must exceed;

@@ -170,6 +170,8 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 		return h.remuxDurations(ctx, payload)
 	case "media.probe", "media.extractImage", "media.extractSubtitle", "media.sceneChanges", "media.stopTranscode":
 		return h.mediaOp(ctx, op, payload)
+	case "media.convert":
+		return h.mediaConvert(ctx, payload)
 	case "image.info", "image.resize":
 		return h.imageOp(ctx, op, payload)
 	case "ws.send", "ws.sendMany", "ws.close", "ws.list":

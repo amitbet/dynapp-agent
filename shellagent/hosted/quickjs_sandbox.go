@@ -80,6 +80,7 @@ const prelude = `(function () {
       extractImage: (options) => call("media.extractImage", options || {}),
       extractSubtitle: (options) => call("media.extractSubtitle", options || {}),
       sceneChanges: (options) => call("media.sceneChanges", options || {}),
+      convert: (options) => call("media.convert", options || {}),
       stopTranscode: (jobId) => { call("media.stopTranscode", { jobId: String(jobId) }); },
     },
     image: {
