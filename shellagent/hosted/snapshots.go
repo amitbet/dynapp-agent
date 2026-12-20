@@ -81,6 +81,9 @@ func (s *server) recoverSwap() error {
 	if err != nil {
 		return err
 	}
+	if err = keepDisk(data, prev); err != nil {
+		return err
+	}
 	if err = os.Rename(data, filepath.Join(failed, "data")); err != nil {
 		return err
 	}
@@ -152,6 +155,10 @@ func (s *server) saveSnapshot() (Snapshot, error) {
 	err = filepath.WalkDir(data, func(path string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
+		}
+		if path == filepath.Join(data, diskFolderName) {
+			// server.disk is not part of snapshots (see keepDisk).
+			return fs.SkipDir
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return errors.New("unexpected symlink in server data")
@@ -454,9 +461,12 @@ func (m *Manager) Restore(storeID, id string) (safety Snapshot, err error) {
 	if err = os.Rename(stage, data); err != nil {
 		return safety, errors.Join(err, os.Rename(prev, data))
 	}
+	if err = keepDisk(prev, data); err != nil {
+		return safety, errors.Join(err, os.Rename(data, stage), os.Rename(prev, data))
+	}
 	if running {
 		if err = s.resumeLocked(); err != nil {
-			if e := os.Rename(data, stage); e != nil {
+			if e := errors.Join(keepDisk(data, prev), os.Rename(data, stage)); e != nil {
 				return safety, errors.Join(err, e)
 			}
 			return safety, errors.Join(err, os.Rename(prev, data))

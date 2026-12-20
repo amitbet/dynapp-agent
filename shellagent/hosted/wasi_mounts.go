@@ -94,6 +94,11 @@ func (h *hostAPI) wasiFSConfig(base wazero.FSConfig) wazero.FSConfig {
 type rootFS struct {
 	experimentalsys.UnimplementedFS
 	root fileRoot
+	// write enables the write surface (wasi_write.go): server.disk, or
+	// server.files with "write": true.
+	write bool
+	// quota limits server.disk; nil means no quota.
+	quota *diskQuota
 }
 
 // String names the mount in wazero's diagnostics.
@@ -105,9 +110,13 @@ func (r *rootFS) rel(name string) (string, experimentalsys.Errno) {
 	if strings.ContainsRune(name, 0) {
 		return "", experimentalsys.EINVAL
 	}
-	clean := path.Clean("/" + name)[1:]
+	clean := strings.TrimLeft(path.Clean(name), "/")
 	if clean == "" {
 		clean = "."
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		// Never clamp: `..` past the mount is an escape attempt.
+		return "", experimentalsys.EACCES
 	}
 	if runtime.GOOS == "windows" {
 		// A backslash or colon in a guest name would change meaning on the
@@ -149,9 +158,12 @@ func wasiErrno(err error) experimentalsys.Errno {
 const wasiWriteFlags = experimentalsys.O_WRONLY | experimentalsys.O_RDWR | experimentalsys.O_APPEND |
 	experimentalsys.O_CREAT | experimentalsys.O_TRUNC
 
-// OpenFile opens a file or folder read-only. Any flag that could write
-// fails with EROFS.
-func (r *rootFS) OpenFile(name string, flag experimentalsys.Oflag, _ fs.FileMode) (experimentalsys.File, experimentalsys.Errno) {
+// OpenFile opens a file or folder. On a read-only mount any flag that
+// could write fails with EROFS.
+func (r *rootFS) OpenFile(name string, flag experimentalsys.Oflag, perm fs.FileMode) (experimentalsys.File, experimentalsys.Errno) {
+	if flag&wasiWriteFlags != 0 && r.write {
+		return r.openWrite(name, flag, perm)
+	}
 	if flag&wasiWriteFlags != 0 {
 		if flag&experimentalsys.O_DIRECTORY != 0 && flag&(experimentalsys.O_WRONLY|experimentalsys.O_RDWR) != 0 {
 			return nil, experimentalsys.EISDIR
@@ -246,26 +258,37 @@ func (r *rootFS) Readlink(name string) (string, experimentalsys.Errno) {
 	return filepath.ToSlash(target), 0
 }
 
-func (*rootFS) Mkdir(string, fs.FileMode) experimentalsys.Errno    { return experimentalsys.EROFS }
-func (*rootFS) Chmod(string, fs.FileMode) experimentalsys.Errno    { return experimentalsys.EROFS }
-func (*rootFS) Rename(string, string) experimentalsys.Errno        { return experimentalsys.EROFS }
-func (*rootFS) Rmdir(string) experimentalsys.Errno                 { return experimentalsys.EROFS }
-func (*rootFS) Unlink(string) experimentalsys.Errno                { return experimentalsys.EROFS }
-func (*rootFS) Link(string, string) experimentalsys.Errno          { return experimentalsys.EROFS }
-func (*rootFS) Symlink(string, string) experimentalsys.Errno       { return experimentalsys.EROFS }
-func (*rootFS) Utimens(string, int64, int64) experimentalsys.Errno { return experimentalsys.EROFS }
+// Links are never created, on any mount: a symlink could point the
+// owner's other tools outside the folder, and a hard link would let one
+// file count once against a quota but exist twice.
+func (r *rootFS) Link(string, string) experimentalsys.Errno {
+	return r.readOnly(experimentalsys.ENOTSUP)
+}
+func (r *rootFS) Symlink(string, string) experimentalsys.Errno {
+	return r.readOnly(experimentalsys.ENOTSUP)
+}
+
+// readOnly is EROFS on a read-only mount, else errno.
+func (r *rootFS) readOnly(errno experimentalsys.Errno) experimentalsys.Errno {
+	if !r.write {
+		return experimentalsys.EROFS
+	}
+	return errno
+}
 
 // rootFile is an open file or folder under a rootFS. The type parameter
 // is always int64: it only keeps go vet's stdmethods check from mistaking
 // sys.File's Seek (which returns an Errno) for io.Seeker.
 type rootFile[O ~int64] struct {
 	experimentalsys.UnimplementedFile
-	fs     *rootFS
-	rel    string
-	file   *os.File
-	dir    bool
-	st     wazerosys.Stat_t
-	closed bool
+	fs   *rootFS
+	rel  string
+	file *os.File
+	dir  bool
+	// writable: opened for writing (wasi_write.go); append: O_APPEND.
+	writable, append bool
+	st               wazerosys.Stat_t
+	closed           bool
 	// rewind reopens a folder before the next Readdir (Seek to 0).
 	rewind bool
 }
@@ -273,8 +296,7 @@ type rootFile[O ~int64] struct {
 func (f *rootFile[O]) Dev() (uint64, experimentalsys.Errno)          { return f.st.Dev, 0 }
 func (f *rootFile[O]) Ino() (wazerosys.Inode, experimentalsys.Errno) { return f.st.Ino, 0 }
 func (f *rootFile[O]) IsDir() (bool, experimentalsys.Errno)          { return f.dir, 0 }
-func (f *rootFile[O]) IsAppend() bool                                { return false }
-func (f *rootFile[O]) SetAppend(bool) experimentalsys.Errno          { return experimentalsys.EBADF }
+func (f *rootFile[O]) IsAppend() bool                                { return f.append }
 
 func (f *rootFile[O]) Stat() (wazerosys.Stat_t, experimentalsys.Errno) {
 	if f.closed {
@@ -375,18 +397,17 @@ func (f *rootFile[O]) Readdir(n int) ([]experimentalsys.Dirent, experimentalsys.
 	return dirents, 0
 }
 
-func (f *rootFile[O]) Write([]byte) (int, experimentalsys.Errno)         { return 0, f.writeErrno() }
-func (f *rootFile[O]) Pwrite([]byte, int64) (int, experimentalsys.Errno) { return 0, f.writeErrno() }
-func (f *rootFile[O]) Truncate(int64) experimentalsys.Errno              { return f.writeErrno() }
-func (f *rootFile[O]) Utimens(int64, int64) experimentalsys.Errno        { return experimentalsys.EROFS }
-func (f *rootFile[O]) Sync() experimentalsys.Errno                       { return 0 }
-func (f *rootFile[O]) Datasync() experimentalsys.Errno                   { return 0 }
-
 func (f *rootFile[O]) writeErrno() experimentalsys.Errno {
+	if f.closed {
+		return experimentalsys.EBADF
+	}
 	if f.dir {
 		return experimentalsys.EISDIR
 	}
-	return experimentalsys.EBADF
+	if !f.writable {
+		return experimentalsys.EBADF
+	}
+	return 0
 }
 
 func (f *rootFile[O]) checkFile() experimentalsys.Errno {
@@ -410,8 +431,9 @@ func (f *rootFile[O]) Close() experimentalsys.Errno {
 // fsCapabilities lists the RuntimeInfo tokens for WASI mounts and, where
 // this platform has a native watcher, file watching.
 func fsCapabilities() []string {
+	names := []string{CapFSWasi, CapFSWrite, CapDiskV1}
 	if watchSupported {
-		return []string{CapFSWasi, CapFSWatch}
+		names = append(names, CapFSWatch)
 	}
-	return []string{CapFSWasi}
+	return names
 }

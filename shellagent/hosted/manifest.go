@@ -29,6 +29,9 @@ const (
 	PermFiles = "server.files"
 	// PermMedia runs host ffprobe/ffmpeg on files under server.files roots.
 	PermMedia = "server.media"
+	// PermDisk is a private, quota-limited read-write folder mounted at
+	// /data in Wasm guests (disk.v1, wasi_write.go).
+	PermDisk = "server.disk"
 )
 
 const (
@@ -64,6 +67,8 @@ type Permission struct {
 	ConfigKey string `json:"configKey,omitempty"`
 	// Watch (server.files) reports changes under the roots (fs.watch).
 	Watch bool `json:"watch,omitempty"`
+	// Write (server.files) mounts the roots read-write in Wasm guests.
+	Write bool `json:"write,omitempty"`
 	// Transcode (server.media) also allows transcode responses.
 	Transcode bool `json:"transcode,omitempty"`
 	// Databases (server.store) names extra SQLite databases (db.v2).
@@ -346,7 +351,7 @@ func parsePermission(item any) (Permission, error) {
 	}
 	p := Permission{Permission: strings.TrimSpace(stringOf(object["permission"])), Reason: strings.TrimSpace(stringOf(object["reason"]))}
 	switch p.Permission {
-	case PermStore, PermBlobs, PermSecrets, PermAgent, PermNet, PermJobs, PermSubmit, PermHTTP, PermFiles, PermMedia:
+	case PermStore, PermBlobs, PermSecrets, PermAgent, PermNet, PermJobs, PermSubmit, PermHTTP, PermFiles, PermMedia, PermDisk:
 	default:
 		return Permission{}, fmt.Errorf("server.permissions has an unknown permission %q", p.Permission)
 	}
@@ -358,12 +363,12 @@ func parsePermission(item any) (Permission, error) {
 	}
 	if value, present := object["quotaMB"]; present && value != nil {
 		quota, ok := wholeNumber(value)
-		if p.Permission != PermBlobs || !ok || quota < 1 || quota > 65536 {
-			return Permission{}, errors.New("quotaMB is allowed only on server.blobs and must be 1 to 65536")
+		if p.Permission != PermBlobs && p.Permission != PermDisk || !ok || quota < 1 || quota > 65536 {
+			return Permission{}, errors.New("quotaMB is allowed only on server.blobs and server.disk and must be 1 to 65536")
 		}
 		p.QuotaMB = int(quota)
 	}
-	if p.Permission == PermBlobs && p.QuotaMB == 0 {
+	if (p.Permission == PermBlobs || p.Permission == PermDisk) && p.QuotaMB == 0 {
 		p.QuotaMB = defaultBlobQuotaMB
 	}
 	if value, present := object["providers"]; present && value != nil || p.Permission == PermAgent {
@@ -402,6 +407,11 @@ func parsePermission(item any) (Permission, error) {
 	if value, present := object["watch"]; present && value != nil {
 		if p.Watch, ok = value.(bool); !ok || p.Permission != PermFiles {
 			return Permission{}, errors.New("watch is allowed only on server.files and must be true or false")
+		}
+	}
+	if value, present := object["write"]; present && value != nil {
+		if p.Write, ok = value.(bool); !ok || p.Permission != PermFiles {
+			return Permission{}, errors.New("write is allowed only on server.files and must be true or false")
 		}
 	}
 	if value, present := object["transcode"]; present && value != nil {
@@ -594,7 +604,7 @@ func (s *Spec) covers(next *Spec) bool {
 		if !coversNetConfigKeys(old, &p) {
 			return false
 		}
-		if p.Transcode && !old.Transcode || p.Watch && !old.Watch || p.ConfigKey != old.ConfigKey {
+		if p.Transcode && !old.Transcode || p.Watch && !old.Watch || p.Write && !old.Write || p.ConfigKey != old.ConfigKey {
 			return false
 		}
 		for _, v := range p.Databases {

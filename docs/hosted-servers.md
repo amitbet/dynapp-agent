@@ -468,7 +468,7 @@ Store progress and cache versions in SQLite. Read them from foreground handlers 
 
 The hostedServers management RPCs require servers.manage on an owned device. backup takes a storeId and returns a snapshot descriptor. snapshots lists descriptors for that store. restore takes storeId and snapshotId and returns the previous data snapshot. Running instances briefly stop for backup or replacement, interrupting active requests and provider turns. Stopped instances stay stopped. A failed restore startup rolls back the directory swap.
 
-Archives are private, unencrypted ZIP files under StateDir/hosted-snapshots/owner/app/<sha256>.zip. They include SQLite, committed blobs and assistant sessions and events. They exclude code, logs, configuration, provider resume handles, in-flight downloads and machine identity. Keep them protected and remove old archives when no longer needed. Uninstalling a server leaves its backups in place.
+Archives are private, unencrypted ZIP files under StateDir/hosted-snapshots/owner/app/<sha256>.zip. They include SQLite, committed blobs and assistant sessions and events. They exclude code, logs, configuration, provider resume handles, in-flight downloads, machine identity and the `server.disk` folder (`data/disk`, kept in place across a restore; see below). Keep them protected and remove old archives when no longer needed. Uninstalling a server leaves its backups in place.
 
 To migrate, install the same server version on the destination, transfer the archive privately into its matching snapshots directory, verify the digest against the source, then restore by ID. Only restore trusted archives. The destination keeps its own signing key, configuration and grants. Select or share that instance separately. Snapshot restore replaces data in full and does not merge concurrent changes.
 
@@ -585,6 +585,47 @@ Contract: [`contract-fs-wasi-watch.md`](contract-fs-wasi-watch.md).
   the `onFsChange` hook and `fs.watch` answers `Unavailable`; service mode
   (`"service": true`) must return false there so the guest long-polls
   `fs.watch` instead and no hook loop starts.
+
+## Writable mounts: `server.disk` and `server.files` `"write"` (`disk.v1`, `fs.write`)
+
+Contract: [`contract-fs-write.md`](contract-fs-write.md).
+
+- **Manifest.** `server.disk` (`PermDisk`, `quotaMB` 1–65536, default
+  1024; Wasm runtime only) and `server.files` `"write": true`
+  (`Permission.Write`). Adding either, or raising the disk quota, fails
+  `Spec.covers`, so automatic updates pause.
+- **Mounts.** `hostAPI.guestMounts` (`wasi_write.go`) feeds
+  `wasiMounts` (`wasm_config.go`), so the per-call runtime, parallel read
+  workers, isolated jobs and the service runtime all get the same list:
+  `data/disk` at `/data` (read-write, quota) and the roots (read-write
+  with `"write": true`). A root whose guest path is exactly `/data` is not
+  mounted when the server has `server.disk`. Both use `rootFS` with
+  `write` set: every path through `os.Root`, `..` past the mount refused
+  (never clamped), the Windows namespace refusals, only regular files and
+  folders, `Link`/`Symlink` refused (`ENOTSUP`), `Chmod` accepted and
+  ignored. Files in the private folder are created 0600, folders 0700.
+- **Quota.** `diskQuota` lives on the top-level `hostAPI` (workers share
+  it through `parent`). It is measured once per server start
+  (`diskUsage`: regular file sizes plus 512 bytes per file and folder)
+  and updated by each create, write, truncate, mkdir, remove and
+  replacing rename, which run under its mutex and measure the file before
+  and after, so concurrent runtimes stay exact. `disk.usage` returns
+  `{usedBytes, quotaBytes}`.
+- **ENOSPC.** wazero's `experimental/sys.Errno` has no ENOSPC (unknown
+  errnos become EIO), so `wasi_nospace.go` marks the goroutine on a quota
+  failure and a function listener on the WASI calls that can grow a mount
+  (`fd_write`, `fd_pwrite`, `path_open`, `fd_filestat_set_size`,
+  `fd_allocate`, `path_create_directory`) rewrites that call's EIO to
+  WASI ENOSPC. `instantiateWASI` installs it for both runtimes.
+  `TestDiskQuotaENOSPC` guards the behaviour across wazero upgrades.
+- **Streaming.** A `file` response may carry `guestPath` instead of
+  `path`; `openGuestFile` picks the mount with the longest matching guest
+  prefix (whole path segments) and opens through its `rootFS`. When both
+  are set, `guestPath` wins.
+- **Snapshots** skip `data/disk` (caches and working files up to 64 GB
+  would bloat every archive; data a server must keep belongs in its
+  databases or blobs). `Restore` and `recoverSwap` carry the folder over
+  the data swap (`keepDisk`).
 
 ## Real-time servers: ticks, binary WebSockets, memory
 

@@ -113,6 +113,21 @@ func init() {
 					return nil, err
 				}
 				return wasmserver.JSON(200, map[string]any{"count": len(entries)}), nil
+			case "/write":
+				return wasmserver.JSON(200, writeChecks(root)), nil
+			case "/escape":
+				return wasmserver.JSON(200, escapeChecks(root)), nil
+			case "/fill":
+				return wasmserver.JSON(200, fill(req.Query["p"])), nil
+			case "/usage":
+				used, quota, err := wasmserver.Disk.Usage()
+				return wasmserver.JSON(200, map[string]any{"used": used, "quota": quota, "err": errText(err)}), nil
+			case "/bench":
+				n, _ := strconv.Atoi(req.Query["n"])
+				size, _ := strconv.Atoi(req.Query["size"])
+				return wasmserver.JSON(200, map[string]any{"err": errText(writeMany(req.Query["p"], n, size))}), nil
+			case "/serve":
+				return &wasmserver.Response{File: &wasmserver.FileBody{GuestPath: req.Query["g"], Path: req.Query["p"]}}, nil
 			}
 			return wasmserver.Text(404, "no route "+req.Path+" "+strconv.Quote(root)), nil
 		},

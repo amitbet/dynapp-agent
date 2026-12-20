@@ -26,12 +26,13 @@ type wasmMount struct {
 }
 
 // wasiMounts lists the mounts every Wasm runtime of this server gets: the
-// read-only server.files roots (wasi_mounts.go). The service runtime
+// server.files roots (wasi_mounts.go) and server.disk at /data
+// (wasi_write.go). The service runtime
 // appends its /dynapp device mount.
 func (h *hostAPI) wasiMounts() []wasmMount {
 	var mounts []wasmMount
-	for _, mount := range h.rootMounts() {
-		mounts = append(mounts, wasmMount{fs: &rootFS{root: mount.root}, guestPath: mount.guest})
+	for _, mount := range h.guestMounts() {
+		mounts = append(mounts, wasmMount{fs: mount.fs, guestPath: mount.guest})
 	}
 	return mounts
 }
@@ -86,6 +87,7 @@ func newWasmRuntime(host *hostAPI, memoryLimit int64) wazero.Runtime {
 // poll_oneoff (the service runtime's doorbell-aware poll); everything else
 // is wazero's implementation.
 func instantiateWASI(ctx context.Context, runtime wazero.Runtime, poll api.GoModuleFunc) error {
+	ctx = withNoSpaceListener(ctx) // quota failures reach the guest as ENOSPC
 	if poll == nil {
 		_, err := wasi_snapshot_preview1.Instantiate(ctx, runtime)
 		return err
