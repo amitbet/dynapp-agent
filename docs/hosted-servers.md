@@ -491,6 +491,9 @@ Parameters accept the same typed forms. The Go SDK package
 ops. `dynapp-shell-agent hosted import-db <storeId> <name|main> <file>`
 copies an existing SQLite file into a stopped server. Full contract:
 [contract-db-v2.md](contract-db-v2.md).
+SQLite's temporary files (sort spills, temp tables) go to
+`hosted-servers/.sqlite-tmp` in the agent state, never the system temp
+folder; it is emptied when the agent starts.
 
 ### SQL functions (`db.functions`)
 

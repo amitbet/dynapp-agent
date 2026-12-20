@@ -160,7 +160,13 @@ func NewManager(opts Options) *Manager {
 	if opts.PortHigh == 0 {
 		opts.PortHigh = defaultPortHigh
 	}
-	return &Manager{opts: opts, servers: map[string]*server{}, reserved: map[int]string{}}
+	m := &Manager{opts: opts, servers: map[string]*server{}, reserved: map[int]string{}}
+	if opts.StateDir != "" {
+		if err := useSQLiteTempDir(filepath.Join(m.Root(), ".sqlite-tmp")); err != nil && opts.Logf != nil {
+			opts.Logf("hosted: SQLite temp folder: %v", err)
+		}
+	}
+	return m
 }
 
 // Root is <stateDir>/hosted-servers.
