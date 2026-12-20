@@ -84,6 +84,8 @@ type hostAPI struct {
 	blobMu    sync.Mutex
 	blobUsage int64
 	blobKnown bool
+
+	ownerNet ownerNet // server.net configKeys (net_owner.go)
 }
 
 func (h *hostAPI) close() {
@@ -463,9 +465,9 @@ func (h *hostAPI) netRequest(ctx context.Context, payload json.RawMessage) (any,
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
 	}
-	patterns := h.spec.NetPatterns()
+	patterns := h.netPatterns()
 	if !connect.URLAllowed(args.URL, patterns) {
-		return nil, &hostError{Code: "PermissionDenied", Message: "the URL is not in server.net connect"}
+		return nil, &hostError{Code: "PermissionDenied", Message: "the URL is not in server.net connect or an owner-configured origin"}
 	}
 	method := strings.ToUpper(strings.TrimSpace(args.Method))
 	if method == "" {
@@ -539,12 +541,13 @@ func (h *hostAPI) netClient(patterns []string) *http.Client {
 		base = http.DefaultClient
 	}
 	client := *base
+	client.Transport = h.netTransport(base.Transport)
 	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("too many redirects")
 		}
 		if !connect.URLAllowed(request.URL.String(), patterns) {
-			return errors.New("redirect leaves server.net connect")
+			return errors.New("redirect leaves the server.net allowed destinations")
 		}
 		return nil
 	}

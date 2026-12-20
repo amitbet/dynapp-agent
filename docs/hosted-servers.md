@@ -37,8 +37,8 @@ A schema-v2 `app.json` with a top-level `server` block:
 `.wasm` to match; 1–8 `provides` (API id regex, `v ≥ 1`); ≤ 8 `apps`;
 known permissions with reasons of 20–400 characters, `quotaMB` 1–65536
 (default 1024) only on `server.blobs`, `providers` ⊆ {claude, codex} only
-on `server.agent`, `connect` (https origins or path prefixes) only on
-`server.net`; ≤ 32 config fields with keys `^[a-zA-Z][a-zA-Z0-9_]{0,39}$`
+on `server.agent`, `connect` (https origins or path prefixes) and
+`configKeys` (owner origins, below) only on `server.net`; ≤ 32 config fields with keys `^[a-zA-Z][a-zA-Z0-9_]{0,39}$`
 and types `string`, `number`, `boolean`, `enum` (with `values`) or
 `secret`. Optional `memoryMB` (128–1024) and `tick` (`{hz}`, 1–60) are
 covered in [Real-time servers](#real-time-servers-ticks-binary-websockets-memory)
@@ -118,7 +118,7 @@ throws `PermissionDenied`):
 | `host.config.get()` | – | defaults applied, secrets included |
 | `host.log(level, …args)`, `console.*` | – | to `logs/server.log` and the log ring |
 | `host.now()`, `host.uuid()`, `host.randomBase64(n ≤ 1024)` | – | |
-| `host.net.request({url, method, headers, body, bodyBase64, timeoutMs})` | `server.net` | URL and every redirect must match `connect`; 16 MiB response; ≤ 60 s |
+| `host.net.request({url, method, headers, body, bodyBase64, timeoutMs})` | `server.net` | URL and every redirect must match `connect` or an owner origin (below); 16 MiB response; ≤ 60 s |
 | `host.crypto.*` (below) | – | Go standard library; binary values are standard base64 |
 
 ### Background work and large datasets
@@ -135,7 +135,7 @@ a complete replacement is ready. SQLite storage is separate from blob quota.
 
 - `host.net.download({url,key,maxBytes?})` starts one asynchronous HTTPS GET
   per install. Requires `server.jobs`, `server.net` and `server.blobs`.
-  All hops must match `connect`. The ceiling is the smaller of 2 GiB and
+  All hops must match `connect` or an owner origin. The ceiling is the smaller of 2 GiB and
   blob quota, with a 30-minute deadline. The agent stages the download on
   disk and checks quota again before replacing the blob. Allow disk space
   for the staging file. Shutdown cancels the transfer.
@@ -456,7 +456,7 @@ Make it idempotent. An error prevents deletion.
 
 Optional fields inside the server block are `minAgentVersion` (a three-part numeric version, for example `"0.1.133"`) and `requires` (an array of capability names). The agent checks them before fetching the runnable, before replacing an existing installation and on startup. An unknown or development agent version cannot meet a declared minimum. Older agents that predate these fields can ignore them. Upgrade the agent before relying on these checks.
 
-Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, db.v2, blobs.read, blobs.zip, net.download, server.tick, ws.binary, wasm.service, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
+Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, db.v2, blobs.read, blobs.zip, net.download, net.ownerOrigins, fs.wasi, fs.watch, server.tick, ws.binary, wasm.service, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
 
 ### Isolated background jobs
 
@@ -665,3 +665,34 @@ SQLite connection. Workers share compiled code, committed data, permissions
 and blob quota. They run module initialization but no install or startup
 hooks. Read current access rules from shared storage and keep session state
 and mutations on the main runtime. A failed worker is discarded independently.
+
+## Owner-configured network origins (`net.ownerOrigins`)
+
+The app-facing contract is [contract-net-http.md](contract-net-http.md).
+`server.net` may add `configKeys` (1–8) naming `string` config fields
+without a default; `connect` may then be empty. Implementation
+(`shellagent/hosted/net_owner.go`):
+
+- `parseNetPermission` validates `connect`/`configKeys`;
+  `Spec.validateNetConfigKeys` (after `server.config` is parsed) requires
+  each key to be a `string` field and rejects a non-empty default.
+  `Spec.covers` pauses automatic updates when an update adds a key.
+- `hostAPI.netPatterns` returns `connect` plus the owner origins, reading
+  the config on every call, so `net.request`, `net.download` and redirect
+  checks see changes without a restart. Invalid or empty values are
+  skipped and logged once per value.
+- An owner `https://` URL is a normal connect prefix. An owner `http://`
+  URL needs a private host (loopback, RFC 1918, CGNAT, link-local or ULA
+  literal; single-label or `.local`/`.lan`/`.home.arpa`/`.internal` name).
+- `hostAPI.netClient` uses a scheme-splitting transport: https uses the
+  configured `NetClient` transport unchanged; http uses a clone without a
+  proxy whose dialer resolves the name, dials only private addresses and
+  re-checks the connected address in `net.Dialer.Control` (DNS rebinding
+  guard, every hop). The state is per install and goroutine-safe.
+- Tests (`net_owner_test.go`) cover the manifest rules, the allow/deny
+  matrix, redirects, config changes without restart and the rebinding guard
+  (through the `ownerNet.lookup` resolver hook).
+
+The Go SDK `net/http` adapter (`wasmserver.HTTPTransport`,
+`HTTPHandler`, `ServeFile`, `ServeBlob`, `ContextFrom`) is described in the
+same contract and in [wasmserver/README.md](../wasmserver/README.md).

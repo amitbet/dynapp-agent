@@ -56,6 +56,9 @@ type Permission struct {
 	QuotaMB    int      `json:"quotaMB,omitempty"`
 	Providers  []string `json:"providers,omitempty"`
 	Connect    []string `json:"connect,omitempty"`
+	// ConfigKeys (server.net) name owner-set string config entries whose
+	// URLs are extra allowed destinations (net.ownerOrigins).
+	ConfigKeys []string `json:"configKeys,omitempty"`
 	// ConfigKey (server.files) names the `paths` config entry that lists
 	// the owner-approved folders.
 	ConfigKey string `json:"configKey,omitempty"`
@@ -296,6 +299,9 @@ func ParseSpec(block any) (*Spec, error) {
 			spec.Config = append(spec.Config, field)
 		}
 	}
+	if err := spec.validateNetConfigKeys(); err != nil {
+		return nil, err
+	}
 	if spec.Has(PermSubmit) && !spec.Has(PermAgent) {
 		return nil, errors.New("server.agent.submit requires server.agent")
 	}
@@ -380,18 +386,8 @@ func parsePermission(item any) (Permission, error) {
 			}
 		}
 	}
-	if value, present := object["connect"]; present && value != nil || p.Permission == PermNet {
-		if p.Permission != PermNet {
-			return Permission{}, errors.New("connect is allowed only on server.net")
-		}
-		entries := connect.Entries(value)
-		if len(entries) == 0 || len(entries) > 32 {
-			return Permission{}, errors.New("server.net must list 1 to 32 https connect entries")
-		}
-		if _, err := connect.Patterns(entries, "https"); err != nil {
-			return Permission{}, fmt.Errorf("server.net connect: %v", err)
-		}
-		p.Connect = entries
+	if err := parseNetPermission(object, &p); err != nil {
+		return Permission{}, err
 	}
 	if value, present := object["configKey"]; present && value != nil || p.Permission == PermFiles {
 		key, _ := value.(string)
@@ -594,6 +590,9 @@ func (s *Spec) covers(next *Spec) bool {
 			if !slices.Contains(old.Connect, v) {
 				return false
 			}
+		}
+		if !coversNetConfigKeys(old, &p) {
+			return false
 		}
 		if p.Transcode && !old.Transcode || p.Watch && !old.Watch || p.ConfigKey != old.ConfigKey {
 			return false

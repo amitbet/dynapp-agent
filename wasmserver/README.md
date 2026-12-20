@@ -49,6 +49,10 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o content/server.wasm .
   (or use service mode, below).
   `net/http` and the filesystem are not available: use `Net` and `DB`/`Blobs`.
 
+  Calls are serialized; don't start goroutines that must outlive a call.
+  Sockets and the filesystem are not available: use `Net` (or
+  `HTTPTransport`, below) and `DB`/`Blobs`.
+
 Unit-test handlers natively: set `wasmserver.TestHost` to fake host calls
 and call `wasmserver.Dispatch(kind, input)`. [example](example/main.go) is a
 complete server that the agent's tests build and run.
@@ -227,3 +231,46 @@ Without `"service": true` the same module runs in the default per-call
 mode. Native tests (`TestHost`, `Dispatch`) are unchanged. See
 [testdata/serviceguest](testdata/serviceguest/main.go) and
 [docs/contract-service-mode.md](../docs/contract-service-mode.md).
+
+## `net/http` adapter
+
+Contract: [docs/contract-net-http.md](../docs/contract-net-http.md).
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /api/photos/{id}", func(w http.ResponseWriter, r *http.Request) {
+	user := wasmserver.ContextFrom(r).User
+	_ = user
+	wasmserver.ServeBlob(w, r, "photo-"+r.PathValue("id"), "image/jpeg")
+})
+mux.HandleFunc("GET /api/predict", func(w http.ResponseWriter, r *http.Request) {
+	client := &http.Client{Transport: wasmserver.HTTPTransport, Timeout: 20 * time.Second}
+	res, err := client.Get(serviceURL + "/predict?q=" + url.QueryEscape(r.URL.Query().Get("q")))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer res.Body.Close()
+	w.Header().Set("Content-Type", "application/json")
+	io.Copy(w, res.Body)
+})
+
+func init() { wasmserver.Serve(&wasmserver.Server{Handle: wasmserver.HTTPHandler(mux)}) }
+```
+
+- `HTTPHandler(h)` runs an ordinary `http.Handler` as `Server.Handle`.
+  The request has method, path, query (repeated values from `QueryAll`),
+  headers, body, `RemoteAddr`, `Host` and scheme (`r.TLS` set for https);
+  `ContextFrom(r)` returns the `*Context`. The response is buffered:
+  default status 200, text bodies as `Body`, binary as `BodyBase64`,
+  repeated headers (several `Set-Cookie`) once per value through
+  `Response.HeaderValues`. `Flush` is a no-op.
+- `ServeFile(w, r, hostPath)` and `ServeBlob(w, r, key, contentType)` turn
+  the response into `Response.File` / `Response.Blob`, which the host
+  streams with Range and conditional requests. Outside the adapter,
+  `ServeFile` falls back to `http.ServeFile` and `ServeBlob` answers 500
+  with `ErrBlobNeedsHost`.
+- `HTTPTransport` is an `http.RoundTripper` over `net.request`: the URL
+  must match `server.net` (`connect` or an owner-configured origin, see
+  `configKeys`); the context deadline becomes `timeoutMs` (≤ 60 s); the host
+  follows redirects; bodies are limited to 16 MiB.
