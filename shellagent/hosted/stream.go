@@ -24,7 +24,9 @@ type streamedResponse struct {
 	Body       *string         `json:"body"`
 	BodyBase64 *string         `json:"bodyBase64"`
 	File       *struct {
-		Path        string `json:"path"`
+		Path string `json:"path"`
+		// GuestPath (a path under a Wasm mount) wins over Path when set.
+		GuestPath   string `json:"guestPath"`
 		ContentType string `json:"contentType"`
 		Download    string `json:"download"`
 	} `json:"file"`
@@ -74,10 +76,17 @@ func (s *server) writeStreamed(w http.ResponseWriter, r *http.Request, raw json.
 	host := s.currentHost()
 	switch {
 	case response.File != nil:
-		if !host.spec.Has(PermFiles) {
-			return true, writeHostError(w, denied(PermFiles))
+		var file *os.File
+		var info os.FileInfo
+		var err error
+		switch {
+		case response.File.GuestPath != "":
+			file, info, err = host.openGuestFile(response.File.GuestPath)
+		case !host.spec.Has(PermFiles):
+			err = denied(PermFiles)
+		default:
+			file, info, err = host.openFile(response.File.Path)
 		}
-		file, info, err := host.openFile(response.File.Path)
 		if err != nil {
 			return true, writeHostError(w, err)
 		}

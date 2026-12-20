@@ -269,6 +269,22 @@ func ServeFile(w http.ResponseWriter, r *http.Request, hostPath string) {
 	http.ServeFile(w, r, hostPath)
 }
 
+// ServeGuestFile answers with the file at guestPath, a path in the
+// module's own file system under a mounted folder: /data/... (server.disk)
+// or a server.files root's GuestPath. The host maps it back to the host
+// file through the same confinement as the mount and streams it (Range,
+// conditional requests, HEAD), so a cache file such as /data/thumbs/x.jpg
+// is served without copying its bytes through the guest. Outside
+// HTTPHandler it falls back to http.ServeFile on guestPath.
+func ServeGuestFile(w http.ResponseWriter, r *http.Request, guestPath string) {
+	if adapter := adapterWriter(w); adapter != nil && adapter.body.Len() == 0 {
+		adapter.file = &FileBody{GuestPath: guestPath}
+		adapter.blob = nil
+		return
+	}
+	http.ServeFile(w, r, guestPath)
+}
+
 // ErrBlobNeedsHost is returned by ServeBlob when w is not the HTTPHandler
 // writer: blobs live in the agent and cannot be served without it.
 var ErrBlobNeedsHost = errors.New("wasmserver: ServeBlob needs the HTTPHandler response writer")

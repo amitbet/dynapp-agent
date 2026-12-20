@@ -79,6 +79,8 @@ type hostAPI struct {
 	tick   *tickLoop
 	// watching is server.files "watch" (watch.go).
 	watching watchState
+	// disk is server.disk's usage (wasi_write.go).
+	disk diskState
 
 	work      backgroundWork
 	blobMu    sync.Mutex
@@ -158,6 +160,8 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 		return h.workOp(op, payload)
 	case "fs.roots", "fs.list", "fs.stat", "fs.read":
 		return h.fsOp(op, payload)
+	case "disk.usage":
+		return h.diskUsageOp()
 	case "fs.watch":
 		return h.fsWatchOp(ctx, payload)
 	case "media.indexKeyframes":

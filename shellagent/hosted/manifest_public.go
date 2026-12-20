@@ -190,6 +190,9 @@ func (s *Spec) parsePublic(raw map[string]any) error {
 	if s.Has(PermMedia) && !s.Has(PermFiles) {
 		return errors.New("server.media requires server.files")
 	}
+	if s.Has(PermDisk) && s.Runtime != RuntimeWasm {
+		return errors.New(`server.disk requires "runtime": "wasm"`)
+	}
 	return nil
 }
 

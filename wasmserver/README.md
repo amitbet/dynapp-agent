@@ -175,6 +175,29 @@ See [docs/contract-fs-wasi-watch.md](../docs/contract-fs-wasi-watch.md).
 [testdata/fsguest](testdata/fsguest/main.go) uses the mounts; the agent's
 tests and benchmarks build and run it.
 
+## Writable folders (agent capabilities `disk.v1`, `fs.write`)
+
+See [docs/contract-fs-write.md](../docs/contract-fs-write.md).
+
+- `server.disk` (`quotaMB`, default 1024) gives the server a private
+  read-write folder mounted at `wasmserver.DiskPath` (`/data`). Use `os`
+  and `path/filepath` as usual: create, write, append, truncate, rename,
+  remove, `MkdirAll`, `Chtimes`. Past the quota a write fails with
+  `syscall.ENOSPC` ("no space left on device"). `Disk.Usage()` returns
+  bytes used (file sizes plus 512 bytes per file and folder) and the
+  quota. The folder is not in backups.
+- `server.files` with `"write": true` mounts the owner's folders
+  read-write at `Root.GuestPath` (no quota). Without it they stay
+  read-only (EROFS). `FS.*` host calls stay read-only either way.
+- Symlinks and hard links cannot be created; `os.Chmod` succeeds and
+  changes nothing.
+- `ServeGuestFile(w, r, "/data/thumbs/x.jpg")` (or
+  `Response.File = &FileBody{GuestPath: ...}`) lets the host stream a
+  file from any mount with Range support. `GuestPath` wins over `Path`.
+
+Writing 2000 files of 50 KB through `/data` takes about 0.45–0.6 s on an
+M1 Pro (native Go: about 0.15 s).
+
 ## Real-time servers: ticks, binary WebSockets, memory
 
 See section 4d of the hosted contract. Declare what you use in

@@ -8,7 +8,13 @@ import "encoding/base64"
 // FileBody streams a file under one of the server's media roots
 // (server.files). The host answers Range, If-Modified-Since and HEAD.
 type FileBody struct {
-	Path        string `json:"path"`
+	// Path is a host path under a server.files root.
+	Path string `json:"path,omitempty"`
+	// GuestPath is a path in the module's file system under a mounted
+	// folder (/data/... for server.disk, or a root's GuestPath); the host
+	// maps it back through the mount's confinement. When both are set,
+	// GuestPath wins and Path is ignored. Needs agent capability disk.v1.
+	GuestPath   string `json:"guestPath,omitempty"`
 	ContentType string `json:"contentType,omitempty"`
 	// Download, when set, sends Content-Disposition: attachment with this name.
 	Download string `json:"download,omitempty"`
