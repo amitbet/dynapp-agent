@@ -156,8 +156,9 @@ func (s *server) saveSnapshot() (Snapshot, error) {
 		if e != nil {
 			return e
 		}
-		if path == filepath.Join(data, diskFolderName) {
-			// server.disk is not part of snapshots (see keepDisk).
+		if path == filepath.Join(data, diskFolderName) || path == filepath.Join(data, diskStagingName) {
+			// server.disk is not part of snapshots (see keepDisk), nor
+			// are its unfinished host-written files.
 			return fs.SkipDir
 		}
 		if d.Type()&os.ModeSymlink != 0 {

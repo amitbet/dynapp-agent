@@ -273,6 +273,11 @@ func (mediaAPI) Extract(path string, options ExtractOptions) ([]byte, error) {
 type ConvertOptions struct {
 	TranscodeBody
 	To string `json:"to"`
+	// MaxBytes caps the output's size. 0 means 4 × the input's size, at
+	// least 64 MiB. The agent reserves the cap (or the free space, when
+	// less) in the disk quota for the whole conversion; an output that
+	// reaches it fails with code NoSpace.
+	MaxBytes int64 `json:"maxBytes,omitempty"`
 }
 
 // Convert runs ffmpeg on the host and writes a complete file (MP4 with its

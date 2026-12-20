@@ -119,6 +119,8 @@ func init() {
 				return wasmserver.JSON(200, escapeChecks(root)), nil
 			case "/fill":
 				return wasmserver.JSON(200, fill(req.Query["p"])), nil
+			case "/rm":
+				return wasmserver.JSON(200, map[string]any{"err": errText(os.Remove(req.Query["p"]))}), nil
 			case "/usage":
 				used, quota, err := wasmserver.Disk.Usage()
 				return wasmserver.JSON(200, map[string]any{"used": used, "quota": quota, "err": errText(err)}), nil
@@ -130,7 +132,8 @@ func init() {
 				if dir := req.Query["mkdir"]; dir != "" {
 					_ = os.MkdirAll(dir, 0o700)
 				}
-				n, err := wasmserver.Media.Convert(wasmserver.ConvertOptions{To: req.Query["to"], TranscodeBody: wasmserver.TranscodeBody{
+				maxBytes, _ := strconv.ParseInt(req.Query["max"], 10, 64)
+				n, err := wasmserver.Media.Convert(wasmserver.ConvertOptions{To: req.Query["to"], MaxBytes: maxBytes, TranscodeBody: wasmserver.TranscodeBody{
 					Path: req.Query["p"], Container: "mp4", VideoCodec: "h264", AudioCodec: "aac"}})
 				return wasmserver.JSON(200, map[string]any{"bytes": n, "err": errText(err)}), nil
 			case "/serve":

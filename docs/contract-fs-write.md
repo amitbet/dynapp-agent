@@ -40,6 +40,30 @@ Capabilities `disk.v1` and `fs.write`, for Wasm servers
   private folder and that owner folder is not mounted (`fs.*` still
   reaches it).
 
+## Host writers on `/data`: `media.convert`
+
+`media.convert {…transcode fields, to, maxBytes?}` (capability
+`media.convert`, with `server.media` `"transcode": true` and
+`server.disk`) has ffmpeg write a complete file to `to`, a path under
+`/data` whose folder exists; an existing file there is replaced.
+
+- Before ffmpeg starts, the conversion **reserves** its output cap in the
+  quota: `maxBytes` when given, else 4 × the input's size (at least
+  64 MiB), or the free space when that is less. Reserved bytes are not
+  available to other writes (the server's own, or other conversions)
+  until the conversion ends, so concurrent writers cannot pass the quota
+  together. `disk.usage` reports only what files use.
+- ffmpeg stops at the cap. An output that reaches it fails with code
+  `NoSpace`, naming the cap and what set it.
+- ffmpeg writes into a staging folder beside the disk folder, on the same
+  file system but outside the guest's view, and the finished file is
+  moved into place atomically, where its actual size is charged and the
+  reservation given back. Every other outcome gives the reservation back
+  and deletes the unfinished file; leftovers of an interrupted conversion
+  are deleted when the server starts. The staging folder is never part of
+  snapshots.
+- Go SDK: `wasmserver.Media.Convert(ConvertOptions{…, MaxBytes: n})`.
+
 ## `server.files` with `"write": true` (`fs.write`)
 
 ```json

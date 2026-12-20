@@ -557,3 +557,36 @@ func TestDiskQuotaOpenUnlinked(t *testing.T) {
 		t.Fatalf("open files left: %v", quota.open)
 	}
 }
+
+// TestDiskQuotaReservation: bytes reserved for a host writer are not
+// available to the guest's writes until given back.
+func TestDiskQuotaReservation(t *testing.T) {
+	dir := t.TempDir()
+	quota := &diskQuota{limit: 64 << 10}
+	rfs := &rootFS{root: fileRoot{Path: dir, real: dir}, write: true, quota: quota}
+	if got := quota.reserve(60 << 10); got != 60<<10 {
+		t.Fatalf("reserved %d", got)
+	}
+	if got := quota.reserve(60 << 10); got != 4<<10 {
+		t.Fatalf("a second reservation got %d, want the rest", got)
+	}
+	quota.unreserve(4 << 10)
+	f, errno := rfs.OpenFile("a.bin", experimentalsys.O_WRONLY|experimentalsys.O_CREAT, 0o644)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	defer f.Close()
+	if _, errno := f.Write(make([]byte, 8<<10)); errno != errnoNoSpace {
+		t.Fatalf("a write into reserved space: %v", errno)
+	}
+	if _, errno := f.Write(make([]byte, 2<<10)); errno != 0 {
+		t.Fatalf("a write that fits beside the reservation: %v", errno)
+	}
+	quota.unreserve(60 << 10)
+	if _, errno := f.Write(make([]byte, 8<<10)); errno != 0 {
+		t.Fatalf("after the reservation is given back: %v", errno)
+	}
+	if quota.reserve(1<<20) != quota.limit-(10<<10+diskEntryBytes) {
+		t.Fatal("reserve ignores usage")
+	}
+}

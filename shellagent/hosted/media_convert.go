@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -26,14 +27,29 @@ import (
 const (
 	// convertTimeout bounds one conversion.
 	convertTimeout = 2 * time.Hour
-	convertTmpDir  = ".convert"
+	// convertMinCap is the smallest default output cap; the default is
+	// convertInputFactor times the input's size, at least this.
+	convertMinCap      = 64 << 20
+	convertInputFactor = 4
 )
 
 type convertArgs struct {
 	transcodeSpec
 	// To is the output's guest path under /data. Its folder must exist.
 	To string `json:"to"`
+	// MaxBytes caps the output (0: max(4 × the input's size, 64 MiB)).
+	MaxBytes int64 `json:"maxBytes"`
 }
+
+// Disk space for a conversion: before ffmpeg starts, the conversion
+// reserves its output cap in the disk quota (at most the space that is
+// free and not reserved by another conversion), so concurrent conversions
+// and the guest's own writes cannot together pass the quota. ffmpeg's -fs
+// stops at the reservation; an output that reaches it fails with NoSpace.
+// ffmpeg writes into the staging folder beside the disk folder (same file
+// system, invisible to the guest), and the finished file is moved into
+// place under the quota's lock, where its actual size is charged and the
+// reservation given back. Every other exit gives the reservation back too.
 
 func (h *hostAPI) mediaConvert(ctx context.Context, payload json.RawMessage) (any, error) {
 	if !h.spec.Has(PermMedia) {
@@ -48,6 +64,9 @@ func (h *hostAPI) mediaConvert(ctx context.Context, payload json.RawMessage) (an
 	var args convertArgs
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
+	}
+	if args.MaxBytes < 0 {
+		return nil, invalid("maxBytes must not be negative")
 	}
 	t := &args.transcodeSpec
 	if t.JobID == "" {
@@ -93,55 +112,80 @@ func (h *hostAPI) mediaConvert(ctx context.Context, payload json.RawMessage) (an
 	}
 	defer input.close()
 
-	// ffmpeg writes a temporary file inside the disk folder, capped at the
-	// free space; the result is charged and moved into place under the
-	// quota's lock.
-	if err := disk.MkdirAll(convertTmpDir, 0o700); err != nil {
-		return nil, &hostError{Code: "IOError", Message: err.Error()}
+	inputSize := int64(0)
+	if info, err := input.files[0].Stat(); err == nil {
+		inputSize = info.Size()
 	}
-	used, limit := quota.usage()
-	free := limit - used - 2*diskEntryBytes
-	if free <= 0 {
+	limit, capReason := args.MaxBytes, "maxBytes"
+	if limit == 0 {
+		limit, capReason = max(convertInputFactor*inputSize, convertMinCap), fmt.Sprintf("the default (%d × the input's size, at least %d MiB)", convertInputFactor, convertMinCap>>20)
+	}
+	if _, quotaBytes := quota.usage(); limit > quotaBytes {
+		limit = quotaBytes
+	}
+	reserved := quota.reserve(limit + diskEntryBytes)
+	defer func() { quota.unreserve(reserved) }()
+	if reserved < limit+diskEntryBytes {
+		limit, capReason = reserved-diskEntryBytes, "the free space on the server's disk"
+	}
+	if limit <= 0 {
 		return nil, &hostError{Code: "NoSpace", Message: "the server's disk is full"}
 	}
-	tmpRel := path.Join(convertTmpDir, fmt.Sprintf("%d.%s", time.Now().UnixNano(), t.Container))
-	tmpReal := filepath.Join(root.real, filepath.FromSlash(tmpRel))
-	defer disk.Remove(tmpRel)
-	ffArgs := convertFFmpegArgs(t, input.arg, tmpReal, free)
+
+	staging := h.diskStagingDir()
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		return nil, &hostError{Code: "IOError", Message: err.Error()}
+	}
+	tmp, err := os.CreateTemp(staging, "convert-*."+t.Container)
+	if err != nil {
+		return nil, &hostError{Code: "IOError", Message: err.Error()}
+	}
+	tmpReal := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpReal)
+	ffArgs := convertFFmpegArgs(t, input.arg, tmpReal, limit)
 	if err := runConvert(ctx, tools.FFmpeg, input.extraFiles(), ffArgs); err != nil {
 		return nil, err
 	}
-	info, err := disk.Lstat(tmpRel)
+	info, err := os.Lstat(tmpReal)
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return nil, &hostError{Code: "MediaError", Message: "ffmpeg produced no output"}
 	}
-	if info.Size() >= free {
+	if info.Size() >= limit {
 		// -fs stops ffmpeg cleanly at the limit: the file is cut short.
-		return nil, &hostError{Code: "NoSpace", Message: "the converted file does not fit on the server's disk"}
+		return nil, &hostError{Code: "NoSpace", Message: fmt.Sprintf("the converted file reached its cap of %d bytes, set by %s", limit, capReason)}
+	}
+	destReal, err := diskDestination(disk, root.real, rel)
+	if err != nil {
+		return nil, err
 	}
 	quota.mu.Lock()
 	defer quota.mu.Unlock()
+	quota.unreserveLocked(reserved)
+	reserved = 0
 	var freed int64
+	commit := func() {}
 	if old, err := disk.Lstat(rel); err == nil {
 		if old.IsDir() {
 			return nil, invalid("%s is a folder", args.To)
 		}
-		freed = entrySize(old)
+		freed, commit = quota.removalLocked(old)
 	}
-	growth := entrySize(info) - freed
-	if growth > 0 && quota.used+growth > quota.limit {
+	// The reservation covered the new file; replacing one the guest still
+	// has open frees nothing until it closes, so check again.
+	if growth := entrySize(info) - freed; growth > 0 && quota.used+quota.reserved+growth > quota.limit {
 		return nil, &hostError{Code: "NoSpace", Message: "the converted file does not fit on the server's disk"}
 	}
-	if err := disk.Rename(tmpRel, rel); err != nil {
+	if err := os.Rename(tmpReal, destReal); err != nil {
 		return nil, &hostError{Code: "IOError", Message: err.Error()}
 	}
-	quota.used = max(0, quota.used+growth)
+	commit()
+	quota.used = max(0, quota.used+entrySize(info)-freed)
 	return map[string]any{"bytes": info.Size(), "mime": containers[t.Container].mime}, nil
 }
 
 // diskRelative turns a /data guest path into a path relative to the disk
-// folder, refusing the folder itself, "..", and the converter's own
-// temporary folder.
+// folder, refusing the folder itself and "..".
 func diskRelative(guest string) (string, error) {
 	if guest == "" || strings.ContainsRune(guest, 0) || !strings.HasPrefix(guest, diskGuestPath+"/") {
 		return "", invalid("to must be a file under %s", diskGuestPath)
@@ -151,7 +195,7 @@ func diskRelative(guest string) (string, error) {
 		return "", invalid("to must be a clean path")
 	}
 	rel, ok := strings.CutPrefix(clean, diskGuestPath+"/")
-	if !ok || rel == "" || rel == "." || strings.HasPrefix(rel, "../") || rel == convertTmpDir || strings.HasPrefix(rel, convertTmpDir+"/") {
+	if !ok || rel == "" || rel == "." || strings.HasPrefix(rel, "../") {
 		return "", invalid("to must be a file under %s", diskGuestPath)
 	}
 	return rel, nil
@@ -212,4 +256,33 @@ func runConvert(ctx context.Context, ffmpeg string, files []*os.File, args []str
 		return &hostError{Code: "MediaError", Message: message}
 	}
 	return nil
+}
+
+// diskDestination is the host path of rel (a clean path under the disk
+// folder whose parent exists) for a rename from the staging folder, which
+// os.Root cannot do across roots. Guests cannot create symlinks, so the
+// path is checked component by component through the root (refusing any
+// symlink, even one that stays inside) and its parent compared with the
+// real folder the host path names.
+func diskDestination(disk *os.Root, real, rel string) (string, error) {
+	parts := strings.Split(rel, "/")
+	for i := 1; i < len(parts); i++ {
+		info, err := disk.Lstat(path.Join(parts[:i]...))
+		if err != nil || !info.IsDir() {
+			return "", &hostError{Code: "NotFound", Message: "the folder of " + diskGuestPath + "/" + rel + " does not exist"}
+		}
+	}
+	if info, err := disk.Lstat(rel); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return "", invalid("%s/%s is a link", diskGuestPath, rel)
+	}
+	dest := filepath.Join(real, filepath.FromSlash(rel))
+	viaRoot, err := disk.Stat(path.Dir(rel))
+	if err != nil {
+		return "", &hostError{Code: "NotFound", Message: "the folder of " + diskGuestPath + "/" + rel + " does not exist"}
+	}
+	direct, err := os.Lstat(filepath.Dir(dest))
+	if err != nil || !os.SameFile(viaRoot, direct) {
+		return "", errOutsideMounts
+	}
+	return dest, nil
 }
