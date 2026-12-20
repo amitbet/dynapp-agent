@@ -587,6 +587,8 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 			host.media.reset()
 		}
 		host.ws.closeConns()
+		// Database handles, cursors and transactions too.
+		host.resetDatabases()
 		// The fresh runtime has not asked to pause.
 		defer host.wakeTicks()
 	}

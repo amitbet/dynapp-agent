@@ -70,6 +70,7 @@ type hostAPI struct {
 	db        *sql.DB
 	conn      *sql.Conn
 	dbErr     error
+	dbs       dbState // db.v2 handles and cursors
 
 	// Section 4c services; nil when the package does not use them.
 	media  *mediaJobs
@@ -92,6 +93,7 @@ func (h *hostAPI) close() {
 		h.media.close()
 	}
 	h.assets.close()
+	h.closeDatabases()
 	if h.conn != nil {
 		_ = h.conn.Close()
 	}
@@ -113,6 +115,9 @@ func (h *hostAPI) dispatch(ctx context.Context, op, payload string) (reply strin
 }
 
 func encodeReply(result any, err error) string {
+	if raw, ok := result.(rawReply); ok && err == nil {
+		return `{"result":` + string(raw) + `}`
+	}
 	if err != nil {
 		var he *hostError
 		if !errors.As(err, &he) {
@@ -138,7 +143,7 @@ func decodeArgs(payload json.RawMessage, target any) error {
 }
 
 func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (any, error) {
-	if h.parent != nil && op != "db.exec" && op != "db.query" {
+	if h.parent != nil && !strings.HasPrefix(op, "db.") {
 		return h.parent.run(ctx, op, payload)
 	}
 	if strings.HasPrefix(op, "crypto.") {
@@ -159,21 +164,8 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 		return h.imageOp(ctx, op, payload)
 	case "ws.send", "ws.sendMany", "ws.close", "ws.list":
 		return h.wsOp(op, payload)
-	case "db.exec", "db.query":
-		if !h.spec.Has(PermStore) {
-			return nil, denied(PermStore)
-		}
-		var args struct {
-			SQL    string `json:"sql"`
-			Params any    `json:"params"`
-		}
-		if err := decodeArgs(payload, &args); err != nil {
-			return nil, err
-		}
-		if op == "db.exec" {
-			return h.dbExec(ctx, args.SQL, args.Params)
-		}
-		return h.dbQuery(ctx, args.SQL, args.Params)
+	case "db.exec", "db.query", "db.open", "db.close", "db.next", "db.closeCursor":
+		return h.dbOp(ctx, op, payload)
 	case "blobs.put", "blobs.get", "blobs.delete", "blobs.usage":
 		if !h.spec.Has(PermBlobs) {
 			return nil, denied(PermBlobs)
@@ -328,127 +320,6 @@ func (h *hostAPI) database() (*sql.Conn, error) {
 		return nil, &hostError{Code: "DatabaseError", Message: h.dbErr.Error()}
 	}
 	return h.conn, nil
-}
-
-func sqlParams(params any) ([]any, error) {
-	switch typed := params.(type) {
-	case nil:
-		return nil, nil
-	case []any:
-		result := make([]any, 0, len(typed))
-		for _, value := range typed {
-			converted, err := sqlValue(value)
-			if err != nil {
-				return nil, err
-			}
-			result = append(result, converted)
-		}
-		return result, nil
-	case map[string]any:
-		result := make([]any, 0, len(typed))
-		for name, value := range typed {
-			converted, err := sqlValue(value)
-			if err != nil {
-				return nil, err
-			}
-			result = append(result, sql.Named(strings.TrimLeft(name, ":@$"), converted))
-		}
-		return result, nil
-	}
-	return nil, invalid("params must be an array or an object")
-}
-
-func sqlValue(value any) (any, error) {
-	switch typed := value.(type) {
-	case nil, string, bool:
-		return typed, nil
-	case json.Number:
-		if integer, err := typed.Int64(); err == nil {
-			return integer, nil
-		}
-		number, err := typed.Float64()
-		if err != nil {
-			return nil, invalid("invalid number %s", typed)
-		}
-		return number, nil
-	}
-	return nil, invalid("SQL parameters must be strings, numbers, booleans or null")
-}
-
-func dbError(err error) error {
-	return &hostError{Code: "SQLiteError", Message: err.Error()}
-}
-
-func (h *hostAPI) dbExec(ctx context.Context, statement string, params any) (any, error) {
-	db, err := h.database()
-	if err != nil {
-		return nil, err
-	}
-	args, err := sqlParams(params)
-	if err != nil {
-		return nil, err
-	}
-	result, err := db.ExecContext(ctx, statement, args...)
-	if err != nil {
-		return nil, dbError(err)
-	}
-	changes, _ := result.RowsAffected()
-	last, _ := result.LastInsertId()
-	return map[string]any{"changes": changes, "lastInsertRowid": last}, nil
-}
-
-func (h *hostAPI) dbQuery(ctx context.Context, statement string, params any) (any, error) {
-	db, err := h.database()
-	if err != nil {
-		return nil, err
-	}
-	args, err := sqlParams(params)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(ctx, statement, args...)
-	if err != nil {
-		return nil, dbError(err)
-	}
-	defer rows.Close()
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil, dbError(err)
-	}
-	result := []map[string]any{}
-	for rows.Next() {
-		if len(result) >= maxQueryRows {
-			return nil, &hostError{Code: "SQLiteError", Message: fmt.Sprintf("query returned more than %d rows; add a LIMIT", maxQueryRows)}
-		}
-		values := make([]any, len(columns))
-		pointers := make([]any, len(columns))
-		for i := range values {
-			pointers[i] = &values[i]
-		}
-		if err := rows.Scan(pointers...); err != nil {
-			return nil, dbError(err)
-		}
-		row := make(map[string]any, len(columns))
-		for i, column := range columns {
-			switch value := values[i].(type) {
-			case []byte:
-				if utf8.Valid(value) {
-					row[column] = string(value)
-				} else {
-					row[column] = base64.StdEncoding.EncodeToString(value)
-				}
-			case time.Time:
-				row[column] = value.UTC().Format(time.RFC3339Nano)
-			default:
-				row[column] = value
-			}
-		}
-		result = append(result, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, dbError(err)
-	}
-	return result, nil
 }
 
 // ---- host.blobs ----

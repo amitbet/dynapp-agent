@@ -38,7 +38,7 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o content/server.wasm .
 
 - `Server.Handle` answers every authenticated request; `OnInstall`,
   `OnStart` and `Assistant` (MCP tools, needs `server.agent`) are optional.
-- Host APIs: `DB`, `Blobs`, `Secrets`, `Net`, `Config`, `Log`, `UUID`, and
+- Host APIs: `DB` (or `database/sql` via `sqldriver`, below), `Blobs`, `Secrets`, `Net`, `Config`, `Log`, `UUID`, and
   `Call(op, args, &result)` for the rest (`crypto.*`, `randomBase64`). Each
   needs its `server.permissions` entry; a missing one fails with
   `*Error{Code: "PermissionDenied"}`.
@@ -78,6 +78,50 @@ its blob. Use `encoded, err := wasmserver.Blobs.GetBase64(key)` and return
 `&wasmserver.Response{Status: 200, BodyBase64: encoded}` with the appropriate
 headers. Handle errors and a nil result (missing blob) first. This uses the
 existing server.blobs permission and keeps the encoded bytes intact.
+
+## database/sql (`db.v2`)
+
+Package `sqldriver` registers the `database/sql` driver `"dynapp"` on the
+agent's SQLite, so code written for `database/sql` + SQLite runs unchanged
+apart from the driver name and DSN. Declare extra database files on
+`server.store` and require the capability:
+
+```json
+"requires": ["db.v2"],
+"permissions": [{ "permission": "server.store", "reason": "…", "databases": ["catalog", "curation", "ai"] }]
+```
+
+```go
+import (
+	"database/sql"
+
+	_ "github.com/amitbet/dynapp-agent/wasmserver/sqldriver"
+)
+
+catalog, err := sql.Open("dynapp", "catalog?attach=curation")
+reader, err := sql.Open("dynapp", "catalog?attach=curation&mode=ro") // PRAGMA query_only=ON
+ai, err := sql.Open("dynapp", "ai?attach=catalog,curation")
+catalog.SetMaxOpenConns(4) // every connection is a host handle; 16 per server
+```
+
+- DSN: `main` (the classic `db.sqlite`) or a declared name, then
+  `attach=a,b` (`main` attaches `db.sqlite` as schema `store`), `mode=ro`,
+  `_pragma=name(value)`, `_txlock=immediate` and `pageRows=N`.
+- Values scan as `int64`, `float64`, `string`, `[]byte`, `time.Time` or
+  `nil`; BLOBs (for example float32 vectors) round-trip exactly.
+- Large queries stream in cursor pages (1000 rows by default) with no row
+  limit; close `Rows` early to free the cursor.
+- Transactions are `BEGIN`/`COMMIT`/`ROLLBACK` on one connection;
+  `sql.TxOptions{ReadOnly: true}` refuses writes.
+- `ATTACH`, `DETACH` and `VACUUM INTO` are refused from SQL. Import an
+  existing file with `dynapp-shell-agent hosted import-db <storeId> <name> <file>`
+  while the server is stopped.
+- Native tests: wire `wasmserver.TestHost` to a fake (or, in the agent's
+  own tests, to a real host).
+
+`wasmserver.CallRaw(op, argsJSON)` returns an op's raw JSON result for code
+that decodes large results itself. The host protocol is in
+[docs/contract-db-v2.md](../docs/contract-db-v2.md).
 
 ## Public HTTP, media folders and streamed bodies (agent 0.1.138+)
 
