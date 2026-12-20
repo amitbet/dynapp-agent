@@ -377,6 +377,56 @@ func (imageAPI) Resize(src ImageSource, maxWidth, maxHeight, quality int, format
 	return &ImageResult{Data: data, Width: out.Width, Height: out.Height, Mime: out.Mime}, nil
 }
 
+// ResizeOptions is Image.ResizeWith's request. Zero bounds are unbounded;
+// images are never enlarged.
+type ResizeOptions struct {
+	MaxWidth, MaxHeight int
+	// Quality is the JPEG quality (0 = 85).
+	Quality int
+	// Format is "jpeg" (default), "png" or "webp".
+	Format string
+	// Crop keeps this rectangle (pixels of the displayed, EXIF-oriented
+	// image) before scaling; it is clipped to the image. Needs the
+	// "image.crop" capability.
+	Crop *CropRect
+	// Fill covers MaxWidth x MaxHeight exactly, cropping around the
+	// center. Needs "image.crop".
+	Fill bool
+}
+
+// CropRect is a pixel rectangle.
+type CropRect struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// ResizeWith is Resize with cropping and fill.
+func (imageAPI) ResizeWith(src ImageSource, options ResizeOptions) (*ImageResult, error) {
+	var out struct {
+		Base64 string `json:"base64"`
+		Width  int    `json:"width"`
+		Height int    `json:"height"`
+		Mime   string `json:"mime"`
+	}
+	args := map[string]any{"source": src, "maxWidth": options.MaxWidth, "maxHeight": options.MaxHeight, "quality": options.Quality, "format": options.Format}
+	if options.Crop != nil {
+		args["crop"] = options.Crop
+	}
+	if options.Fill {
+		args["fill"] = true
+	}
+	if err := Call("image.resize", args, &out); err != nil {
+		return nil, err
+	}
+	data, err := decodeB64(out.Base64)
+	if err != nil {
+		return nil, err
+	}
+	return &ImageResult{Data: data, Width: out.Width, Height: out.Height, Mime: out.Mime}, nil
+}
+
 // Info returns an image's size without decoding pixels on the guest.
 func (imageAPI) Info(src ImageSource) (width, height int, mime string, err error) {
 	var out struct {

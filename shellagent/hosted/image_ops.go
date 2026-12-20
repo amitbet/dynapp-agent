@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
 	"io"
 
 	"github.com/amitbet/dynapp-agent/shellagent/imaging"
@@ -91,6 +92,14 @@ func (h *hostAPI) imageOp(ctx context.Context, op string, payload json.RawMessag
 		MaxHeight json.Number `json:"maxHeight"`
 		Quality   json.Number `json:"quality"`
 		Format    string      `json:"format"`
+		// Crop is a rectangle of the displayed image, in pixels.
+		Crop *struct {
+			X      int `json:"x"`
+			Y      int `json:"y"`
+			Width  int `json:"width"`
+			Height int `json:"height"`
+		} `json:"crop"`
+		Fill bool `json:"fill"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -121,7 +130,14 @@ func (h *hostAPI) imageOp(ctx context.Context, op string, payload json.RawMessag
 	if err != nil {
 		return nil, invalid("quality must be 1 to 100")
 	}
-	result, err := imaging.Resize(ctx, data, imaging.Options{MaxWidth: maxWidth, MaxHeight: maxHeight, Quality: quality, Format: args.Format, MaxPixels: maxImagePixels})
+	options := imaging.Options{MaxWidth: maxWidth, MaxHeight: maxHeight, Quality: quality, Format: args.Format, MaxPixels: maxImagePixels, Fill: args.Fill}
+	if c := args.Crop; c != nil {
+		if c.X < 0 || c.Y < 0 || c.Width < 1 || c.Height < 1 || c.X > 65536 || c.Y > 65536 || c.Width > 65536 || c.Height > 65536 {
+			return nil, invalid("crop must be x, y >= 0 and width, height >= 1")
+		}
+		options.Crop = &image.Rectangle{Min: image.Pt(c.X, c.Y), Max: image.Pt(c.X+c.Width, c.Y+c.Height)}
+	}
+	result, err := imaging.Resize(ctx, data, options)
 	if err != nil {
 		return nil, imageError(err)
 	}

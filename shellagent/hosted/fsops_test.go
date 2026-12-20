@@ -201,6 +201,16 @@ func TestImageOps(t *testing.T) {
 	if out, herr := hostCall(t, h, "image.resize", map[string]any{"source": map[string]any{"blob": "p.png"}, "maxWidth": 1000}); herr != nil || out["width"].(float64) != 400 {
 		t.Fatalf("no upscaling expected: %v %v", out, herr)
 	}
+	if out, herr := hostCall(t, h, "image.resize", map[string]any{"source": map[string]any{"blob": "p.png"}, "crop": map[string]any{"x": 10, "y": 10, "width": 100, "height": 60},
+		"maxWidth": 40, "maxHeight": 40, "fill": true}); herr != nil || out["width"].(float64) != 40 || out["height"].(float64) != 40 {
+		t.Fatalf("crop+fill: %v %v", out, herr)
+	}
+	for _, bad := range []map[string]any{{"crop": map[string]any{"x": -1, "y": 0, "width": 10, "height": 10}}, {"fill": true, "maxWidth": 10}, {"crop": map[string]any{"x": 5000, "y": 0, "width": 10, "height": 10}}} {
+		bad["source"] = map[string]any{"blob": "p.png"}
+		if _, herr := hostCall(t, h, "image.resize", bad); herr == nil || herr.Code != "InvalidArgument" {
+			t.Errorf("%v: %v", bad, herr)
+		}
+	}
 	// image.info applies the same pixel cap as image.resize.
 	ihdr := []byte("IHDR\x00\x00\x27\x10\x00\x00\x13\x88\x08\x02\x00\x00\x00") // 10000 x 5000
 	header := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d"), ihdr...)

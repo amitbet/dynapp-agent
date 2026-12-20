@@ -56,6 +56,14 @@ type Options struct {
 	Format string
 	// MaxPixels overrides DefaultMaxPixels.
 	MaxPixels int64
+	// Crop, when set, keeps only this rectangle of the displayed (EXIF
+	// oriented) image before scaling. It is clipped to the image; an
+	// empty intersection is ErrInvalid.
+	Crop *image.Rectangle
+	// Fill scales to cover MaxWidth x MaxHeight (both required) and crops
+	// the overflow around the center, so the result is exactly that size
+	// (or smaller when the source is).
+	Fill bool
 }
 
 // Result is an encoded image.
@@ -107,6 +115,10 @@ func Resize(ctx context.Context, data []byte, options Options) (*Result, error) 
 		return nil, fmt.Errorf("%w: quality must be 1 to 100", ErrInvalid)
 	case options.Format != "" && options.Format != "jpeg" && options.Format != "png" && options.Format != "webp":
 		return nil, fmt.Errorf(`%w: format must be "jpeg", "png" or "webp"`, ErrInvalid)
+	case options.Fill && (options.MaxWidth == 0 || options.MaxHeight == 0):
+		return nil, fmt.Errorf("%w: fill needs maxWidth and maxHeight", ErrInvalid)
+	case options.Crop != nil && (options.Crop.Dx() < 1 || options.Crop.Dy() < 1):
+		return nil, fmt.Errorf("%w: crop must have a positive size", ErrInvalid)
 	}
 	if len(data) > MaxInputBytes {
 		return nil, ErrTooLarge
@@ -123,6 +135,9 @@ func Resize(ctx context.Context, data []byte, options Options) (*Result, error) 
 		orientation = JPEGOrientation(data)
 	}
 	outputJPEG := options.Format != "png"
+	if options.Crop != nil || options.Fill {
+		return cropGo(ctx, data, orientation, options, outputJPEG)
+	}
 	if format == "jpeg" {
 		if lib := defaultTurboJPEG(); lib != nil {
 			if result, err := lib.resize(ctx, data, orientation, options, outputJPEG); err == nil {
@@ -160,6 +175,64 @@ func resizeGo(ctx context.Context, data []byte, orientation int, options Options
 	}
 	bounds := oriented.Bounds()
 	return &Result{Data: encoded, Width: bounds.Dx(), Height: bounds.Dy(), Mime: mime, Decoder: "go"}, nil
+}
+
+// cropGo orients the whole image, crops, then fits or fills. Crops are
+// for previews and faces, so the source is usually small.
+func cropGo(ctx context.Context, data []byte, orientation int, options Options, outputJPEG bool) (*Result, error) {
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+	if goWorkingSet(config, format, options)+int64(config.Width)*int64(config.Height)*4 > goMemoryBudget {
+		return nil, ErrTooLarge
+	}
+	select {
+	case goSlots <- struct{}{}:
+		defer func() { <-goSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	source, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+	full := Orient(fit(source, 1, 0, 0, outputJPEG), orientation)
+	region := full.Bounds()
+	if options.Crop != nil {
+		region = options.Crop.Add(full.Bounds().Min).Intersect(full.Bounds())
+		if region.Empty() {
+			return nil, fmt.Errorf("%w: crop is outside the image", ErrInvalid)
+		}
+	}
+	width, height := FitWithin(region.Dx(), region.Dy(), options.MaxWidth, options.MaxHeight)
+	if options.Fill {
+		// Cover: the largest centered window of the target's aspect ratio.
+		width, height = min(options.MaxWidth, region.Dx()), min(options.MaxHeight, region.Dy())
+		if region.Dx()*height > region.Dy()*width {
+			cut := region.Dy() * width / height
+			region.Min.X += (region.Dx() - cut) / 2
+			region.Max.X = region.Min.X + cut
+		} else {
+			cut := region.Dx() * height / width
+			region.Min.Y += (region.Dy() - cut) / 2
+			region.Max.Y = region.Min.Y + cut
+		}
+		if region.Dx() < width || region.Dy() < height {
+			width, height = FitWithin(width, height, region.Dx(), region.Dy())
+		}
+	}
+	target := image.NewNRGBA(image.Rect(0, 0, width, height))
+	if width == region.Dx() && height == region.Dy() {
+		draw.Draw(target, target.Bounds(), full, region.Min, draw.Src)
+	} else {
+		draw.CatmullRom.Scale(target, target.Bounds(), full, region, draw.Src, nil)
+	}
+	encoded, mime, err := encodeGo(target, options.Quality, outputJPEG)
+	if err != nil {
+		return nil, err
+	}
+	return &Result{Data: encoded, Width: width, Height: height, Mime: mime, Decoder: "go"}, nil
 }
 
 // goWorkingSet estimates the pure-Go path's memory: the decoded source (8
