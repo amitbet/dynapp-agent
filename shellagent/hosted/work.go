@@ -120,7 +120,7 @@ func (h *hostAPI) workOp(op string, payload json.RawMessage) (any, error) {
 		if _, _, err := h.blobPaths(a.Key); err != nil {
 			return nil, err
 		}
-		if !connect.URLAllowed(a.URL, h.spec.NetPatterns()) {
+		if !connect.URLAllowed(a.URL, h.netPatterns()) {
 			return nil, denied(PermNet)
 		}
 		if w.ctx == nil || w.ctx.Err() != nil {
@@ -193,7 +193,7 @@ func (h *hostAPI) download(a workArgs) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	res, err := h.netClient(h.spec.NetPatterns()).Do(req)
+	res, err := h.netClient(h.netPatterns()).Do(req)
 	if err != nil {
 		return 0, err
 	}

@@ -72,7 +72,7 @@ type RuntimeInfo struct {
 func (m *Manager) RuntimeInfo() RuntimeInfo {
 	names := []string{"runtime.js", "runtime.wasm", "jobs.isolated", "snapshots.v1", "blobs.read", "blobs.zip", "net.download", PermStore, PermNet, PermJobs, PermBlobs,
 		// Section 4c: public HTTP, assets, media folders and host-streamed bodies.
-		CapHTTPPublic, CapFSRead, CapMediaTools, CapMediaTranscode, CapBodyStream, CapWebSocket, CapServerTick, CapWSBinary, "config.paths", "server.assets", "image.resize", PermHTTP, PermFiles, PermMedia}
+		CapHTTPPublic, CapFSRead, CapMediaTools, CapMediaTranscode, CapBodyStream, CapWebSocket, CapServerTick, CapWSBinary, CapNetOwnerOrigins, "config.paths", "server.assets", "image.resize", PermHTTP, PermFiles, PermMedia}
 	if m.assistantFactory() != nil {
 		names = append(names, PermAgent, PermSubmit, "assistant.skills", "assistant.prepare", "assistant.complete", "assistant.structuredCompletion", "assistant.customRoutes", "assistant.deleteSession", "assistant.images", "assistant.turnText")
 	}
