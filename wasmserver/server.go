@@ -151,6 +151,10 @@ type Response struct {
 	Blob      *BlobBody      `json:"blob,omitempty"`
 	Asset     *AssetBody     `json:"asset,omitempty"`
 	Transcode *TranscodeBody `json:"transcode,omitempty"`
+
+	// HeaderValues sends a header once per value (for example several
+	// Set-Cookie lines). It is merged with Headers on the wire.
+	HeaderValues map[string][]string `json:"-"`
 }
 
 // JSON returns a JSON response.
@@ -338,7 +342,7 @@ func run(kind string, input json.RawMessage) (any, error) {
 		if response == nil {
 			return nil, &Error{Code: "NoResponse", Message: "Handle returned no response"}
 		}
-		return response, nil
+		return wireResponse(response), nil
 	case "ws":
 		if server.WebSocket == nil {
 			return nil, &Error{Code: "NoHandler", Message: "Server.WebSocket is nil"}
