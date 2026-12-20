@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,7 +54,7 @@ func TestWasmGuestMediaHelpers(t *testing.T) {
 	entry, _ := m.Status("acme/notes-server")
 	public := fmt.Sprintf("http://127.0.0.1:%d", entry.PublicPort)
 
-	response, body := get(t, public+"/library", nil)
+	response, body := get(t, public+"/library?outside="+url.QueryEscape(t.TempDir()), nil)
 	var library map[string]any
 	_ = json.Unmarshal(body, &library)
 	if response.StatusCode != 200 || library["entries"].(float64) != 1 || library["head"] != "PNG" || library["width"].(float64) != 40 ||
@@ -61,7 +62,7 @@ func TestWasmGuestMediaHelpers(t *testing.T) {
 		library["anonymous"] != true || library["scheme"] != "http" || library["deniedCode"] != "PermissionDenied" {
 		t.Fatalf("library %d %s", response.StatusCode, body)
 	}
-	if response, body := get(t, public+"/poster?p="+filepath.Join(media, "poster.png"), map[string]string{"Range": "bytes=1-3"}); response.StatusCode != 206 ||
+	if response, body := get(t, public+"/poster?p="+url.QueryEscape(filepath.Join(media, "poster.png")), map[string]string{"Range": "bytes=1-3"}); response.StatusCode != 206 ||
 		string(body) != "PNG" || response.Header.Get("Content-Type") != "image/png" {
 		t.Fatalf("poster %d %q", response.StatusCode, body)
 	}

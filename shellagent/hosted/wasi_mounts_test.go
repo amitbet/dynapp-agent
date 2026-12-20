@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -185,7 +187,7 @@ func TestWasiMountRootsAndGuestPath(t *testing.T) {
 	}
 	root := mountTree(t)
 	sb, host := newFilesSandbox(t, fsGuestModule(t), root, filepath.Join(root, "missing"))
-	raw := guestGet(t, sb, "/readfile", map[string]string{"p": filepath.ToSlash(filepath.Join(root, "sub", "hello.txt"))})
+	raw := guestGet(t, sb, "/readfile", map[string]string{"p": path.Join(guestMountPath(root, runtime.GOOS), "sub", "hello.txt")})
 	if raw["size"].(float64) != 5 {
 		t.Fatalf("readfile %v", raw)
 	}
@@ -319,7 +321,7 @@ func TestWasiMountsFollowConfig(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(second, "b.txt"), []byte("bb"), 0o600)
 	read := func(p string) (int, string) {
 		entry, _ := m.Status("acme/notes-server")
-		response, body := get(t, fmt.Sprintf("http://127.0.0.1:%d/readfile?p=%s", entry.PublicPort, filepath.ToSlash(p)), nil)
+		response, body := get(t, fmt.Sprintf("http://127.0.0.1:%d/readfile?p=%s", entry.PublicPort, url.QueryEscape(guestMountPath(p, runtime.GOOS))), nil)
 		return response.StatusCode, string(body)
 	}
 	if _, err := m.SetConfig("acme/notes-server", map[string]any{"mediaFolders": []any{first}}); err != nil {

@@ -36,7 +36,9 @@ func filesHost(t *testing.T, roots ...string) *hostAPI {
 		list = append(list, root)
 	}
 	values := effectiveConfig(spec.Config, map[string]any{"folders": list})
-	return &hostAPI{spec: spec, dataDir: t.TempDir(), log: newServerLog(filepath.Join(t.TempDir(), "log")), config: func() map[string]any { return values }}
+	log := newServerLog(filepath.Join(t.TempDir(), "log"))
+	t.Cleanup(log.Close)
+	return &hostAPI{spec: spec, dataDir: t.TempDir(), log: log, config: func() map[string]any { return values }}
 }
 
 func hostCall(t *testing.T, h *hostAPI, op string, args any) (map[string]any, *hostError) {

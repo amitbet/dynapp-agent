@@ -149,6 +149,11 @@ func wasiErrno(err error) experimentalsys.Errno {
 	if strings.Contains(err.Error(), "escapes") {
 		return experimentalsys.EACCES
 	}
+	// Match os.Root's not-exist semantics before wazero translates Windows
+	// ERROR_PATH_NOT_FOUND into ENOTDIR.
+	if errors.Is(err, fs.ErrNotExist) {
+		return experimentalsys.ENOENT
+	}
 	if errno := experimentalsys.UnwrapOSError(err); errno != 0 {
 		return errno
 	}

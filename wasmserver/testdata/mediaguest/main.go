@@ -45,7 +45,7 @@ func init() {
 				if err != nil {
 					return nil, err
 				}
-				_, outside := wasmserver.FS.Stat("/")
+				_, outside := wasmserver.FS.Stat(req.Query["outside"])
 				return wasmserver.JSON(200, map[string]any{"entries": len(entries), "size": size, "head": string(head), "width": width, "height": height,
 					"mime": mime, "thumb": thumb.Width, "public": ctx.Public, "anonymous": ctx.User == nil, "scheme": req.Scheme,
 					"deniedCode": errorCode(outside)}), nil

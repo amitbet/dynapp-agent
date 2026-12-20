@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"testing"
 )
@@ -24,23 +23,18 @@ func TestSQLDriverNativeHarness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	version := regexp.MustCompile(`(?m)^go (\S+)$`).FindSubmatch(mod)
-	if version == nil {
-		t.Fatal("no go directive in go.mod")
-	}
-	work := filepath.Join(t.TempDir(), "go.work")
-	content := "go " + string(version[1]) + "\n\nuse (\n\t" + strconvQuote(root) + "\n\t" + strconvQuote(filepath.Join(root, "wasmserver")) + "\n)\n"
-	if err := os.WriteFile(work, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	goTool := filepath.Join(runtime.GOROOT(), "bin", "go")
 	if _, err := os.Stat(goTool); err != nil {
 		goTool = "go"
 	}
+	workDir := t.TempDir()
+	initWork := exec.Command(goTool, "work", "init", root, filepath.Join(root, "wasmserver"))
+	initWork.Dir = workDir
+	initWork.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := initWork.CombinedOutput(); err != nil {
+		t.Fatalf("go work init: %v\n%s", err, out)
+	}
+	work := filepath.Join(workDir, "go.work")
 	command := exec.Command(goTool, "test", "-tags", "dbv2sqldriver", "-run", "SQLDriver", "-count=1", "./shellagent/hosted")
 	command.Dir = root
 	command.Env = append(os.Environ(), "GOWORK="+work)
@@ -48,8 +42,4 @@ func TestSQLDriverNativeHarness(t *testing.T) {
 	if err != nil || !bytes.Contains(out, []byte("ok")) {
 		t.Fatalf("%v\n%s", err, out)
 	}
-}
-
-func strconvQuote(path string) string {
-	return `"` + filepath.ToSlash(path) + `"`
 }

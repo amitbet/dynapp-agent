@@ -205,10 +205,11 @@ func (l *serverLog) Since(after int64, limit int) ([]LogEntry, int64) {
 	return result, next
 }
 
-// Close closes the log file.
+// Close stops writing to disk and closes the log file.
 func (l *serverLog) Close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.path = ""
 	if l.file != nil {
 		_ = l.file.Close()
 		l.file = nil

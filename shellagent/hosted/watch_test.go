@@ -417,9 +417,18 @@ func TestWatchHookFollowsConfig(t *testing.T) {
 			if attempt%10 == 0 {
 				change()
 			}
-			if body := seen(); strings.Contains(body, what) {
-				return
-			} else if time.Now().After(deadline) {
+			body := seen()
+			var events struct{ Seen []string }
+			if err := json.Unmarshal([]byte(body), &events); err != nil {
+				t.Fatalf("decode watch events: %v: %s", err, body)
+			}
+			for _, event := range events.Seen {
+				_, name, _ := strings.Cut(event, " ")
+				if name == what {
+					return
+				}
+			}
+			if time.Now().After(deadline) {
 				t.Fatalf("waiting for %q: %s", what, body)
 			}
 			time.Sleep(50 * time.Millisecond)

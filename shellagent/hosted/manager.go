@@ -274,6 +274,7 @@ func (m *Manager) Close() {
 		go func(s *server) {
 			defer group.Done()
 			s.stop(StatusStopped, "")
+			s.log.Close()
 		}(s)
 	}
 	group.Wait()
