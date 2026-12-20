@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -535,5 +536,47 @@ func TestTrackedListenerClosesConnections(t *testing.T) {
 	}
 	if listener.open() != 0 {
 		t.Fatalf("open after close = %d", listener.open())
+	}
+}
+
+// TestPublicLANConfigKey: with lanConfigKey the public listener binds LAN
+// addresses only while the owner's boolean config entry is on; changing
+// it applies at once (the server restarts).
+func TestPublicLANConfigKey(t *testing.T) {
+	manifest := publicManifest(0)
+	server := manifest["server"].(map[string]any)
+	server["http"].(map[string]any)["lan"] = true
+	server["http"].(map[string]any)["lanConfigKey"] = "shareOnLan"
+	server["requires"] = append(server["requires"].([]any), CapHTTPLANConfig)
+	server["config"] = append(server["config"].([]any), map[string]any{"key": "shareOnLan", "type": "boolean", "label": "Share on the local network"})
+	dyner := newFakeDyner(t, manifest, publicSource)
+	dyner.files = map[string][]byte{"web.zip": webArchive(t)}
+	var scans atomic.Int64
+	m := newTestManager(t, dyner, t.TempDir(), func(o *Options) {
+		o.LANAddresses = func() []net.IP { scans.Add(1); return nil }
+	})
+	if _, err := m.Install(context.Background(), "acme/notes-server"); err != nil {
+		t.Fatal(err)
+	}
+	lanOn := func() bool {
+		s, _ := m.get("acme/notes-server")
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.public != nil && s.public.lan != nil
+	}
+	if lanOn() || scans.Load() != 0 {
+		t.Fatal("LAN sockets without the owner's consent")
+	}
+	if _, err := m.SetConfig("acme/notes-server", map[string]any{"shareOnLan": true}); err != nil {
+		t.Fatal(err)
+	}
+	if !lanOn() || scans.Load() == 0 {
+		t.Fatal("the owner turned LAN access on, but the listener did not follow")
+	}
+	if _, err := m.SetConfig("acme/notes-server", map[string]any{"shareOnLan": false}); err != nil {
+		t.Fatal(err)
+	}
+	if lanOn() {
+		t.Fatal("LAN access stayed on after the owner turned it off")
 	}
 }
