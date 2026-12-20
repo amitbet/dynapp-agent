@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -283,6 +284,29 @@ func ServeGuestFile(w http.ResponseWriter, r *http.Request, guestPath string) {
 		return
 	}
 	http.ServeFile(w, r, guestPath)
+}
+
+// ServeGuestFileChecked is ServeGuestFile for a file the handler has
+// open (and validated) at guestPath: the response carries file's size and
+// modification time, and the host refuses to stream (503, Retry-After) a
+// file at guestPath that no longer matches them, for example one replaced
+// by a concurrent writer after the check. Outside HTTPHandler it serves
+// file itself with http.ServeContent. file stays open; the caller closes
+// it (the host reopens the path).
+func ServeGuestFileChecked(w http.ResponseWriter, r *http.Request, guestPath string, file *os.File) error {
+	info, err := file.Stat()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return err
+	}
+	if adapter := adapterWriter(w); adapter != nil && adapter.body.Len() == 0 {
+		size := info.Size()
+		adapter.file = &FileBody{GuestPath: guestPath, Size: &size, ModTimeUnixNano: info.ModTime().UnixNano()}
+		adapter.blob = nil
+		return nil
+	}
+	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
+	return nil
 }
 
 // ErrBlobNeedsHost is returned by ServeBlob when w is not the HTTPHandler

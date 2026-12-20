@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -246,5 +247,49 @@ func TestHTTPTransportRoundTrip(t *testing.T) {
 	}
 	if _, err := client.Get("ftp://api.example.com/"); err == nil {
 		t.Fatal("ftp accepted")
+	}
+}
+
+func TestServeGuestFileChecked(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "thumb.jpg")
+	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modTime := time.Date(2024, 5, 6, 7, 8, 9, 123456789, time.UTC)
+	_ = os.Chtimes(path, modTime, modTime)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/thumb", func(w http.ResponseWriter, r *http.Request) {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f.Close()
+		if err := ServeGuestFileChecked(w, r, "/data/thumb.jpg", f); err != nil {
+			t.Error(err)
+		}
+	})
+	Serve(&Server{Handle: HTTPHandler(mux)})
+	defer Serve(nil)
+	info, _ := os.Stat(path)
+	file := handleWire(t, map[string]any{"path": "/thumb"}, nil)["file"].(map[string]any)
+	if file["guestPath"] != "/data/thumb.jpg" || file["size"] != float64(10) || file["modTimeUnixNano"] == nil {
+		t.Fatalf("file %v", file)
+	}
+	// The JSON number must carry the exact nanoseconds.
+	raw := Dispatch("handle", map[string]any{"req": map[string]any{"path": "/thumb"}})
+	if !strings.Contains(string(raw), `"modTimeUnixNano":`+strconv.FormatInt(info.ModTime().UnixNano(), 10)) {
+		t.Fatalf("wire %s", raw)
+	}
+
+	// Outside HTTPHandler it serves the open file.
+	f, _ := os.Open(path)
+	defer f.Close()
+	r := httptest.NewRequest(http.MethodGet, "/thumb", nil)
+	r.Header.Set("Range", "bytes=1-3")
+	w := httptest.NewRecorder()
+	if err := ServeGuestFileChecked(w, r, "/data/thumb.jpg", f); err != nil || w.Code != http.StatusPartialContent || w.Body.String() != "123" {
+		t.Fatalf("fallback %v %d %q", err, w.Code, w.Body.String())
 	}
 }

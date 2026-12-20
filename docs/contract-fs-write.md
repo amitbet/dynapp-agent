@@ -96,5 +96,20 @@ mount answers 403; a missing file 404; a folder 400.
 `path` is ignored. Without it, `path` is a host path under a
 `server.files` root, as before (it requires `server.files`).
 
-Go SDK: `FileBody.GuestPath`, and `wasmserver.ServeGuestFile(w, r,
-guestPath)` under `HTTPHandler` (`ServeFile` keeps taking a host path).
+**Identity precondition.** The agent opens the path after the handler
+returns, so a concurrent writer may have replaced the file the handler
+checked. A `file` body (`guestPath` or `path`) may carry `size` and
+`modTimeUnixNano` from the handler's own `fstat` of the file it checked;
+each is optional. The agent compares them with the file it opens and,
+on any difference, answers 503 with `Retry-After: 1` (code
+`Unavailable`) instead of serving other content.
+
+```json
+{ "file": { "guestPath": "/data/thumbs/x.jpg", "size": 18234, "modTimeUnixNano": 1714979289123456789 } }
+```
+
+Go SDK: `FileBody.GuestPath` (and `Size`, `ModTimeUnixNano`), and
+`wasmserver.ServeGuestFile(w, r, guestPath)` under `HTTPHandler`
+(`ServeFile` keeps taking a host path). `wasmserver.ServeGuestFileChecked(w,
+r, guestPath, file)` takes the `*os.File` the handler has open and fills
+the precondition from it.

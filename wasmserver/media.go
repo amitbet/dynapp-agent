@@ -18,6 +18,14 @@ type FileBody struct {
 	ContentType string `json:"contentType,omitempty"`
 	// Download, when set, sends Content-Disposition: attachment with this name.
 	Download string `json:"download,omitempty"`
+	// Size and ModTimeUnixNano, when set, describe the file the server
+	// checked (from Stat on its open file). The host then serves the file
+	// only if the one it opens has the same size and modification time,
+	// and otherwise answers 503 with Retry-After, so a file replaced in
+	// between is never served in place of the one checked. Older agents
+	// ignore them. ServeGuestFileChecked fills them.
+	Size            *int64 `json:"size,omitempty"`
+	ModTimeUnixNano int64  `json:"modTimeUnixNano,omitempty"`
 }
 
 // BlobBody streams a server.blobs object with Range support.

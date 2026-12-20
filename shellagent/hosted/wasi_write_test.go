@@ -336,6 +336,15 @@ func TestServeGuestPath(t *testing.T) {
 	if status, _, _ := fetch("/serve?g=/data/thumbs", nil); status != 400 {
 		t.Errorf("folder: %d", status)
 	}
+	// An identity precondition: served while the file is the one the
+	// guest checked, refused once it was replaced in between.
+	if status, body, _ := fetch("/servechecked?g=/data/thumbs/f00000.bin", nil); status != 200 || len(body) != 100 {
+		t.Fatalf("checked: %d %q", status, body)
+	}
+	status, body, _ = fetch("/servechecked?g=/data/thumbs/f00000.bin&replace=1", nil)
+	if status != 503 || strings.Contains(body, "replaced!") || !strings.Contains(body, "changed") {
+		t.Fatalf("replaced after the check: %d %q", status, body)
+	}
 }
 
 // TestDiskSnapshots: backups leave data/disk out, and a restore keeps it.
