@@ -27,16 +27,16 @@ app's existing WebCrypto key in Keychain.
 
 ## Fullscreen navigation on macOS
 
-A main-frame call to `requestFullscreen({navigationUI: "hide"})` requests
-hidden menu bar and Dock while WebKit is fullscreen. Supply a visible way
-to call `document.exitFullscreen()`. WebKit still owns entry and exit.
-The host leaves ordinary fullscreen requests and the green window button
-alone. The setting applies to the foreground app only.
+When called from a user gesture in a windowed app, a root element request
+with `navigationUI: "hide"` uses AppKit view fullscreen on the current
+display. This avoids the menu and title bar that WebKit fullscreen Spaces
+reveal on hover. Other elements and ordinary fullscreen requests use WebKit.
 
-For a local check, enter fullscreen from a windowed app on a test Mac.
-Compare a default request with a request using `navigationUI: "hide"`.
-After the Space transition, the former should use AppKit's auto-hide flags
-and the latter should have both `.hideMenuBar` and `.hideDock`. Check the
-top edge and Dock edge, then exit using the app control. Repeat with the
-keyboard exit and reload. Confirm the original presentation is restored
-and that switching apps still works.
+Provide a visible exit control that calls `document.exitFullscreen()`.
+Control-Command-F also exits the borderless presentation. The bridge exposes
+`document.fullscreenElement` and emits `fullscreenchange` during presentation.
+WebKit's CSS `:fullscreen` pseudo-class does not apply to this native mode.
+
+Run `./test-fullscreen.sh` in a logged-in Mac session. It briefly takes over
+one display, checks the actual system presentation options and window style,
+and verifies restoration after exit.
