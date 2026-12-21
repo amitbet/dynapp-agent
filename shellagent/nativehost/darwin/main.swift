@@ -272,6 +272,31 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
   var webView: HostWebView!
   var fullscreenObservation: NSKeyValueObservation?
   private var nativeFullscreen = false
+  private var hideFullscreenNavigation = false
+  private var savedPresentation: NSApplication.PresentationOptions?
+
+  // Only honor navigationUI: "hide" during a WebKit-approved fullscreen
+  // session. AppKit requires hideDock with hideMenuBar. Leave app switching,
+  // force quit and WebKit's keyboard exit available.
+  private func updateFullscreenNavigation() {
+    if hideFullscreenNavigation && webView?.fullscreenState == .inFullscreen {
+      guard savedPresentation == nil else { return }
+      let previous = NSApp.presentationOptions
+      savedPresentation = previous
+      NSApp.presentationOptions = previous
+        .subtracting([.autoHideMenuBar, .autoHideDock, .autoHideToolbar, .fullScreen])
+        .union([.hideDock, .hideMenuBar])
+    } else if let previous = savedPresentation {
+      savedPresentation = nil
+      NSApp.presentationOptions = previous
+    }
+  }
+
+  private func resetFullscreenNavigation() {
+    hideFullscreenNavigation = false
+    updateFullscreenNavigation()
+  }
+
   var contentWindow: NSWindow? { webView?.window ?? window }
   var pendingOpenFiles: [[String]] = []
   var control: AgentConnection?
@@ -494,6 +519,13 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
     }
     window.contentView = webView
     fullscreenObservation = webView.observe(\.fullscreenState) { [weak self] view, _ in
+      switch view.fullscreenState {
+      case .inFullscreen:
+        // WebKit sets its auto-hide options after the KVO callback.
+        DispatchQueue.main.async { [weak self] in self?.updateFullscreenNavigation() }
+      case .exitingFullscreen, .notInFullscreen: self?.resetFullscreenNavigation()
+      default: break
+      }
       // WebKit moves the live view into a fullscreen Space and leaves a
       // clickable snapshot in the original window. Hide it once the Space
       // is ready. WebKit puts the view back and shows the window on exit.
@@ -514,6 +546,10 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
       let op = body["op"] as? String
     else { return }
     switch op {
+    case "fullscreenNavigation":
+      guard webView.fullscreenState == .enteringFullscreen || webView.fullscreenState == .inFullscreen else { return }
+      hideFullscreenNavigation = body["hidden"] as? Bool == true
+      DispatchQueue.main.async { [weak self] in self?.updateFullscreenNavigation() }
     case "titlebar":
       let enabled = body["enabled"] as? Bool ?? false
       guard webView.overlayTitlebar != enabled else { return }
@@ -756,7 +792,19 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
           Object.defineProperty(element, name, {
             ...descriptor,
             value: function (...args) {
-              if (!nativeFullscreen) return Reflect.apply(request, this, args);
+              if (!nativeFullscreen) {
+                const result = Reflect.apply(request, this, args);
+                if (name === "requestFullscreen" && args[0]?.navigationUI === "hide") {
+                  const target = this;
+                  result.then(() => {
+                    if (document.fullscreenElement !== target) return;
+                    window.webkit?.messageHandlers?.dynappNativeHost?.postMessage({
+                      dynappNativeHost: 1, op: "fullscreenNavigation", hidden: true
+                    });
+                  }, () => {});
+                }
+                return result;
+              }
               if (name === "requestFullscreen") {
                 return Promise.reject(new TypeError("The app window is already fullscreen."));
               }
@@ -787,8 +835,14 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
     applyAutomation(false)
   }
 
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    if webView === self.webView { resetFullscreenNavigation() }
+  }
+
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-    guard webView === self.webView, !pendingScripts.isEmpty else { return }
+    guard webView === self.webView else { return }
+    resetFullscreenNavigation()
+    guard !pendingScripts.isEmpty else { return }
     let pending = pendingScripts
     pendingScripts.removeAll()
     for (_, reply) in pending { reply(nil, "The page navigated before the script finished (no longer reachable)") }
