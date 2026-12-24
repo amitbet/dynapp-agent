@@ -237,9 +237,17 @@ func (sb *jsSandbox) startLocked() (err error) {
 			sb.teardownLocked()
 		}
 	}()
+	// qjs compiles its module once per process, with the first runtime's
+	// cache folder. The stripped module (quickjs_module.go) and parallel
+	// compile make that compile, and the code it produces, faster.
+	cacheDir := ""
+	if sb.host != nil && sb.host.codeCacheDir != "" {
+		cacheDir = filepath.Join(sb.host.codeCacheDir, "qjs")
+	}
 	rt, err := qjs.New(qjs.Option{
-		MemoryLimit: int(sb.memoryLimit), Context: ctx, CloseOnContextDone: true,
+		MemoryLimit: int(sb.memoryLimit), Context: withCompileWorkers(ctx), CloseOnContextDone: true,
 		CWD: sb.noRoot, Stdout: io.Discard, Stderr: io.Discard,
+		QuickJSWasmBytes: quickJSWasm, CacheDir: cacheDir,
 	})
 	if err != nil {
 		cancel()
