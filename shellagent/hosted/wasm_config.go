@@ -69,9 +69,14 @@ func newWasmRuntime(host *hostAPI, memoryLimit int64) wazero.Runtime {
 	config := wazero.NewRuntimeConfig().
 		WithCoreFeatures(wasmCoreFeatures).
 		WithMemoryLimitPages(uint32(memoryLimit / wasmPageSize)).
-		WithCloseOnContextDone(true)
-	// Share compiled code only within this install. Each runtime retains
-	// its own module, host imports, linear memory and watchdog.
+		WithCloseOnContextDone(true).
+		// Without debug info wazero neither parses DWARF nor tracks source
+		// offsets, which makes every memory access cheaper; traps report
+		// function names but not source lines. wasmCodegenTag records
+		// these settings for the on-disk cache.
+		WithDebugInfoEnabled(false)
+	// Share compiled code in memory only within this install. Each runtime
+	// retains its own module, host imports, linear memory and watchdog.
 	if h := host; h != nil {
 		if h.parent != nil {
 			h = h.parent
@@ -107,7 +112,7 @@ func instantiateWASI(ctx context.Context, runtime wazero.Runtime, poll api.GoMod
 // exporting export and importing only DynApp and WASI functions. missing
 // explains how to fix a module without export.
 func compileWasm(ctx context.Context, runtime wazero.Runtime, code []byte, export, missing string) (wazero.CompiledModule, error) {
-	compiled, err := runtime.CompileModule(ctx, code)
+	compiled, err := runtime.CompileModule(withCompileWorkers(ctx), code)
 	if err != nil {
 		return nil, &JSError{Message: "the server code is not a valid WebAssembly module: " + err.Error(), Code: "EvalError"}
 	}

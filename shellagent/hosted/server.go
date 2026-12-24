@@ -21,8 +21,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/tetratelabs/wazero"
-
 	"github.com/amitbet/dynapp-agent/serverkit"
 	"github.com/amitbet/dynapp-agent/shellagent/hosted/assistant"
 )
@@ -216,9 +214,10 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 	if err != nil {
 		return err
 	}
-	host := &hostAPI{spec: pkg.Server, dataDir: dataDir, log: s.log, config: s.config, scanner: s.m.scanner(), client: s.m.opts.NetClient}
+	host := &hostAPI{spec: pkg.Server, dataDir: dataDir, log: s.log, config: s.config, scanner: s.m.scanner(), client: s.m.opts.NetClient,
+		codeCacheDir: s.m.codeCache}
 	if pkg.Server.Runtime == RuntimeWasm {
-		host.wasmCache = wazero.NewCompilationCache()
+		host.wasmCache = newCompilationCache(s.m.codeCache, s.m.opts.Logf)
 	}
 	host.work.ctx, host.work.cancel = context.WithCancel(context.Background())
 	if len(pkg.Server.Assets) > 0 {

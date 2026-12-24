@@ -148,8 +148,11 @@ type Manager struct {
 	servers map[string]*server
 	// ports reserved by installs in progress.
 	reserved map[int]string
-	closed   bool
-	started  bool
+	// codeCache is the on-disk compiled-code cache shared by all installs
+	// (wasm_cache.go), or "" when disabled.
+	codeCache string
+	closed    bool
+	started   bool
 }
 
 // NewManager returns a manager; call Start to load and autostart installs.
@@ -165,6 +168,7 @@ func NewManager(opts Options) *Manager {
 		if err := useSQLiteTempDir(filepath.Join(m.Root(), ".sqlite-tmp")); err != nil && opts.Logf != nil {
 			opts.Logf("hosted: SQLite temp folder: %v", err)
 		}
+		m.codeCache = prepareWasmCacheDir(filepath.Join(m.Root(), ".wasm-cache"), wasmCacheKey(), opts.Logf)
 	}
 	return m
 }

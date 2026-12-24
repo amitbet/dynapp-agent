@@ -80,4 +80,4 @@ require (
 
 replace github.com/amitbet/dynapp-agent/serverkit => ./serverkit
 
-replace github.com/tetratelabs/wazero => github.com/amitbet/wazero v1.12.1-0.20261220134232-6e4c67d20665
+replace github.com/tetratelabs/wazero => github.com/amitbet/wazero v1.12.1-0.20261224224556-38c1c64a9f40

@@ -65,12 +65,14 @@ type hostAPI struct {
 	client  *http.Client
 
 	wasmCache wazero.CompilationCache
-	parent    *hostAPI // isolated worker shares blob locks, quotas and downloads
-	dbOnce    sync.Once
-	db        *sql.DB
-	conn      *sql.Conn
-	dbErr     error
-	dbs       dbState // db.v2 handles and cursors
+	// codeCacheDir is the manager's on-disk compiled-code cache, or "".
+	codeCacheDir string
+	parent       *hostAPI // isolated worker shares blob locks, quotas and downloads
+	dbOnce       sync.Once
+	db           *sql.DB
+	conn         *sql.Conn
+	dbErr        error
+	dbs          dbState // db.v2 handles and cursors
 
 	// Section 4c services; nil when the package does not use them.
 	media  *mediaJobs
