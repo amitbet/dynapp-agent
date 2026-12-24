@@ -79,3 +79,5 @@ require (
 )
 
 replace github.com/amitbet/dynapp-agent/serverkit => ./serverkit
+
+replace github.com/tetratelabs/wazero => github.com/amitbet/wazero v1.12.1-0.20261220134232-6e4c67d20665
