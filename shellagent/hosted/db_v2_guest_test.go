@@ -57,6 +57,10 @@ func TestWasmGuestDatabaseSQL(t *testing.T) {
 		t.Logf("%s took %v", path, time.Since(started))
 		return response["json"]
 	}
+	// Rows as frames and as JSON decode alike.
+	if got, ok := call("/frames").(float64); !ok || got != 21*7 {
+		t.Fatal(call("/frames"))
+	}
 	if got := call("/setup"); got != "ok" {
 		t.Fatal(got)
 	}

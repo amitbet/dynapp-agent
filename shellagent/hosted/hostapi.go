@@ -122,7 +122,15 @@ func (h *hostAPI) dispatch(ctx context.Context, op, payload string) (reply strin
 	return encodeReply(result, err)
 }
 
+// binaryReply is a result that reaches a Wasm guest as raw bytes instead of
+// JSON: a zero byte, which JSON never starts with, and then the bytes. Ops
+// give one only to callers that asked for it.
+type binaryReply []byte
+
 func encodeReply(result any, err error) string {
+	if data, ok := result.(binaryReply); ok && err == nil {
+		return "\x00" + string(data)
+	}
 	if raw, ok := result.(rawReply); ok && err == nil {
 		return `{"result":` + string(raw) + `}`
 	}

@@ -65,6 +65,8 @@ const (
 	CapWSBinary   = "ws.binary"
 	// CapWasmService: server.service, a long-running Wasm instance.
 	CapWasmService = "wasm.service"
+	// CapNative: the native_* imports of Wasm servers (native_ops.go).
+	CapNative = "native.v1"
 )
 
 type RuntimeInfo struct {
@@ -82,7 +84,7 @@ type RuntimeInfo struct {
 func (m *Manager) RuntimeInfo() RuntimeInfo {
 	names := []string{"runtime.js", "runtime.wasm", "jobs.isolated", "snapshots.v1", "blobs.read", "blobs.zip", "net.download", PermStore, PermNet, PermJobs, PermBlobs,
 		// Section 4c: public HTTP, assets, media folders and host-streamed bodies.
-		CapHTTPPublic, CapHTTPLANConfig, CapFSRead, CapMediaTools, CapMediaTranscode, CapMediaScenes, CapMediaConvert, CapImageCrop, CapBodyStream, CapWebSocket, CapServerTick, CapWSBinary, CapWasmService, CapNetOwnerOrigins, "config.paths", "server.assets", "image.resize", PermHTTP, PermFiles, PermMedia,
+		CapHTTPPublic, CapHTTPLANConfig, CapFSRead, CapMediaTools, CapMediaTranscode, CapMediaScenes, CapMediaConvert, CapImageCrop, CapBodyStream, CapWebSocket, CapServerTick, CapWSBinary, CapWasmService, CapNative, CapNetOwnerOrigins, "config.paths", "server.assets", "image.resize", PermHTTP, PermFiles, PermMedia,
 		// Database v2: named databases, handles, typed values and cursors.
 		CapDatabaseV2, CapDatabaseFunctions}
 	names = append(names, fsCapabilities()...)

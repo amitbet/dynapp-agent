@@ -386,3 +386,24 @@ func BenchmarkWasiMount(b *testing.B) {
 	run("ReadDir5000/wasi", "/readdir", many, "count", 5000)
 	run("ReadDir5000/fs.list", "/list", many, "count", 5000)
 }
+
+// FS.Read (raw replies) returns the same bytes as the mount.
+func TestWasmFSReadMatchesMount(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a Wasm module")
+	}
+	root := t.TempDir()
+	path := filepath.Join(root, "data.bin")
+	data := make([]byte, 3<<20+123)
+	for i := range data {
+		data[i] = byte(i * 31 >> 3)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sb, _ := newFilesSandbox(t, fsGuestModule(t), root)
+	got := guestGet(t, sb, "/readchunks", map[string]string{"p": path})
+	if got["size"] != float64(len(data)) || got["crc"] != float64(crc32.ChecksumIEEE(data)) {
+		t.Fatal(got)
+	}
+}

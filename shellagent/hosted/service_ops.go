@@ -430,6 +430,7 @@ func (sb *serviceSandbox) instantiateHost(ctx context.Context, runtime wazero.Ru
 			panic(errors.New("host_result: pointer out of range"))
 		}
 	}).Export("host_result")
+	exportNativeOps(builder)
 	_, err := builder.Instantiate(ctx)
 	return err
 }

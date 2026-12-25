@@ -114,6 +114,40 @@ capabilities. Put `"db.v2"` in `server.requires` to refuse older agents.
   statements on the same connection still run (as with one modernc
   connection in `database/sql`), but finish or close cursors promptly so
   WAL checkpoints can proceed.
+
+### Binary rows (`raw`)
+
+WebAssembly guests spend longer decoding JSON rows than SQLite spends finding
+them. `db.query {…, raw: true}` and `db.next {cursor, raw: true}` reply with a
+zero byte (which no JSON reply starts with) and a row frame. Errors stay JSON.
+Integers are little-endian, and a `str` is a `u32` length and its bytes:
+
+```
+u64 cursor                 0 when no rows remain
+u32 columns                then name str, declared type str for each
+u32 rows                   then the cells, row by row
+```
+
+A cell is a tag byte and its value:
+
+| Tag | Value |
+| --- | --- |
+| 0 | NULL |
+| 1 | `i64` |
+| 2 | `f64` |
+| 3 | text `str` |
+| 4 | BLOB `str` |
+| 5 | time `str`, RFC 3339 |
+| 6, 7 | false, true |
+
+- With `typed: true`, values and paging are those of the JSON form, except
+  that text which is not UTF-8 keeps its bytes. Tags 6 and 7 do not occur.
+- Without `typed`, values are those of the classic objects: BLOBs and times
+  are text (tag 3), columns come sorted by name, and of columns with the same
+  name only the last is sent. Types are empty.
+- `db.next` frames have 0 columns; the cells follow the first frame's.
+
+The Go SDK (`Query`, `QueryInto`, `sqldriver`) asks for frames itself.
 - The call's deadline applies to each page, not to the cursor's life.
 
 ## Go: `database/sql` driver

@@ -42,6 +42,9 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o content/server.wasm .
   `Call(op, args, &result)` for the rest (`crypto.*`, `randomBase64`). Each
   needs its `server.permissions` entry; a missing one fails with
   `*Error{Code: "PermissionDenied"}`.
+- Use package `native` instead of `crypto/*`, `hash/crc32` and `compress/*`
+  for hashing, AES-GCM, signature checks and (de)compression: the agent does
+  the work at native speed. It needs `"requires": ["native.v1"]`.
 - Return `*wasmserver.Error` to report a code. A panic becomes a `Panic`
   error and does not restart the runtime; a call over its 10 s budget does.
 - Package-level state survives between calls until the runtime restarts.

@@ -112,6 +112,20 @@ func TestFilesConfinement(t *testing.T) {
 	if decoded, _ := base64.StdEncoding.DecodeString(read["base64"].(string)); string(decoded) != "wor" || read["size"].(float64) != 11 {
 		t.Fatalf("read = %v", read)
 	}
+	// raw: the same bytes without JSON; errors stay JSON.
+	rawRead := func(name string, offset int) string {
+		payload, _ := json.Marshal(map[string]any{"path": filepath.Join(root, "Movies", name), "offset": offset, "length": 3, "raw": true})
+		return h.dispatch(t.Context(), "fs.read", string(payload))
+	}
+	if got := rawRead("a.txt", 6); got != "\x00\x0b\x00\x00\x00\x00\x00\x00\x00wor" {
+		t.Fatalf("raw read = %q", got)
+	}
+	if got := rawRead("a.txt", 99); got != "\x00\x0b\x00\x00\x00\x00\x00\x00\x00" {
+		t.Fatalf("raw read past the end = %q", got)
+	}
+	if got := rawRead("missing.txt", 0); !strings.HasPrefix(got, `{"error":`) {
+		t.Fatalf("raw read of a missing file = %q", got)
+	}
 	stat, herr := hostCall(t, h, "fs.stat", map[string]any{"path": filepath.Join(root, "Movies")})
 	if herr != nil || stat["isDir"] != true {
 		t.Fatalf("stat = %v %v", stat, herr)

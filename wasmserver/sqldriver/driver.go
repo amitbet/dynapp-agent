@@ -300,19 +300,24 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 // call runs a host op on this connection and maps a lost handle to
 // driver.ErrBadConn (the statement did not run).
 func (c *conn) call(op string, payload []byte) (json.RawMessage, error) {
+	_, raw, err := c.callBinary(op, payload)
+	return raw, err
+}
+
+func (c *conn) callBinary(op string, payload []byte) ([]byte, json.RawMessage, error) {
 	if c.closed || c.bad {
-		return nil, driver.ErrBadConn
+		return nil, nil, driver.ErrBadConn
 	}
-	raw, err := wasmserver.CallRaw(op, payload)
+	data, raw, err := wasmserver.CallBinary(op, payload)
 	if err != nil {
 		var coded *wasmserver.Error
 		if errors.As(err, &coded) && coded.Code == "BadConnection" {
 			c.bad = true
-			return nil, driver.ErrBadConn
+			return nil, nil, driver.ErrBadConn
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return raw, nil
+	return data, raw, nil
 }
 
 func (c *conn) request(query string, args []driver.NamedValue, typed bool) ([]byte, error) {
@@ -329,7 +334,7 @@ func (c *conn) request(query string, args []driver.NamedValue, typed bool) ([]by
 		}
 	}
 	if typed {
-		buf = append(buf, `,"typed":true`...)
+		buf = append(buf, `,"typed":true,"raw":true`...)
 		if c.connector.pageRows > 0 {
 			buf = append(buf, `,"pageRows":`...)
 			buf = strconv.AppendInt(buf, int64(c.connector.pageRows), 10)
@@ -362,12 +367,12 @@ func (c *conn) query(ctx context.Context, query string, args []driver.NamedValue
 	if err != nil {
 		return nil, err
 	}
-	raw, err := c.call("db.query", payload)
+	data, raw, err := c.callBinary("db.query", payload)
 	if err != nil {
 		return nil, err
 	}
 	r := &rows{c: c, ctx: ctx}
-	if err := r.decode(raw, true); err != nil {
+	if err := r.read(data, raw, true); err != nil {
 		r.Close()
 		return nil, err
 	}
@@ -489,12 +494,12 @@ func (r *rows) Next(dest []driver.Value) error {
 		if err := r.ctx.Err(); err != nil {
 			return err
 		}
-		raw, err := r.c.call("db.next", append(strconv.AppendInt([]byte(`{"cursor":`), r.cursor, 10), '}'))
+		data, raw, err := r.c.callBinary("db.next", append(strconv.AppendInt([]byte(`{"raw":true,"cursor":`), r.cursor, 10), '}'))
 		if err != nil {
 			r.cursor = 0
 			return err
 		}
-		if err := r.decode(raw, false); err != nil {
+		if err := r.read(data, raw, false); err != nil {
 			return err
 		}
 	}

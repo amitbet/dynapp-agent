@@ -1,9 +1,11 @@
 package sqldriver
 
 import (
+	"bytes"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"math"
 	"math/bits"
@@ -12,7 +14,60 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/amitbet/dynapp-agent/wasmserver/internal/rowframe"
 )
+
+// read takes a page as a row frame, or as JSON from a host that has none
+// (such as a test's).
+func (r *rows) read(data []byte, raw json.RawMessage, first bool) error {
+	if data == nil {
+		return r.decode(raw, first)
+	}
+	frame, err := rowframe.Parse(data)
+	if err != nil {
+		return err
+	}
+	if first {
+		r.columns, r.types, r.width = frame.Columns, frame.Types, len(frame.Columns)
+	}
+	if !frame.Fits(r.width) {
+		return rowframe.ErrInvalid
+	}
+	r.cursor, r.pos = frame.Cursor, 0
+	r.page = r.page[:0]
+	if n := frame.Rows * r.width; cap(r.page) < n {
+		r.page = make([]driver.Value, 0, n)
+	}
+	var cell rowframe.Cell
+	for range frame.Rows * r.width {
+		if err := frame.Next(&cell); err != nil {
+			return err
+		}
+		var value driver.Value
+		switch cell.Kind {
+		case rowframe.Null:
+		case rowframe.Int:
+			value = cell.Int
+		case rowframe.Float:
+			value = cell.Float
+		case rowframe.Text:
+			value = string(cell.Bytes)
+		case rowframe.Blob:
+			value = bytes.Clone(cell.Bytes)
+		case rowframe.Time:
+			at, err := time.Parse(time.RFC3339Nano, string(cell.Bytes))
+			if err != nil {
+				return rowframe.ErrInvalid
+			}
+			value = at
+		default:
+			return rowframe.ErrInvalid
+		}
+		r.page = append(r.page, value)
+	}
+	return nil
+}
 
 // The host's typed pages are decoded by hand: encoding/json into []any
 // would cost several allocations per value.

@@ -2,6 +2,7 @@ package hosted
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -233,6 +234,8 @@ func (h *hostAPI) fsOp(op string, payload json.RawMessage) (any, error) {
 		Path   string      `json:"path"`
 		Offset json.Number `json:"offset"`
 		Length json.Number `json:"length"`
+		// Raw asks fs.read for a binaryReply.
+		Raw bool `json:"raw"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -284,7 +287,14 @@ func (h *hostAPI) fsOp(op string, payload json.RawMessage) (any, error) {
 			return nil, err
 		}
 		defer file.Close()
-		return readRange(file, info.Size(), offset, length)
+		data, err := readRange(file, info.Size(), offset, length)
+		if err != nil {
+			return nil, err
+		}
+		if args.Raw {
+			return binaryReply(append(binary.LittleEndian.AppendUint64(make([]byte, 0, 8+len(data)), uint64(info.Size())), data...)), nil
+		}
+		return map[string]any{"size": info.Size(), "base64": base64.StdEncoding.EncodeToString(data)}, nil
 	}
 	return nil, invalid("unknown host function %q", op)
 }
@@ -329,15 +339,15 @@ func listDir(path confinedPath) (any, error) {
 // readRange reads at most length bytes at offset. size is the size when
 // the file was opened; a file that grows meanwhile is still read only up
 // to length.
-func readRange(file *os.File, size, offset, length int64) (any, error) {
+func readRange(file *os.File, size, offset, length int64) ([]byte, error) {
 	if offset >= size {
-		return map[string]any{"size": size, "base64": ""}, nil
+		return nil, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(io.NewSectionReader(file, offset, min(length, size-offset)), length))
 	if err != nil {
 		return nil, &hostError{Code: "IOError", Message: err.Error()}
 	}
-	return map[string]any{"size": size, "base64": base64.StdEncoding.EncodeToString(data)}, nil
+	return data, nil
 }
 
 // openFile opens a confined regular file (FIFOs, devices and folders are

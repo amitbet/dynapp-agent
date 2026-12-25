@@ -246,6 +246,7 @@ Host imports, module `dynapp` (all `i32`):
 | `output_write(ptr, len)` | set the call's reply |
 | `host_call(op, opLen, args, argsLen) -> len` | run host API `op` with JSON `args`; returns the reply length |
 | `host_reply(ptr)` | copy the last `host_call` reply to `ptr` |
+| `native_*(…) -> i32` | CPU-heavy work on raw buffers ([native operations](#native-operations-nativev1)) |
 
 The guest never exports an allocator: it asks for a length, allocates in
 its own heap and asks the host to copy. One `dynapp_call()` handles one
@@ -283,7 +284,63 @@ data}`, `crypto.pbkdf2` `{password, salt, iterations, length, hash?}`,
 `crypto.base64ToUtf8` `{data}`; database v2 `db.open` `{main?, attach?,
 readOnly?}`, `db.close` `{conn}`, `db.next` / `db.closeCursor` `{cursor}`,
 and `conn`, `typed`, `pageRows` on `db.exec` / `db.query`. Permissions are checked exactly as for JS.
+`fs.read` also takes `raw: true`: the reply is then not JSON but a zero byte,
+the file's size (`u64`, little-endian) and the bytes, which saves the guest a
+slow JSON and base64 decode. Errors stay JSON.
+`db.query` and `db.next` take `raw: true` too and reply with
+[binary rows](contract-db-v2.md#binary-rows-raw).
 Secret spans are UTF-16 code-unit offsets in both runtimes.
+
+### Native operations (`native.v1`)
+
+WebAssembly runs hashing, encryption and compression 3 to 170 times slower
+than native code. These imports of module `dynapp` do that work in the agent.
+They take pointers into the guest's memory instead of JSON, so a call costs
+well under a microsecond and pays off for short inputs too. They need no
+permission and work the same in per-call and service mode, from any language
+that can declare a Wasm import. List `native.v1` in `server.requires`: a
+module that imports a missing function does not start.
+
+All parameters and results are `i32`; `in, inLen` is a pointer and a length.
+
+| Import | Result |
+| --- | --- |
+| `native_hash(alg, in, inLen, out, outCap)` | digest length |
+| `native_hash_start(alg, state, stateCap)` | state length |
+| `native_hash_write(alg, state, stateLen, in, inLen)` | state length; updates `state` in place |
+| `native_hash_sum(alg, state, stateLen, out, outCap)` | digest length; `state` is unchanged |
+| `native_hmac(alg, key, keyLen, in, inLen, out, outCap)` | MAC length |
+| `native_crc32(polynomial, crc, in, inLen)` | 0; continues the `u32` that `crc` points to (start with 0) |
+| `native_aead_seal(alg, key, keyLen, nonce, nonceLen, aad, aadLen, in, inLen, out, outCap)` | ciphertext length, `inLen` + 16 |
+| `native_aead_open(…the same…)` | plaintext length |
+| `native_verify(alg, key, keyLen, message, messageLen, sig, sigLen)` | 1 when the signature is valid, 0 when not |
+| `native_compress(format, level, in, inLen, out, outCap)` | compressed length |
+| `native_decompress(format, in, inLen, out, outCap)` | decompressed length |
+
+- `alg` of hashes and HMAC: 1 MD5, 2 SHA-1, 3 SHA-256, 4 SHA-512. A `state`
+  buffer of 512 bytes fits any of them. Treat its contents as opaque and
+  don't store them: they may change with the agent.
+- `polynomial`: 1 IEEE (zip, gzip, PNG), 2 Castagnoli.
+- `alg` of `native_aead_*`: 1 AES-GCM with a 16, 24 or 32-byte key, a 12-byte
+  nonce and the 16-byte tag after the ciphertext. The guest picks the nonce
+  and must never reuse one with the same key. `out` may be `in` itself, but
+  must not overlap it otherwise.
+- `alg` of `native_verify`: 1 ES256 (64-byte r‖s), 2 RS256 (PKCS #1 v1.5),
+  3 Ed25519. `key` is the public key as PKIX DER (the bytes of a
+  `PUBLIC KEY` PEM block).
+- `format`: 1 raw deflate (zip entries), 2 zlib, 3 gzip. `level`: 0 to 9, or
+  -1 for the default. `native_decompress` checks the format's checksum.
+- Negative results: -1 invalid data, key or failed authentication; -2 `out`
+  is too small (allocate more and call again); -3 unknown algorithm, format
+  or level. A pointer outside linear memory traps.
+
+The time counts towards the call's 10 s budget, and in service mode the guest
+waits, so split work on tens of megabytes. Slow password hashing stays in
+`crypto.pbkdf2`, which runs beside the guest in service mode.
+
+Go: package `wasmserver/native` (`Sum256`, `SHA256.New`, `HMAC`, `CRC32`,
+`NewAESGCM`, `ES256.Verify`, `Compress`, `Decompress`, `ReadZipFile`). Outside
+the agent it uses the standard library, so tests run natively.
 
 ### SDKs
 
@@ -456,7 +513,7 @@ Make it idempotent. An error prevents deletion.
 
 Optional fields inside the server block are `minAgentVersion` (a three-part numeric version, for example `"0.1.133"`) and `requires` (an array of capability names). The agent checks them before fetching the runnable, before replacing an existing installation and on startup. An unknown or development agent version cannot meet a declared minimum. Older agents that predate these fields can ignore them. Upgrade the agent before relying on these checks.
 
-Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, db.v2, db.functions, blobs.read, blobs.zip, net.download, net.ownerOrigins, fs.wasi, fs.watch, server.tick, ws.binary, wasm.service, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
+Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, db.v2, db.functions, blobs.read, blobs.zip, net.download, net.ownerOrigins, fs.wasi, fs.watch, server.tick, ws.binary, wasm.service, native.v1, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
 
 ### Isolated background jobs
 

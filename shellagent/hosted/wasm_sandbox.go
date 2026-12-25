@@ -26,6 +26,8 @@ import (
 //	                                 run host API op with JSON args; returns
 //	                                 the reply length
 //	host_reply(ptr)                  copy the last host_call reply to ptr
+//	native_*(...) -> i32             CPU-heavy work on raw buffers; see
+//	                                 native_ops.go
 //
 // The input is {"kind": ..., "input": ...}, the same kinds the JavaScript
 // prelude dispatches. The reply is the envelope decodeEnvelope reads. Host
@@ -164,6 +166,7 @@ func (sb *wasmSandbox) instantiateHostLocked(ctx context.Context, runtime wazero
 		}
 	}).Export("host_reply")
 	exportServiceStubs(builder)
+	exportNativeOps(builder)
 	_, err := builder.Instantiate(ctx)
 	return err
 }

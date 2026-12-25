@@ -67,14 +67,14 @@ func (dbAPI) Exec(sql string, params ...any) (ExecResult, error) {
 // Query returns rows as objects keyed by column name.
 func (dbAPI) Query(sql string, params ...any) ([]map[string]any, error) {
 	var rows []map[string]any
-	err := Call("db.query", dbArgs(sql, params), &rows)
+	err := queryRows(&rows, sql, params)
 	return rows, err
 }
 
 // QueryInto decodes the rows into dst, a pointer to a slice of structs
 // (use `json` tags for column names).
 func (dbAPI) QueryInto(dst any, sql string, params ...any) error {
-	return Call("db.query", dbArgs(sql, params), dst)
+	return queryRows(dst, sql, params)
 }
 
 func dbArgs(sql string, params []any) map[string]any {

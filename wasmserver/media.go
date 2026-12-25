@@ -1,6 +1,10 @@
 package wasmserver
 
-import "encoding/base64"
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+)
 
 // Host-streamed responses, public HTTP, WebSockets, read-only media folders
 // and media tools. See docs/hosted-servers.md section 4c in the DynApp repo.
@@ -190,14 +194,25 @@ func (fsAPI) Stat(path string) (*FileInfo, error) {
 
 // Read reads up to 1 MiB from offset and returns the data and file size.
 func (fsAPI) Read(path string, offset int64, length int) ([]byte, int64, error) {
+	args, err := json.Marshal(map[string]any{"path": path, "offset": offset, "length": length, "raw": true})
+	if err != nil {
+		return nil, 0, err
+	}
+	data, raw, err := CallBinary("fs.read", args)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(data) >= 8 { // the file's size, then the bytes
+		return data[8:], int64(binary.LittleEndian.Uint64(data)), nil
+	}
 	var out struct {
 		Size   int64  `json:"size"`
 		Base64 string `json:"base64"`
 	}
-	if err := Call("fs.read", map[string]any{"path": path, "offset": offset, "length": length}, &out); err != nil {
+	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, 0, err
 	}
-	data, err := decodeB64(out.Base64)
+	data, err = decodeB64(out.Base64)
 	return data, out.Size, err
 }
 

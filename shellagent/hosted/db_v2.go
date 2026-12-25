@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,6 +113,7 @@ func (h *hostAPI) dbOp(ctx context.Context, op string, payload json.RawMessage) 
 	case "db.next", "db.closeCursor":
 		var args struct {
 			Cursor int64 `json:"cursor"`
+			Raw    bool  `json:"raw"`
 		}
 		if err := decodeArgs(payload, &args); err != nil {
 			return nil, err
@@ -130,7 +132,7 @@ func (h *hostAPI) dbOp(ctx context.Context, op string, payload json.RawMessage) 
 		if cursor == nil {
 			return nil, errBadCursor()
 		}
-		return h.dbNext(ctx, cursor)
+		return h.dbNext(ctx, cursor, args.Raw)
 	}
 	var args struct {
 		SQL      string `json:"sql"`
@@ -138,6 +140,8 @@ func (h *hostAPI) dbOp(ctx context.Context, op string, payload json.RawMessage) 
 		Conn     int64  `json:"conn"`
 		Typed    bool   `json:"typed"`
 		PageRows int    `json:"pageRows"`
+		// Raw asks for a row frame (db_frame.go).
+		Raw bool `json:"raw"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -167,10 +171,12 @@ func (h *hostAPI) dbOp(ctx context.Context, op string, payload json.RawMessage) 
 	switch {
 	case op == "db.exec":
 		return execOn(ctx, hd.conn, args.SQL, params)
+	case !args.Typed && args.Raw:
+		return queryRaw(ctx, hd.conn, args.SQL, params)
 	case !args.Typed:
 		return queryUntyped(ctx, hd.conn, args.SQL, params)
 	}
-	return h.queryTyped(ctx, hd, args.SQL, params, args.PageRows)
+	return h.queryTyped(ctx, hd, args.SQL, params, args.PageRows, args.Raw)
 }
 
 // dbHandleFor returns handle id, or the default connection for 0.
@@ -450,7 +456,7 @@ func (h *hostAPI) rollbackHandles() bool {
 
 // ---- typed queries and cursors ----
 
-func (h *hostAPI) queryTyped(ctx context.Context, hd *dbHandle, statement string, args []any, pageRows int) (any, error) {
+func (h *hostAPI) queryTyped(ctx context.Context, hd *dbHandle, statement string, args []any, pageRows int, raw bool) (any, error) {
 	// The rows outlive this call when a cursor remains, so they run on their
 	// own context; the call's context cancels them only while it lasts.
 	// Without a cancellable call context, skip the per-query goroutines
@@ -480,6 +486,13 @@ func (h *hostAPI) queryTyped(ctx context.Context, hd *dbHandle, statement string
 	for i := range cursor.values {
 		cursor.pointers[i] = &cursor.values[i]
 	}
+	if raw {
+		names := make([]string, len(columns))
+		for i := range min(len(types), len(names)) {
+			names[i] = types[i].DatabaseTypeName()
+		}
+		return h.finishPage(ctx, cursor, appendFrameHeader(make([]byte, 0, 1024), columns, names), stop, true)
+	}
 	buf := make([]byte, 0, 1024)
 	buf = append(buf, `{"columns":[`...)
 	for i, column := range columns {
@@ -495,30 +508,49 @@ func (h *hostAPI) queryTyped(ctx context.Context, hd *dbHandle, statement string
 		}
 		buf = appendJSONString(buf, typ.DatabaseTypeName())
 	}
-	buf = append(buf, `],"rows":`...)
-	buf, more, err := cursor.page(buf)
+	return h.finishPage(ctx, cursor, append(buf, `],"rows":`...), stop, false)
+}
+
+// finishPage appends a page of rows to buf, a started JSON reply or row
+// frame, and registers or closes the cursor. The owner's mu is held.
+func (h *hostAPI) finishPage(ctx context.Context, cursor *dbCursor, buf []byte, stop func() bool, raw bool) (any, error) {
+	page := cursor.page
+	if raw {
+		page = cursor.framePage
+	}
+	buf, more, err := page(buf)
 	cursor.lastPage = len(buf)
 	if !stop() && err == nil {
 		err = context.Cause(ctx)
 	}
 	if err != nil {
-		cursor.release()
+		h.closeCursorLocked(cursor)
 		return nil, dbError(err)
 	}
-	if more {
-		if err := h.registerCursor(hd, cursor); err != nil {
+	if more && cursor.id == 0 {
+		if err := h.registerCursor(cursor.owner, cursor); err != nil {
 			cursor.release()
 			return nil, err
 		}
+	}
+	if raw {
+		if more {
+			binary.LittleEndian.PutUint64(buf, uint64(cursor.id))
+		}
+	} else if more {
 		buf = append(buf, `,"cursor":`...)
 		buf = strconv.AppendInt(buf, cursor.id, 10)
-	} else {
-		cursor.release()
+	}
+	if !more {
+		h.closeCursorLocked(cursor)
+	}
+	if raw {
+		return binaryReply(buf), nil
 	}
 	return rawReply(append(buf, '}')), nil
 }
 
-func (h *hostAPI) dbNext(ctx context.Context, cursor *dbCursor) (any, error) {
+func (h *hostAPI) dbNext(ctx context.Context, cursor *dbCursor, raw bool) (any, error) {
 	hd := cursor.owner
 	hd.mu.Lock()
 	defer hd.mu.Unlock()
@@ -530,23 +562,10 @@ func (h *hostAPI) dbNext(ctx context.Context, cursor *dbCursor) (any, error) {
 		stop = context.AfterFunc(ctx, cursor.cancel)
 	}
 	buf := make([]byte, 0, cursor.lastPage+cursor.lastPage/8+64)
-	buf = append(buf, `{"rows":`...)
-	buf, more, err := cursor.page(buf)
-	cursor.lastPage = len(buf)
-	if !stop() && err == nil {
-		err = context.Cause(ctx)
+	if raw {
+		return h.finishPage(ctx, cursor, appendFrameHeader(buf, nil, nil), stop, true)
 	}
-	if err != nil {
-		h.closeCursorLocked(cursor)
-		return nil, dbError(err)
-	}
-	if more {
-		buf = append(buf, `,"cursor":`...)
-		buf = strconv.AppendInt(buf, cursor.id, 10)
-	} else {
-		h.closeCursorLocked(cursor)
-	}
-	return rawReply(append(buf, '}')), nil
+	return h.finishPage(ctx, cursor, append(buf, `{"rows":`...), stop, false)
 }
 
 // registerCursor gives cursor an id. hd.mu is held.
@@ -591,21 +610,10 @@ func (c *dbCursor) release() {
 func (c *dbCursor) page(buf []byte) ([]byte, bool, error) {
 	start := len(buf)
 	buf = append(buf, '[')
-	count := 0
-	for {
-		if !c.pending && !c.rows.Next() {
-			if err := c.rows.Err(); err != nil {
-				return buf, false, err
-			}
-			return append(buf, ']'), false, nil
-		}
-		if count >= c.pageRows || len(buf)-start >= maxPageBytes {
-			c.pending = true
-			return append(buf, ']'), true, nil
-		}
-		c.pending = false
-		if err := c.rows.Scan(c.pointers...); err != nil {
-			return buf, false, err
+	for count := 0; ; count++ {
+		row, more, err := c.next(count, len(buf)-start)
+		if !row {
+			return append(buf, ']'), more, err
 		}
 		if count > 0 {
 			buf = append(buf, ',')
@@ -619,8 +627,40 @@ func (c *dbCursor) page(buf []byte) ([]byte, bool, error) {
 			c.values[i] = nil
 		}
 		buf = append(buf, ']')
-		count++
 	}
+}
+
+// framePage is page for a row frame: buf ends with the row count to fill in.
+func (c *dbCursor) framePage(buf []byte) ([]byte, bool, error) {
+	start := len(buf)
+	for count := 0; ; count++ {
+		row, more, err := c.next(count, len(buf)-start)
+		if !row {
+			binary.LittleEndian.PutUint32(buf[start-4:], uint32(count))
+			return buf, more, err
+		}
+		for i, value := range c.values {
+			buf = appendTypedCell(buf, value)
+			c.values[i] = nil
+		}
+	}
+}
+
+// next scans the next row into c.values for a page that holds count rows
+// in size bytes. Without a row, more tells a full page from the end.
+func (c *dbCursor) next(count, size int) (row, more bool, err error) {
+	if !c.pending && !c.rows.Next() {
+		return false, false, c.rows.Err()
+	}
+	if count >= c.pageRows || size >= maxPageBytes {
+		c.pending = true
+		return false, true, nil
+	}
+	c.pending = false
+	if err := c.rows.Scan(c.pointers...); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
 }
 
 // appendTypedValue encodes one SQLite value in the db.v2 typed form.
@@ -867,7 +907,7 @@ func queryUntyped(ctx context.Context, conn *sql.Conn, statement string, args []
 	result := []map[string]any{}
 	for rows.Next() {
 		if len(result) >= maxQueryRows {
-			return nil, &hostError{Code: "SQLiteError", Message: fmt.Sprintf("query returned more than %d rows; add a LIMIT", maxQueryRows)}
+			return nil, errTooManyRows()
 		}
 		values := make([]any, len(columns))
 		pointers := make([]any, len(columns))

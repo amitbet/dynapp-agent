@@ -70,6 +70,8 @@ func decode(b []byte) []float32 {
 
 func route(path string) (any, error) {
 	switch path {
+	case "/frames":
+		return compareFrames()
 	case "/setup":
 		_, err := catalog.Exec(`CREATE TABLE photos(id INTEGER PRIMARY KEY, path TEXT NOT NULL, taken DATETIME, score REAL);
 			CREATE TABLE curation.likes(photo INTEGER PRIMARY KEY);
