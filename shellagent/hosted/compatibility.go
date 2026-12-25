@@ -49,12 +49,27 @@ const (
 	CapFSRead         = "fs.read"
 	CapMediaTools     = "media.tools"
 	CapMediaTranscode = "media.transcode"
-	CapBodyStream     = "body.stream"
-	CapWebSocket      = "ws"
+	// CapMediaScenes adds media.sceneChanges and maxHeight on
+	// media.extractImage.
+	CapMediaScenes = "media.scenes"
+	// CapMediaConvert adds media.convert: ffmpeg output to a file on the
+	// server's private disk (server.disk).
+	CapMediaConvert = "media.convert"
+	// CapImageCrop adds crop and fill to image.resize.
+	CapImageCrop  = "image.crop"
+	CapBodyStream = "body.stream"
+	CapWebSocket  = "ws"
 	// Real-time servers: periodic onTick calls and binary WebSocket frames
 	// (with ws.sendMany).
 	CapServerTick = "server.tick"
 	CapWSBinary   = "ws.binary"
+	// CapWasmService: server.service, a long-running Wasm instance.
+	CapWasmService = "wasm.service"
+	// CapNative: the native_* imports of Wasm servers (native_ops.go).
+	CapNative = "native.v1"
+	// CapCallData: bytes instead of base64 in host_call for Wasm servers,
+	// in replies ("raw": true) and in blobs.put's arguments.
+	CapCallData = "calls.data"
 )
 
 type RuntimeInfo struct {
@@ -72,7 +87,10 @@ type RuntimeInfo struct {
 func (m *Manager) RuntimeInfo() RuntimeInfo {
 	names := []string{"runtime.js", "runtime.wasm", "jobs.isolated", "snapshots.v1", "blobs.read", "blobs.zip", "net.download", PermStore, PermNet, PermJobs, PermBlobs,
 		// Section 4c: public HTTP, assets, media folders and host-streamed bodies.
-		CapHTTPPublic, CapFSRead, CapMediaTools, CapMediaTranscode, CapBodyStream, CapWebSocket, CapServerTick, CapWSBinary, "config.paths", "server.assets", "image.resize", PermHTTP, PermFiles, PermMedia}
+		CapHTTPPublic, CapHTTPLANConfig, CapFSRead, CapMediaTools, CapMediaTranscode, CapMediaScenes, CapMediaConvert, CapImageCrop, CapBodyStream, CapWebSocket, CapServerTick, CapWSBinary, CapWasmService, CapNative, CapCallData, CapNetOwnerOrigins, "config.paths", "server.assets", "image.resize", PermHTTP, PermFiles, PermMedia,
+		// Database v2: named databases, handles, typed values and cursors.
+		CapDatabaseV2, CapDatabaseFunctions}
+	names = append(names, fsCapabilities()...)
 	if m.assistantFactory() != nil {
 		names = append(names, PermAgent, PermSubmit, "assistant.skills", "assistant.prepare", "assistant.complete", "assistant.structuredCompletion", "assistant.customRoutes", "assistant.deleteSession", "assistant.images", "assistant.turnText")
 	}

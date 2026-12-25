@@ -2,7 +2,11 @@
 
 package wasmserver
 
-import "unsafe"
+import (
+	"unsafe"
+
+	"github.com/amitbet/dynapp-agent/wasmserver/internal/rt"
+)
 
 // DynApp Wasm server ABI v1; see shellagent/hosted/wasm_sandbox.go.
 
@@ -32,6 +36,9 @@ func dynappCall() {
 }
 
 func transport(op string, args []byte) []byte {
+	if async := rt.Async(); async != nil {
+		return async(op, args)
+	}
 	opBytes := []byte(op)
 	length := hostCall(unsafe.Pointer(unsafe.SliceData(opBytes)), uint32(len(opBytes)),
 		unsafe.Pointer(unsafe.SliceData(args)), uint32(len(args)))
@@ -41,3 +48,6 @@ func transport(op string, args []byte) []byte {
 	}
 	return reply
 }
+
+// hosted reports whether host calls reach a real agent.
+func hosted() bool { return true }

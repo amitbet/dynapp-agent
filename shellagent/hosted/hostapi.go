@@ -6,10 +6,12 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -65,22 +67,31 @@ type hostAPI struct {
 	client  *http.Client
 
 	wasmCache wazero.CompilationCache
-	parent    *hostAPI // isolated worker shares blob locks, quotas and downloads
-	dbOnce    sync.Once
-	db        *sql.DB
-	conn      *sql.Conn
-	dbErr     error
+	// codeCacheDir is the manager's on-disk compiled-code cache, or "".
+	codeCacheDir string
+	parent       *hostAPI // isolated worker shares blob locks, quotas and downloads
+	dbOnce       sync.Once
+	db           *sql.DB
+	conn         *sql.Conn
+	dbErr        error
+	dbs          dbState // db.v2 handles and cursors
 
 	// Section 4c services; nil when the package does not use them.
 	media  *mediaJobs
 	ws     *wsHub
 	assets *assetStore
 	tick   *tickLoop
+	// watching is server.files "watch" (watch.go).
+	watching watchState
+	// disk is server.disk's usage (wasi_write.go).
+	disk diskState
 
 	work      backgroundWork
 	blobMu    sync.Mutex
 	blobUsage int64
 	blobKnown bool
+
+	ownerNet ownerNet // server.net configKeys (net_owner.go)
 }
 
 func (h *hostAPI) close() {
@@ -92,6 +103,7 @@ func (h *hostAPI) close() {
 		h.media.close()
 	}
 	h.assets.close()
+	h.closeDatabases()
 	if h.conn != nil {
 		_ = h.conn.Close()
 	}
@@ -112,7 +124,53 @@ func (h *hostAPI) dispatch(ctx context.Context, op, payload string) (reply strin
 	return encodeReply(result, err)
 }
 
+// binaryReply is a result that reaches a Wasm guest as raw bytes instead of
+// JSON: a zero byte, which JSON never starts with, and then the bytes. Ops
+// give one only to callers that asked for it.
+type binaryReply []byte
+
+// dataReply is a result that carries bytes: base64 beside its fields, or
+// with raw (for Wasm guests, which decode base64 and JSON slowly) a
+// binaryReply of a u32 length, the fields as JSON and the bytes.
+func dataReply(raw bool, data []byte, fields map[string]any) any {
+	if raw {
+		return binaryReply(packData(fields, data))
+	}
+	reply := map[string]any{"base64": base64.StdEncoding.EncodeToString(data)}
+	maps.Copy(reply, fields)
+	return reply
+}
+
+func packData(fields map[string]any, data []byte) []byte {
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	head, _ := json.Marshal(fields)
+	packed := make([]byte, 0, 4+len(head)+len(data))
+	packed = binary.LittleEndian.AppendUint32(packed, uint32(len(head)))
+	return append(append(packed, head...), data...)
+}
+
+// cutArgData splits binary arguments: a zero byte, a u32 length, the
+// arguments as JSON and the bytes. ok is false for plain JSON arguments.
+func cutArgData(payload []byte) (args json.RawMessage, data []byte, ok bool, err error) {
+	if len(payload) == 0 || payload[0] != 0 {
+		return payload, nil, false, nil
+	}
+	if len(payload) < 5 || uint64(binary.LittleEndian.Uint32(payload[1:])) > uint64(len(payload)-5) {
+		return nil, nil, false, invalid("invalid binary arguments")
+	}
+	end := 5 + int(binary.LittleEndian.Uint32(payload[1:]))
+	return payload[5:end], payload[end:], true, nil
+}
+
 func encodeReply(result any, err error) string {
+	if data, ok := result.(binaryReply); ok && err == nil {
+		return "\x00" + string(data)
+	}
+	if raw, ok := result.(rawReply); ok && err == nil {
+		return `{"result":` + string(raw) + `}`
+	}
 	if err != nil {
 		var he *hostError
 		if !errors.As(err, &he) {
@@ -138,7 +196,7 @@ func decodeArgs(payload json.RawMessage, target any) error {
 }
 
 func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (any, error) {
-	if h.parent != nil && op != "db.exec" && op != "db.query" {
+	if h.parent != nil && !strings.HasPrefix(op, "db.") {
 		return h.parent.run(ctx, op, payload)
 	}
 	if strings.HasPrefix(op, "crypto.") {
@@ -149,31 +207,24 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 		return h.workOp(op, payload)
 	case "fs.roots", "fs.list", "fs.stat", "fs.read":
 		return h.fsOp(op, payload)
+	case "disk.usage":
+		return h.diskUsageOp()
+	case "fs.watch":
+		return h.fsWatchOp(ctx, payload)
 	case "media.indexKeyframes":
 		return h.indexKeyframes(payload)
 	case "media.remuxPlan":
 		return h.remuxDurations(ctx, payload)
-	case "media.probe", "media.extractImage", "media.extractSubtitle", "media.stopTranscode":
+	case "media.probe", "media.extractImage", "media.extractSubtitle", "media.sceneChanges", "media.stopTranscode":
 		return h.mediaOp(ctx, op, payload)
+	case "media.convert":
+		return h.mediaConvert(ctx, payload)
 	case "image.info", "image.resize":
 		return h.imageOp(ctx, op, payload)
 	case "ws.send", "ws.sendMany", "ws.close", "ws.list":
 		return h.wsOp(op, payload)
-	case "db.exec", "db.query":
-		if !h.spec.Has(PermStore) {
-			return nil, denied(PermStore)
-		}
-		var args struct {
-			SQL    string `json:"sql"`
-			Params any    `json:"params"`
-		}
-		if err := decodeArgs(payload, &args); err != nil {
-			return nil, err
-		}
-		if op == "db.exec" {
-			return h.dbExec(ctx, args.SQL, args.Params)
-		}
-		return h.dbQuery(ctx, args.SQL, args.Params)
+	case "db.exec", "db.query", "db.open", "db.close", "db.next", "db.closeCursor":
+		return h.dbOp(ctx, op, payload)
 	case "blobs.put", "blobs.get", "blobs.delete", "blobs.usage":
 		if !h.spec.Has(PermBlobs) {
 			return nil, denied(PermBlobs)
@@ -182,15 +233,31 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 			Key    string `json:"key"`
 			Base64 string `json:"base64"`
 			Mime   string `json:"mime"`
+			// Raw asks blobs.get for the bytes (dataReply).
+			Raw bool `json:"raw"`
+		}
+		var data []byte
+		binaryArgs := false
+		if op == "blobs.put" {
+			var err error
+			if payload, data, binaryArgs, err = cutArgData(payload); err != nil {
+				return nil, err
+			}
 		}
 		if err := decodeArgs(payload, &args); err != nil {
 			return nil, err
 		}
 		switch op {
 		case "blobs.put":
-			return h.blobPut(args.Key, args.Base64, args.Mime)
+			if !binaryArgs {
+				var err error
+				if data, err = decodeBlob(args.Base64); err != nil {
+					return nil, err
+				}
+			}
+			return h.blobPut(args.Key, data, args.Mime)
 		case "blobs.get":
-			return h.blobGet(args.Key)
+			return h.blobGet(args.Key, args.Raw)
 		case "blobs.delete":
 			return h.blobDelete(args.Key)
 		}
@@ -330,127 +397,6 @@ func (h *hostAPI) database() (*sql.Conn, error) {
 	return h.conn, nil
 }
 
-func sqlParams(params any) ([]any, error) {
-	switch typed := params.(type) {
-	case nil:
-		return nil, nil
-	case []any:
-		result := make([]any, 0, len(typed))
-		for _, value := range typed {
-			converted, err := sqlValue(value)
-			if err != nil {
-				return nil, err
-			}
-			result = append(result, converted)
-		}
-		return result, nil
-	case map[string]any:
-		result := make([]any, 0, len(typed))
-		for name, value := range typed {
-			converted, err := sqlValue(value)
-			if err != nil {
-				return nil, err
-			}
-			result = append(result, sql.Named(strings.TrimLeft(name, ":@$"), converted))
-		}
-		return result, nil
-	}
-	return nil, invalid("params must be an array or an object")
-}
-
-func sqlValue(value any) (any, error) {
-	switch typed := value.(type) {
-	case nil, string, bool:
-		return typed, nil
-	case json.Number:
-		if integer, err := typed.Int64(); err == nil {
-			return integer, nil
-		}
-		number, err := typed.Float64()
-		if err != nil {
-			return nil, invalid("invalid number %s", typed)
-		}
-		return number, nil
-	}
-	return nil, invalid("SQL parameters must be strings, numbers, booleans or null")
-}
-
-func dbError(err error) error {
-	return &hostError{Code: "SQLiteError", Message: err.Error()}
-}
-
-func (h *hostAPI) dbExec(ctx context.Context, statement string, params any) (any, error) {
-	db, err := h.database()
-	if err != nil {
-		return nil, err
-	}
-	args, err := sqlParams(params)
-	if err != nil {
-		return nil, err
-	}
-	result, err := db.ExecContext(ctx, statement, args...)
-	if err != nil {
-		return nil, dbError(err)
-	}
-	changes, _ := result.RowsAffected()
-	last, _ := result.LastInsertId()
-	return map[string]any{"changes": changes, "lastInsertRowid": last}, nil
-}
-
-func (h *hostAPI) dbQuery(ctx context.Context, statement string, params any) (any, error) {
-	db, err := h.database()
-	if err != nil {
-		return nil, err
-	}
-	args, err := sqlParams(params)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(ctx, statement, args...)
-	if err != nil {
-		return nil, dbError(err)
-	}
-	defer rows.Close()
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil, dbError(err)
-	}
-	result := []map[string]any{}
-	for rows.Next() {
-		if len(result) >= maxQueryRows {
-			return nil, &hostError{Code: "SQLiteError", Message: fmt.Sprintf("query returned more than %d rows; add a LIMIT", maxQueryRows)}
-		}
-		values := make([]any, len(columns))
-		pointers := make([]any, len(columns))
-		for i := range values {
-			pointers[i] = &values[i]
-		}
-		if err := rows.Scan(pointers...); err != nil {
-			return nil, dbError(err)
-		}
-		row := make(map[string]any, len(columns))
-		for i, column := range columns {
-			switch value := values[i].(type) {
-			case []byte:
-				if utf8.Valid(value) {
-					row[column] = string(value)
-				} else {
-					row[column] = base64.StdEncoding.EncodeToString(value)
-				}
-			case time.Time:
-				row[column] = value.UTC().Format(time.RFC3339Nano)
-			default:
-				row[column] = value
-			}
-		}
-		result = append(result, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, dbError(err)
-	}
-	return result, nil
-}
-
 // ---- host.blobs ----
 
 func (h *hostAPI) blobDir() string { return filepath.Join(h.dataDir, "blobs") }
@@ -477,16 +423,20 @@ func (h *hostAPI) usageLocked() int64 {
 	return total
 }
 
-func (h *hostAPI) blobPut(key, encoded, mime string) (any, error) {
-	dataPath, metaPath, err := h.blobPaths(key)
-	if err != nil {
-		return nil, err
-	}
+func decodeBlob(encoded string) ([]byte, error) {
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		if data, err = base64.RawStdEncoding.DecodeString(encoded); err != nil {
 			return nil, invalid("blob data must be base64")
 		}
+	}
+	return data, nil
+}
+
+func (h *hostAPI) blobPut(key string, data []byte, mime string) (any, error) {
+	dataPath, metaPath, err := h.blobPaths(key)
+	if err != nil {
+		return nil, err
 	}
 	if len(data) > maxBlobBytes {
 		return nil, invalid("a blob may be at most %d bytes", maxBlobBytes)
@@ -520,7 +470,7 @@ func (h *hostAPI) blobPut(key, encoded, mime string) (any, error) {
 	return map[string]any{"key": key, "size": len(data)}, nil
 }
 
-func (h *hostAPI) blobGet(key string) (any, error) {
+func (h *hostAPI) blobGet(key string, raw bool) (any, error) {
 	dataPath, metaPath, err := h.blobPaths(key)
 	if err != nil {
 		return nil, err
@@ -546,7 +496,7 @@ func (h *hostAPI) blobGet(key string) (any, error) {
 			mime = meta.Mime
 		}
 	}
-	return map[string]any{"base64": base64.StdEncoding.EncodeToString(data), "mime": mime, "size": len(data)}, nil
+	return dataReply(raw, data, map[string]any{"mime": mime, "size": len(data)}), nil
 }
 
 func (h *hostAPI) blobDelete(key string) (any, error) {
@@ -588,9 +538,9 @@ func (h *hostAPI) netRequest(ctx context.Context, payload json.RawMessage) (any,
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
 	}
-	patterns := h.spec.NetPatterns()
+	patterns := h.netPatterns()
 	if !connect.URLAllowed(args.URL, patterns) {
-		return nil, &hostError{Code: "PermissionDenied", Message: "the URL is not in server.net connect"}
+		return nil, &hostError{Code: "PermissionDenied", Message: "the URL is not in server.net connect or an owner-configured origin"}
 	}
 	method := strings.ToUpper(strings.TrimSpace(args.Method))
 	if method == "" {
@@ -664,12 +614,13 @@ func (h *hostAPI) netClient(patterns []string) *http.Client {
 		base = http.DefaultClient
 	}
 	client := *base
+	client.Transport = h.netTransport(base.Transport)
 	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("too many redirects")
 		}
 		if !connect.URLAllowed(request.URL.String(), patterns) {
-			return errors.New("redirect leaves server.net connect")
+			return errors.New("redirect leaves the server.net allowed destinations")
 		}
 		return nil
 	}

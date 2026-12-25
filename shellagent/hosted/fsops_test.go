@@ -36,7 +36,9 @@ func filesHost(t *testing.T, roots ...string) *hostAPI {
 		list = append(list, root)
 	}
 	values := effectiveConfig(spec.Config, map[string]any{"folders": list})
-	return &hostAPI{spec: spec, dataDir: t.TempDir(), log: newServerLog(filepath.Join(t.TempDir(), "log")), config: func() map[string]any { return values }}
+	log := newServerLog(filepath.Join(t.TempDir(), "log"))
+	t.Cleanup(log.Close)
+	return &hostAPI{spec: spec, dataDir: t.TempDir(), log: log, config: func() map[string]any { return values }}
 }
 
 func hostCall(t *testing.T, h *hostAPI, op string, args any) (map[string]any, *hostError) {
@@ -109,6 +111,20 @@ func TestFilesConfinement(t *testing.T) {
 	}
 	if decoded, _ := base64.StdEncoding.DecodeString(read["base64"].(string)); string(decoded) != "wor" || read["size"].(float64) != 11 {
 		t.Fatalf("read = %v", read)
+	}
+	// raw: the same bytes without JSON; errors stay JSON.
+	rawRead := func(name string, offset int) string {
+		payload, _ := json.Marshal(map[string]any{"path": filepath.Join(root, "Movies", name), "offset": offset, "length": 3, "raw": true})
+		return h.dispatch(t.Context(), "fs.read", string(payload))
+	}
+	if got := rawRead("a.txt", 6); got != "\x00\x0b\x00\x00\x00\x00\x00\x00\x00wor" {
+		t.Fatalf("raw read = %q", got)
+	}
+	if got := rawRead("a.txt", 99); got != "\x00\x0b\x00\x00\x00\x00\x00\x00\x00" {
+		t.Fatalf("raw read past the end = %q", got)
+	}
+	if got := rawRead("missing.txt", 0); !strings.HasPrefix(got, `{"error":`) {
+		t.Fatalf("raw read of a missing file = %q", got)
 	}
 	stat, herr := hostCall(t, h, "fs.stat", map[string]any{"path": filepath.Join(root, "Movies")})
 	if herr != nil || stat["isDir"] != true {
@@ -200,6 +216,16 @@ func TestImageOps(t *testing.T) {
 	}
 	if out, herr := hostCall(t, h, "image.resize", map[string]any{"source": map[string]any{"blob": "p.png"}, "maxWidth": 1000}); herr != nil || out["width"].(float64) != 400 {
 		t.Fatalf("no upscaling expected: %v %v", out, herr)
+	}
+	if out, herr := hostCall(t, h, "image.resize", map[string]any{"source": map[string]any{"blob": "p.png"}, "crop": map[string]any{"x": 10, "y": 10, "width": 100, "height": 60},
+		"maxWidth": 40, "maxHeight": 40, "fill": true}); herr != nil || out["width"].(float64) != 40 || out["height"].(float64) != 40 {
+		t.Fatalf("crop+fill: %v %v", out, herr)
+	}
+	for _, bad := range []map[string]any{{"crop": map[string]any{"x": -1, "y": 0, "width": 10, "height": 10}}, {"fill": true, "maxWidth": 10}, {"crop": map[string]any{"x": 5000, "y": 0, "width": 10, "height": 10}}} {
+		bad["source"] = map[string]any{"blob": "p.png"}
+		if _, herr := hostCall(t, h, "image.resize", bad); herr == nil || herr.Code != "InvalidArgument" {
+			t.Errorf("%v: %v", bad, herr)
+		}
 	}
 	// image.info applies the same pixel cap as image.resize.
 	ihdr := []byte("IHDR\x00\x00\x27\x10\x00\x00\x13\x88\x08\x02\x00\x00\x00") // 10000 x 5000

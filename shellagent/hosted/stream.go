@@ -24,9 +24,16 @@ type streamedResponse struct {
 	Body       *string         `json:"body"`
 	BodyBase64 *string         `json:"bodyBase64"`
 	File       *struct {
-		Path        string `json:"path"`
+		Path string `json:"path"`
+		// GuestPath (a path under a Wasm mount) wins over Path when set.
+		GuestPath   string `json:"guestPath"`
 		ContentType string `json:"contentType"`
 		Download    string `json:"download"`
+		// Size and ModTimeUnixNano, when set, are the file the guest
+		// checked (its fstat); the host serves the file only if the one
+		// it opens still matches (see fileMatches).
+		Size            *int64 `json:"size"`
+		ModTimeUnixNano int64  `json:"modTimeUnixNano"`
 	} `json:"file"`
 	Blob *struct {
 		Key         string `json:"key"`
@@ -74,14 +81,27 @@ func (s *server) writeStreamed(w http.ResponseWriter, r *http.Request, raw json.
 	host := s.currentHost()
 	switch {
 	case response.File != nil:
-		if !host.spec.Has(PermFiles) {
-			return true, writeHostError(w, denied(PermFiles))
+		var file *os.File
+		var info os.FileInfo
+		var err error
+		switch {
+		case response.File.GuestPath != "":
+			file, info, err = host.openGuestFile(response.File.GuestPath)
+		case !host.spec.Has(PermFiles):
+			err = denied(PermFiles)
+		default:
+			file, info, err = host.openFile(response.File.Path)
 		}
-		file, info, err := host.openFile(response.File.Path)
 		if err != nil {
 			return true, writeHostError(w, err)
 		}
 		defer file.Close()
+		if !fileMatches(info, response.File.Size, response.File.ModTimeUnixNano) {
+			// Replaced (or changed) between the guest's check and this
+			// open: never serve content the guest did not validate.
+			w.Header().Set("Retry-After", "1")
+			return true, writeHostError(w, &hostError{Code: "Unavailable", Message: "the file changed after the server checked it; retry the request"})
+		}
 		contentType := response.File.ContentType
 		if contentType == "" {
 			contentType = contentTypeFor(info.Name())
@@ -140,6 +160,13 @@ func serveContent(w http.ResponseWriter, r *http.Request, status int, contentTyp
 
 func fileETag(size int64, modified time.Time) string {
 	return fmt.Sprintf(`"%x-%x"`, size, modified.UnixNano())
+}
+
+// fileMatches reports whether info is the file a response's identity
+// precondition describes: the same size and modification time (each only
+// when given).
+func fileMatches(info os.FileInfo, size *int64, modTimeUnixNano int64) bool {
+	return (size == nil || info.Size() == *size) && (modTimeUnixNano == 0 || info.ModTime().UnixNano() == modTimeUnixNano)
 }
 
 // writeHostError answers a failed streamed body with a JSON error and the

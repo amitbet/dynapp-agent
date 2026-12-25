@@ -2,6 +2,7 @@ package hosted
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -36,7 +37,10 @@ type FileEntry struct {
 type fileRoot struct {
 	Path string `json:"path"`
 	Name string `json:"name"`
-	real string
+	// GuestPath is where the Wasm runtime mounts the root (fs.wasi);
+	// empty for the JavaScript runtime.
+	GuestPath string `json:"guestPath,omitempty"`
+	real      string
 }
 
 // fileRoots returns the owner's configured roots that exist, with their
@@ -75,7 +79,11 @@ func (h *hostAPI) fileRoots() []fileRoot {
 		if name == string(filepath.Separator) || name == "." || name == "" {
 			name = clean
 		}
-		roots = append(roots, fileRoot{Path: clean, Name: name, real: real})
+		root := fileRoot{Path: clean, Name: name, real: real}
+		if h.spec.Runtime == RuntimeWasm {
+			root.GuestPath = guestMountPath(clean, runtime.GOOS)
+		}
+		roots = append(roots, root)
 	}
 	return roots
 }
@@ -226,6 +234,8 @@ func (h *hostAPI) fsOp(op string, payload json.RawMessage) (any, error) {
 		Path   string      `json:"path"`
 		Offset json.Number `json:"offset"`
 		Length json.Number `json:"length"`
+		// Raw asks fs.read for a binaryReply.
+		Raw bool `json:"raw"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -277,7 +287,14 @@ func (h *hostAPI) fsOp(op string, payload json.RawMessage) (any, error) {
 			return nil, err
 		}
 		defer file.Close()
-		return readRange(file, info.Size(), offset, length)
+		data, err := readRange(file, info.Size(), offset, length)
+		if err != nil {
+			return nil, err
+		}
+		if args.Raw {
+			return binaryReply(append(binary.LittleEndian.AppendUint64(make([]byte, 0, 8+len(data)), uint64(info.Size())), data...)), nil
+		}
+		return map[string]any{"size": info.Size(), "base64": base64.StdEncoding.EncodeToString(data)}, nil
 	}
 	return nil, invalid("unknown host function %q", op)
 }
@@ -322,15 +339,15 @@ func listDir(path confinedPath) (any, error) {
 // readRange reads at most length bytes at offset. size is the size when
 // the file was opened; a file that grows meanwhile is still read only up
 // to length.
-func readRange(file *os.File, size, offset, length int64) (any, error) {
+func readRange(file *os.File, size, offset, length int64) ([]byte, error) {
 	if offset >= size {
-		return map[string]any{"size": size, "base64": ""}, nil
+		return nil, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(io.NewSectionReader(file, offset, min(length, size-offset)), length))
 	if err != nil {
 		return nil, &hostError{Code: "IOError", Message: err.Error()}
 	}
-	return map[string]any{"size": size, "base64": base64.StdEncoding.EncodeToString(data)}, nil
+	return data, nil
 }
 
 // openFile opens a confined regular file (FIFOs, devices and folders are

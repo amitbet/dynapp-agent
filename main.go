@@ -255,6 +255,9 @@ func main() {
 		}
 		return
 	}
+	if len(flag.Args()) >= 1 && flag.Arg(0) == "hosted" {
+		os.Exit(runHostedCommand(flag.Args()[1:], *stateDir, os.Stdout, os.Stderr))
+	}
 	if len(flag.Args()) >= 1 && flag.Arg(0) == "native" {
 		os.Exit(shellagent.RunNativeAutomationCLI(flag.Args()[1:], *stateDir, os.Stdout, os.Stderr))
 	}

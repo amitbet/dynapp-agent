@@ -34,6 +34,29 @@ type HTTPSpec struct {
 	WebSocket []string `json:"websocket,omitempty"`
 	// LAN also binds every LAN address the agent serves.
 	LAN bool `json:"lan,omitempty"`
+	// LANConfigKey, with LAN, names a boolean config entry the owner
+	// turns on to allow LAN access (capability http.lanConfig); LAN
+	// sockets are bound only while it is true. Without it, LAN alone
+	// decides.
+	LANConfigKey string `json:"lanConfigKey,omitempty"`
+}
+
+// CapHTTPLANConfig is the server.requires token for server.http
+// lanConfigKey.
+const CapHTTPLANConfig = "http.lanConfig"
+
+// PublicLAN reports whether the public listener binds LAN addresses for
+// the effective config: the manifest allows it (lan) and, when it names
+// a lanConfigKey, the owner turned that entry on.
+func (s *Spec) PublicLAN(config map[string]any) bool {
+	if s.HTTP == nil || !s.HTTP.LAN {
+		return false
+	}
+	if s.HTTP.LANConfigKey == "" {
+		return true
+	}
+	on, _ := config[s.HTTP.LANConfigKey].(bool)
+	return on
 }
 
 // AssetSpec is one server.assets archive.
@@ -143,6 +166,32 @@ func (s *Spec) parsePublic(raw map[string]any) error {
 			}
 			spec.LAN = flag
 		}
+		if value, present := object["lanConfigKey"]; present && value != nil {
+			key, ok := value.(string)
+			if !ok || key == "" {
+				return errors.New("server.http.lanConfigKey must name a config entry")
+			}
+			if !spec.LAN {
+				return errors.New(`server.http.lanConfigKey requires "lan": true`)
+			}
+			found := false
+			for _, field := range s.Config {
+				if field.Key != key {
+					continue
+				}
+				found = true
+				if field.Type != "boolean" {
+					return fmt.Errorf("server.http.lanConfigKey %s must name a boolean config entry", key)
+				}
+				if field.Default != nil && field.Default != false {
+					return fmt.Errorf("server.http.lanConfigKey %s may only default to false: the owner turns LAN access on", key)
+				}
+			}
+			if !found {
+				return fmt.Errorf("server.http.lanConfigKey %s is not in server.config", key)
+			}
+			spec.LANConfigKey = key
+		}
 		s.HTTP = spec
 	}
 	if list, present := raw["websocket"]; present && list != nil {
@@ -189,6 +238,9 @@ func (s *Spec) parsePublic(raw map[string]any) error {
 	}
 	if s.Has(PermMedia) && !s.Has(PermFiles) {
 		return errors.New("server.media requires server.files")
+	}
+	if s.Has(PermDisk) && s.Runtime != RuntimeWasm {
+		return errors.New(`server.disk requires "runtime": "wasm"`)
 	}
 	return nil
 }
@@ -293,6 +345,12 @@ func (s *Spec) coversPublic(next *Spec) bool {
 		return true
 	}
 	if s.HTTP == nil || next.HTTP.LAN && !s.HTTP.LAN {
+		return false
+	}
+	// Dropping the owner's switch exposes the listener on the LAN without
+	// it. (Adding one, or renaming it, only narrows exposure: the new
+	// entry starts off.)
+	if next.HTTP.LAN && next.HTTP.LANConfigKey == "" && s.HTTP.LANConfigKey != "" {
 		return false
 	}
 	for _, p := range next.HTTP.WebSocket {

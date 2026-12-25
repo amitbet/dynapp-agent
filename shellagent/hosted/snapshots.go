@@ -42,7 +42,7 @@ func snapshotPath(p string) bool {
 	if !fs.ValidPath(p) || !filepath.IsLocal(filepath.FromSlash(p)) {
 		return false
 	}
-	if p == "db.sqlite" || sessionPath.MatchString(p) {
+	if p == "db.sqlite" || sessionPath.MatchString(p) || snapshotDatabase(p) {
 		return true
 	}
 	for _, prefix := range []string{"blobs/data/", "blobs/meta/"} {
@@ -79,6 +79,9 @@ func (s *server) recoverSwap() error {
 	// inspection and return to the previous consistent data set.
 	failed, err := os.MkdirTemp(s.dir, ".interrupted-*")
 	if err != nil {
+		return err
+	}
+	if err = keepDisk(data, prev); err != nil {
 		return err
 	}
 	if err = os.Rename(data, filepath.Join(failed, "data")); err != nil {
@@ -138,18 +141,25 @@ func (s *server) saveSnapshot() (Snapshot, error) {
 		return result, err
 	}
 	// Last SQLite connection is closed. Never silently omit a hot WAL.
-	for _, suffix := range []string{"-wal", "-journal"} {
-		info, e := os.Stat(filepath.Join(data, "db.sqlite"+suffix))
-		if e == nil && info.Size() > 0 {
-			return result, errors.New("database has an uncheckpointed journal")
-		}
-		if e != nil && !errors.Is(e, fs.ErrNotExist) {
-			return result, e
+	for _, name := range sqliteFiles(data) {
+		for _, suffix := range []string{"-wal", "-journal"} {
+			info, e := os.Stat(filepath.Join(data, filepath.FromSlash(name)+suffix))
+			if e == nil && info.Size() > 0 {
+				return result, errors.New("database has an uncheckpointed journal")
+			}
+			if e != nil && !errors.Is(e, fs.ErrNotExist) {
+				return result, e
+			}
 		}
 	}
 	err = filepath.WalkDir(data, func(path string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
+		}
+		if path == filepath.Join(data, diskFolderName) || path == filepath.Join(data, diskStagingName) {
+			// server.disk is not part of snapshots (see keepDisk), nor
+			// are its unfinished host-written files.
+			return fs.SkipDir
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return errors.New("unexpected symlink in server data")
@@ -319,23 +329,59 @@ func (s *server) extractSnapshot(id, stage string) error {
 			return err
 		}
 	}
-	if seen["db.sqlite"] {
-		path := filepath.ToSlash(filepath.Join(stage, "db.sqlite"))
-		if !strings.HasPrefix(path, "/") {
-			path = "/" + path
-		}
-		u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=1"}
-		db, e := sql.Open("sqlite", u.String())
-		if e != nil {
-			return e
-		}
-		defer db.Close()
-		var ok string
-		if e = db.QueryRowContext(context.Background(), "PRAGMA quick_check").Scan(&ok); e != nil || ok != "ok" {
-			return errors.New("invalid SQLite snapshot")
+	for name := range seen {
+		if name == "db.sqlite" || snapshotDatabase(name) {
+			if err := quickCheck(filepath.Join(stage, filepath.FromSlash(name))); err != nil {
+				return errors.New("invalid SQLite snapshot")
+			}
 		}
 	}
 	return nil
+}
+
+// quickCheck opens an SQLite file read-only and runs PRAGMA quick_check.
+func quickCheck(file string) error {
+	path := filepath.ToSlash(file)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=1"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var ok string
+	if err = db.QueryRowContext(context.Background(), "PRAGMA quick_check").Scan(&ok); err != nil {
+		return err
+	}
+	if ok != "ok" {
+		return errors.New("quick_check: " + ok)
+	}
+	return nil
+}
+
+// snapshotDatabase reports whether p is a named database (db.v2).
+func snapshotDatabase(p string) bool {
+	name, ok := strings.CutPrefix(p, "databases/")
+	if !ok {
+		return false
+	}
+	name, ok = strings.CutSuffix(name, ".sqlite")
+	return ok && databaseNamePattern.MatchString(name)
+}
+
+// sqliteFiles lists db.sqlite and the named databases under data,
+// relative and slash-separated.
+func sqliteFiles(data string) []string {
+	names := []string{"db.sqlite"}
+	entries, _ := os.ReadDir(filepath.Join(data, "databases"))
+	for _, entry := range entries {
+		if name := "databases/" + entry.Name(); snapshotDatabase(name) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func (m *Manager) Backup(storeID string) (snap Snapshot, err error) {
@@ -416,9 +462,12 @@ func (m *Manager) Restore(storeID, id string) (safety Snapshot, err error) {
 	if err = os.Rename(stage, data); err != nil {
 		return safety, errors.Join(err, os.Rename(prev, data))
 	}
+	if err = keepDisk(prev, data); err != nil {
+		return safety, errors.Join(err, os.Rename(data, stage), os.Rename(prev, data))
+	}
 	if running {
 		if err = s.resumeLocked(); err != nil {
-			if e := os.Rename(data, stage); e != nil {
+			if e := errors.Join(keepDisk(data, prev), os.Rename(data, stage)); e != nil {
 				return safety, errors.Join(err, e)
 			}
 			return safety, errors.Join(err, os.Rename(prev, data))

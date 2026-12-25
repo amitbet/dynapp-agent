@@ -82,6 +82,14 @@ type sandbox interface {
 func newSandbox(spec *Spec, source []byte, host *hostAPI, budget time.Duration) (sandbox, error) {
 	switch spec.Runtime {
 	case RuntimeWasm:
+		if spec.Service {
+			sb := newServiceSandbox(source, host)
+			if budget > 0 {
+				sb.budget = budget
+			}
+			sb.memoryLimit = spec.MemoryBytes()
+			return sb, nil
+		}
 		sb := newWasmSandbox(source, host)
 		if budget > 0 {
 			sb.budget = budget
@@ -140,6 +148,9 @@ type watchdog struct {
 	executionLimit time.Duration
 	timeout        error
 	active         bool
+	// fresh (service runtimes) restores the whole budget at every yield
+	// instead of carrying the remainder over.
+	fresh bool
 }
 
 func newWatchdog(cancel context.CancelFunc) *watchdog { return &watchdog{cancel: cancel} }
@@ -165,7 +176,7 @@ func (w *watchdog) start(budget, wall time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.generation++
-	w.timeout, w.active = nil, true
+	w.timeout, w.active, w.fresh = nil, true, false
 	w.executionLimit = budget
 	w.remaining = budget
 	w.runningAt = time.Now()
@@ -192,11 +203,50 @@ func (w *watchdog) resume() {
 	if !w.active || w.budget != nil || w.timeout != nil {
 		return
 	}
+	if w.fresh {
+		w.remaining = w.executionLimit
+	}
 	if w.remaining <= 0 {
 		w.remaining = time.Millisecond
 	}
 	w.runningAt = time.Now()
 	w.budget = w.timer(w.remaining, "execution", w.executionLimit)
+}
+
+// startService arms the watchdog for a long-running service runtime: no
+// wall clock, and every yield (pause/resume or yield) restores the full
+// budget, so only guest execution between yields is capped.
+func (w *watchdog) startService(budget time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.generation++
+	w.timeout, w.active, w.fresh = nil, true, true
+	w.executionLimit, w.remaining = budget, budget
+	w.runningAt = time.Now()
+	w.startedAt = w.runningAt
+	w.budget = w.timer(budget, "execution", budget)
+	w.wall = nil
+}
+
+// yield restarts the execution budget without stopping the clock: the
+// guest made a quick host call. A timer that already fired stays fired.
+func (w *watchdog) yield() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.active || !w.fresh || w.budget == nil || w.timeout != nil {
+		return
+	}
+	if w.budget.Stop() {
+		w.runningAt = time.Now()
+		w.budget.Reset(w.executionLimit)
+	}
+}
+
+// fired returns why the watchdog cancelled the runtime, or nil.
+func (w *watchdog) fired() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.timeout
 }
 
 // stop ends the call and reports whether the watchdog fired.

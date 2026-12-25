@@ -23,7 +23,7 @@ func TestSnapshotRoundTripAndMigration(t *testing.T) {
 	}
 	s, _ := m.get(exampleStore)
 	host := s.currentHost()
-	if _, err = host.blobPut("img", "YWJj", "image/jpeg"); err != nil {
+	if _, err = host.blobPut("img", []byte("abc"), "image/jpeg"); err != nil {
 		t.Fatal(err)
 	}
 	db, err := host.database()

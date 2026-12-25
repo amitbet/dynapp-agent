@@ -98,6 +98,8 @@ jobs:
         run: go test ./shellagent/assoc -count=1
       - name: Windows filesystem moves
         run: go test ./shellagent/fs -count=1
+      - name: Hosted Wasm servers
+        run: go test ./shellagent/hosted -run 'Wasm|Native|BinaryCallData|DataReply|Service|DatabaseV2|Disk|FS' -count=1 -timeout 15m
 
   macos-update:
     runs-on: macos-latest

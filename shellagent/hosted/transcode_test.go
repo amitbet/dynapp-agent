@@ -157,10 +157,10 @@ func TestPlanBurn(t *testing.T) {
 }
 
 func TestExtractArgs(t *testing.T) {
-	if got := guardless(t, strings.Join(extractImageArgs("file:/m.mkv", 30, -1, 320), " ")); got != "-nostdin -hide_banner -loglevel error -ss 30.000 -i file:/m.mkv -map 0:v:0 -frames:v 1 -an -sn -dn -vf scale=w='min(iw,320)':h=-2 -c:v mjpeg -q:v 3 -f image2 -update 1 pipe:1" {
+	if got := guardless(t, strings.Join(extractImageArgs("file:/m.mkv", 30, -1, 320, 0), " ")); got != "-nostdin -hide_banner -loglevel error -ss 30.000 -i file:/m.mkv -map 0:v:0 -frames:v 1 -an -sn -dn -vf scale=w='min(iw,320)':h=-2 -c:v mjpeg -q:v 3 -f image2 -update 1 pipe:1" {
 		t.Errorf("frame: %s", got)
 	}
-	if got := guardless(t, strings.Join(extractImageArgs("file:/m.mp3", 0, 1, 0), " ")); got != "-nostdin -hide_banner -loglevel error -i file:/m.mp3 -map 0:1 -frames:v 1 -an -sn -dn -c:v mjpeg -q:v 3 -f image2 -update 1 pipe:1" {
+	if got := guardless(t, strings.Join(extractImageArgs("file:/m.mp3", 0, 1, 0, 0), " ")); got != "-nostdin -hide_banner -loglevel error -i file:/m.mp3 -map 0:1 -frames:v 1 -an -sn -dn -c:v mjpeg -q:v 3 -f image2 -update 1 pipe:1" {
 		t.Errorf("attached picture: %s", got)
 	}
 	if _, err := extractSubtitleArgs("/m", 2, "sup"); err == nil {

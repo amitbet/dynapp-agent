@@ -94,6 +94,7 @@ type workArgs struct {
 	MaxBytes int64
 	Offset   int64
 	Length   int
+	Raw      bool // blobs.read: the bytes (dataReply)
 }
 
 func (h *hostAPI) workOp(op string, payload json.RawMessage) (any, error) {
@@ -120,7 +121,7 @@ func (h *hostAPI) workOp(op string, payload json.RawMessage) (any, error) {
 		if _, _, err := h.blobPaths(a.Key); err != nil {
 			return nil, err
 		}
-		if !connect.URLAllowed(a.URL, h.spec.NetPatterns()) {
+		if !connect.URLAllowed(a.URL, h.netPatterns()) {
 			return nil, denied(PermNet)
 		}
 		if w.ctx == nil || w.ctx.Err() != nil {
@@ -183,7 +184,7 @@ func (h *hostAPI) workOp(op string, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"base64": data, "size": fi.Size()}, nil
+	return dataReply(a.Raw, data, map[string]any{"size": fi.Size()}), nil
 }
 
 func (h *hostAPI) download(a workArgs) (int64, error) {
@@ -193,7 +194,7 @@ func (h *hostAPI) download(a workArgs) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	res, err := h.netClient(h.spec.NetPatterns()).Do(req)
+	res, err := h.netClient(h.netPatterns()).Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -352,6 +353,9 @@ func (w *isolatedWorker) call(s *server, h *hostAPI, source []byte, where, kind 
 		if _, e := w.host.conn.ExecContext(context.Background(), "ROLLBACK"); e == nil {
 			return nil, errors.New(where + " left a transaction open")
 		}
+	}
+	if err == nil && w.host.rollbackHandles() {
+		return nil, errors.New(where + " left a transaction open")
 	}
 	return out, err
 }

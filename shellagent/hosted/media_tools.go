@@ -4,7 +4,6 @@ import (
 	"github.com/amitbet/dynapp-agent/shellagent/proc"
 
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +29,9 @@ const (
 	maxProbeOutput     = 16 << 20
 	maxExtractedImage  = 4 << 20
 	maxSubtitleOutput  = 16 << 20
+	sceneTimeout       = 2 * time.Minute
+	maxSceneOutput     = 1 << 20
+	maxSceneChanges    = 1000
 	mediaToolsCacheTTL = time.Minute
 	// FFmpegPathConfigKey is the optional config key that points at an
 	// ffmpeg binary or the folder that holds ffmpeg and ffprobe.
@@ -219,6 +221,18 @@ func (in *mediaInput) close() {
 }
 
 // extraFiles returns the descriptors to inherit (none on Windows).
+// rewind moves the inherited descriptors back to the start, so a second
+// tool run on the same input reads the whole file (a child shares the
+// file offset).
+func (in *mediaInput) rewind() error {
+	for _, file := range in.files {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return &hostError{Code: "IOError", Message: err.Error()}
+		}
+	}
+	return nil
+}
+
 func (in *mediaInput) extraFiles() []*os.File {
 	if !fdInputs || in == nil {
 		return nil
@@ -358,8 +372,18 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		AtSeconds json.Number `json:"atSeconds"`
 		Stream    json.Number `json:"stream"`
 		MaxWidth  json.Number `json:"maxWidth"`
+		MaxHeight json.Number `json:"maxHeight"`
 		Format    string      `json:"format"`
 		JobID     string      `json:"jobId"`
+		// media.sceneChanges
+		Threshold     json.Number `json:"threshold"`
+		Limit         json.Number `json:"limit"`
+		KeyframesOnly bool        `json:"keyframesOnly"`
+		// media.extractImage: a still image (HEIF/AVIF) whose tile grid
+		// should be assembled.
+		Still bool `json:"still"`
+		// Raw asks extractImage and extractSubtitle for the bytes (dataReply).
+		Raw bool `json:"raw"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -417,14 +441,49 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		if err != nil {
 			return nil, invalid("maxWidth must be 0 to 7680")
 		}
-		data, err := runTool(ctx, extractTimeout, maxExtractedImage, tools.FFmpeg, input.extraFiles(), extractImageArgs(input.arg, at, stream, maxWidth)...)
+		maxHeight, err := optionalInt(args.MaxHeight, 0, 7680)
+		if err != nil {
+			return nil, invalid("maxHeight must be 0 to 7680")
+		}
+		var data []byte
+		if args.Still && stream < 0 {
+			// HEIF and AVIF photos are usually a grid of tiles in stream
+			// group 0; the first video stream is only one tile. A file
+			// without a group fails at once and is read the usual way.
+			data, err = runTool(ctx, extractTimeout, maxExtractedImage, tools.FFmpeg, input.extraFiles(), extractGridArgs(input.arg, maxWidth, maxHeight)...)
+		}
+		if data == nil {
+			if err = input.rewind(); err != nil {
+				return nil, err
+			}
+			data, err = runTool(ctx, extractTimeout, maxExtractedImage, tools.FFmpeg, input.extraFiles(), extractImageArgs(input.arg, at, stream, maxWidth, maxHeight)...)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if len(data) == 0 {
 			return nil, &hostError{Code: "MediaError", Message: "no image at that position"}
 		}
-		return map[string]any{"base64": base64.StdEncoding.EncodeToString(data)}, nil
+		return dataReply(args.Raw, data, nil), nil
+	case "media.sceneChanges":
+		threshold := 0.35
+		if args.Threshold != "" {
+			if threshold, err = args.Threshold.Float64(); err != nil || threshold <= 0 || threshold >= 1 {
+				return nil, invalid("threshold must be between 0 and 1")
+			}
+		}
+		limit, err := optionalInt(args.Limit, 0, maxSceneChanges)
+		if err != nil {
+			return nil, invalid("limit must be 1 to %d", maxSceneChanges)
+		}
+		if limit == 0 {
+			limit = 120
+		}
+		data, err := runTool(ctx, sceneTimeout, maxSceneOutput, tools.FFmpeg, input.extraFiles(), sceneChangeArgs(input.arg, threshold, limit, args.KeyframesOnly)...)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"seconds": parseSceneTimes(data, limit)}, nil
 	case "media.extractSubtitle":
 		subtitleArgs, err := extractSubtitleArgs(input.arg, stream, args.Format)
 		if err != nil {
@@ -434,7 +493,7 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"base64": base64.StdEncoding.EncodeToString(data)}, nil
+		return dataReply(args.Raw, data, nil), nil
 	}
 	return nil, invalid("unknown host function %q", op)
 }
@@ -448,9 +507,75 @@ func probeArgs(input string, show ...string) []string {
 	return append(args, input)
 }
 
+// sceneChangeArgs prints the timestamps of the first limit frames whose
+// scene score exceeds threshold, measured on a 160-pixel-wide copy. With
+// keyframesOnly the decoder skips every non-key frame, which bounds the
+// work on long or high-resolution recordings.
+func sceneChangeArgs(input string, threshold float64, limit int, keyframesOnly bool) []string {
+	args := append([]string{}, baseToolArgs...)
+	if keyframesOnly {
+		args = append(args, "-skip_frame", "nokey")
+	}
+	args = append(args, "-threads", "1")
+	args = append(append(args, inputGuard...), "-i", input)
+	return append(args, "-an", "-sn", "-dn", "-map", "0:v:0",
+		"-vf", "scale=160:-2,select=gt(scene\\,"+strconv.FormatFloat(threshold, 'f', 4, 64)+"),metadata=print:file=-",
+		"-frames:v", strconv.Itoa(limit), "-f", "null", "-")
+}
+
+// parseSceneTimes reads pts_time values from ffmpeg's metadata=print output.
+func parseSceneTimes(data []byte, limit int) []float64 {
+	times := []float64{}
+	for _, line := range strings.Split(string(data), "\n") {
+		_, rest, ok := strings.Cut(line, "pts_time:")
+		if !ok {
+			continue
+		}
+		if fields := strings.Fields(rest); len(fields) > 0 {
+			if at, err := strconv.ParseFloat(fields[0], 64); err == nil && at >= 0 {
+				times = append(times, at)
+				if len(times) == limit {
+					break
+				}
+			}
+		}
+	}
+	return times
+}
+
+// fitFilter scales into maxWidth x maxHeight (0 = no limit), keeping the
+// aspect ratio; "" when neither is set.
+func fitFilter(maxWidth, maxHeight int) string {
+	switch {
+	case maxHeight > 0:
+		w, h := "iw", "min(ih,"+strconv.Itoa(maxHeight)+")"
+		if maxWidth > 0 {
+			w = "min(iw," + strconv.Itoa(maxWidth) + ")"
+		}
+		return "scale=w='" + w + "':h='" + h + "':force_original_aspect_ratio=decrease"
+	case maxWidth > 0:
+		return "scale=w='min(iw," + strconv.Itoa(maxWidth) + ")':h=-2"
+	}
+	return ""
+}
+
+// extractGridArgs assembles stream group 0 (a HEIF/AVIF tile grid) into
+// one JPEG.
+func extractGridArgs(input string, maxWidth, maxHeight int) []string {
+	args := append([]string{}, baseToolArgs...)
+	args = append(append(args, inputGuard...), "-i", input)
+	filter := fitFilter(maxWidth, maxHeight)
+	if filter == "" {
+		filter = "null"
+	}
+	args = append(args, "-filter_complex", "[0:g:0]"+filter+"[still]", "-map", "[still]", "-frames:v", "1")
+	return append(args, "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "-protocol_whitelist", "pipe", "pipe:1")
+}
+
 // extractImageArgs grabs one JPEG frame at seconds, or an attached picture
-// when stream >= 0.
-func extractImageArgs(input string, seconds float64, stream, maxWidth int) []string {
+// when stream >= 0. With maxHeight the frame fits inside maxWidth x
+// maxHeight (either may be 0 for no limit), keeping its aspect ratio.
+func extractImageArgs(input string, seconds float64, stream, maxWidth, maxHeight int) []string {
 	args := append([]string{}, baseToolArgs...)
 	if stream < 0 && seconds > 0 {
 		args = append(args, "-ss", formatSeconds(seconds))
@@ -462,8 +587,8 @@ func extractImageArgs(input string, seconds float64, stream, maxWidth int) []str
 		args = append(args, "-map", "0:v:0")
 	}
 	args = append(args, "-frames:v", "1", "-an", "-sn", "-dn")
-	if maxWidth > 0 {
-		args = append(args, "-vf", "scale=w='min(iw,"+strconv.Itoa(maxWidth)+")':h=-2")
+	if filter := fitFilter(maxWidth, maxHeight); filter != "" {
+		args = append(args, "-vf", filter)
 	}
 	return append(args, "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "-protocol_whitelist", "pipe", "pipe:1")
 }

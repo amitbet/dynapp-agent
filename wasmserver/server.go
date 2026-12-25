@@ -16,7 +16,8 @@
 // The DynApp agent runs the module with wazero, 128 MB of memory (app.json
 // server.memoryMB raises it to 1024) and a 10-second budget per call. Calls are serialized; package-level state
 // survives between calls until the runtime restarts. Do not start goroutines
-// that must outlive a call. Host APIs (DB, Blobs, Secrets, Net, Config, Log)
+// that must outlive a call (service mode, package wasmserver/service, runs
+// one long-lived instance with concurrent handlers instead). Host APIs (DB, Blobs, Secrets, Net, Config, Log)
 // need the matching server.permissions entry in app.json.
 package wasmserver
 
@@ -27,7 +28,11 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sort"
+
+	"github.com/amitbet/dynapp-agent/wasmserver/internal/rt"
 )
+
+func init() { rt.Dispatch, rt.DispatchKind = dispatch, dispatchKind }
 
 // Request is the HTTP request the agent passes to Handle. Binary bodies
 // (images, audio, octet-stream, non-UTF-8) arrive in BodyBase64.
@@ -151,6 +156,10 @@ type Response struct {
 	Blob      *BlobBody      `json:"blob,omitempty"`
 	Asset     *AssetBody     `json:"asset,omitempty"`
 	Transcode *TranscodeBody `json:"transcode,omitempty"`
+
+	// HeaderValues sends a header once per value (for example several
+	// Set-Cookie lines). It is merged with Headers on the wire.
+	HeaderValues map[string][]string `json:"-"`
 }
 
 // JSON returns a JSON response.
@@ -191,6 +200,11 @@ type Server struct {
 	// stop ticks until the next request or WebSocket event. Without Tick,
 	// the first tick pauses.
 	Tick func(ctx *TickContext) (pause bool, err error)
+	// OnFsChange receives coalesced changes under the server.files roots
+	// when app.json sets "watch": true (agent capability fs.watch), one
+	// batch per call, serialized with other calls. Service-mode servers
+	// use FS.Watch instead.
+	OnFsChange func(ctx *FsChangeContext) error
 }
 
 // Assistant describes the MCP tools a coding agent may use.
@@ -303,6 +317,10 @@ func failure(err *wireError) []byte {
 }
 
 func run(kind string, input json.RawMessage) (any, error) {
+	if handler := rt.Handler(kind); handler != nil {
+		result, err := handler(input)
+		return json.RawMessage(result), err
+	}
 	server := registered
 	if server == nil {
 		return nil, &Error{Code: "NoServer", Message: "wasmserver.Serve was not called (call it from init)"}
@@ -338,7 +356,7 @@ func run(kind string, input json.RawMessage) (any, error) {
 		if response == nil {
 			return nil, &Error{Code: "NoResponse", Message: "Handle returned no response"}
 		}
-		return response, nil
+		return wireResponse(response), nil
 	case "ws":
 		if server.WebSocket == nil {
 			return nil, &Error{Code: "NoHandler", Message: "Server.WebSocket is nil"}
@@ -365,6 +383,9 @@ func run(kind string, input json.RawMessage) (any, error) {
 		}
 		if args.Name == "onTick" {
 			return tick(server, input)
+		}
+		if args.Name == "onFsChange" {
+			return nil, fsChange(server, input)
 		}
 		var hook func(*HookContext) error
 		switch args.Name {
@@ -505,4 +526,17 @@ func tick(server *Server, input json.RawMessage) (any, error) {
 
 func marshalCall(kind string, input any) ([]byte, error) {
 	return json.Marshal(map[string]any{"kind": kind, "input": input})
+}
+
+func fsChange(server *Server, input json.RawMessage) error {
+	if server.OnFsChange == nil {
+		return nil
+	}
+	var args struct {
+		Ctx FsChangeContext `json:"ctx"`
+	}
+	if err := json.Unmarshal(input, &args); err != nil {
+		return &Error{Code: "Internal", Message: "invalid onFsChange input: " + err.Error()}
+	}
+	return server.OnFsChange(&args.Ctx)
 }

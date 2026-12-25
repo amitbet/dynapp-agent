@@ -21,8 +21,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/tetratelabs/wazero"
-
 	"github.com/amitbet/dynapp-agent/serverkit"
 	"github.com/amitbet/dynapp-agent/shellagent/hosted/assistant"
 )
@@ -216,9 +214,10 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 	if err != nil {
 		return err
 	}
-	host := &hostAPI{spec: pkg.Server, dataDir: dataDir, log: s.log, config: s.config, scanner: s.m.scanner(), client: s.m.opts.NetClient}
+	host := &hostAPI{spec: pkg.Server, dataDir: dataDir, log: s.log, config: s.config, scanner: s.m.scanner(), client: s.m.opts.NetClient,
+		codeCacheDir: s.m.codeCache}
 	if pkg.Server.Runtime == RuntimeWasm {
-		host.wasmCache = wazero.NewCompilationCache()
+		host.wasmCache = newCompilationCache(s.m.codeCache, s.m.opts.Logf)
 	}
 	host.work.ctx, host.work.cancel = context.WithCancel(context.Background())
 	if len(pkg.Server.Assets) > 0 {
@@ -239,6 +238,7 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 		host.close()
 		return err
 	}
+	s.watchService(sb)
 	s.mu.Lock()
 	s.kit, s.host, s.sandbox = kit, host, sb
 	if record.InstanceID != kit.InstanceID() {
@@ -292,6 +292,7 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 		host.work.wg.Add(1)
 		go host.ticks(s)
 	}
+	host.startWatching(s)
 	s.log.Addf("info", "running on 127.0.0.1:%d (instance %s)", record.Port, kit.InstanceID())
 	s.m.logf("hosted server %s running on 127.0.0.1:%d", s.storeID, record.Port)
 	if s.m.opts.OnRunning != nil {
@@ -557,6 +558,14 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 		return raw, err
 	}
 	s.log.Add("error", err.Error())
+	s.recoverRuntime(sb, pkg, err)
+	return nil, err
+}
+
+// recoverRuntime rebuilds sb after it failed with err (status
+// restarting), or stops the server as crashed after crashLimit failures
+// in crashWindow.
+func (s *server) recoverRuntime(sb sandbox, pkg *Package, err error) {
 	s.mu.Lock()
 	now := time.Now()
 	recent := s.failures[:0]
@@ -573,12 +582,12 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 	}
 	s.mu.Unlock()
 	if !current {
-		return nil, err
+		return
 	}
 	if looping {
 		s.log.Addf("error", "%d failures within %v; stopped until restarted", crashLimit, crashWindow)
 		go s.stop(StatusCrashed, "crash loop: "+err.Error())
-		return nil, err
+		return
 	}
 	// Transcodes and WebSocket connections belonged to the runtime that
 	// failed; the new one knows nothing about them.
@@ -587,13 +596,15 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 			host.media.reset()
 		}
 		host.ws.closeConns()
+		// Database handles, cursors and transactions too.
+		host.resetDatabases()
 		// The fresh runtime has not asked to pause.
 		defer host.wakeTicks()
 	}
 	if restartErr := s.bootSandbox(pkg, false); restartErr != nil {
 		s.log.Add("error", "restart failed: "+restartErr.Error())
 		go s.stop(StatusCrashed, restartErr.Error())
-		return nil, err
+		return
 	}
 	s.mu.Lock()
 	if s.sandbox == sb && s.status == StatusRestarting {
@@ -601,7 +612,6 @@ func (s *server) call(kind string, input any) (json.RawMessage, error) {
 	}
 	s.mu.Unlock()
 	s.log.Add("info", "runtime restarted")
-	return nil, err
 }
 
 // timedCall runs one sandbox call and logs it when it reaches
@@ -863,7 +873,7 @@ func (s *server) serveCallWith(w http.ResponseWriter, r *http.Request, identity 
 			}
 			s.log.Addf("error", "%s %s failed (%s): %s", r.Method, r.URL.Path, requestID, detail)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error", "requestId": requestID})
-		case errors.Is(err, ErrCallTimeout):
+		case errors.Is(err, ErrCallTimeout), serviceTimedOut(err):
 			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": "the server took too long", "requestId": requestID})
 		case errors.Is(err, errSandboxStopped):
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the server is restarting", "requestId": requestID})

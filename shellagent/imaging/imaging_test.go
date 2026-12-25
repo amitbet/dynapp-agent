@@ -271,3 +271,56 @@ func TestGoMemoryBudget(t *testing.T) {
 		t.Fatalf("over budget: %v", err)
 	}
 }
+
+func TestResizeCropAndFill(t *testing.T) {
+	// 200x100: left half red, right half blue.
+	src := image.NewNRGBA(image.Rect(0, 0, 200, 100))
+	for y := 0; y < 100; y++ {
+		for x := 0; x < 200; x++ {
+			c := color.NRGBA{255, 0, 0, 255}
+			if x >= 100 {
+				c = color.NRGBA{0, 0, 255, 255}
+			}
+			src.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, src)
+	decode := func(r *Result) image.Image {
+		img, _, err := image.Decode(bytes.NewReader(r.Data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	// Crop the blue half and fill 40x40.
+	r, err := Resize(context.Background(), buf.Bytes(), Options{Crop: &image.Rectangle{Min: image.Pt(120, 10), Max: image.Pt(190, 90)}, MaxWidth: 40, MaxHeight: 40, Fill: true, Format: "png"})
+	if err != nil || r.Width != 40 || r.Height != 40 {
+		t.Fatalf("crop+fill: %v %+v", err, r)
+	}
+	if _, _, b, _ := decode(r).At(20, 20).RGBA(); b < 0xf000 {
+		t.Fatalf("crop+fill is not blue")
+	}
+	// Fill alone keeps the center: 200x100 to 50x50 covers x 50..150.
+	r, err = Resize(context.Background(), buf.Bytes(), Options{MaxWidth: 50, MaxHeight: 50, Fill: true, Format: "png"})
+	if err != nil || r.Width != 50 || r.Height != 50 {
+		t.Fatalf("fill: %v %+v", err, r)
+	}
+	img := decode(r)
+	if red, _, _, _ := img.At(5, 25).RGBA(); red < 0xf000 {
+		t.Fatal("left of the center should be red")
+	}
+	if _, _, b, _ := img.At(45, 25).RGBA(); b < 0xf000 {
+		t.Fatal("right of the center should be blue")
+	}
+	// Crop clipped to the image; fully outside is invalid.
+	if r, err = Resize(context.Background(), buf.Bytes(), Options{Crop: &image.Rectangle{Min: image.Pt(150, 50), Max: image.Pt(400, 400)}, Format: "png"}); err != nil || r.Width != 50 || r.Height != 50 {
+		t.Fatalf("clipped crop: %v %+v", err, r)
+	}
+	if _, err = Resize(context.Background(), buf.Bytes(), Options{Crop: &image.Rectangle{Min: image.Pt(300, 0), Max: image.Pt(400, 10)}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("outside crop: %v", err)
+	}
+	if _, err = Resize(context.Background(), buf.Bytes(), Options{Fill: true, MaxWidth: 10}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("fill without height: %v", err)
+	}
+}

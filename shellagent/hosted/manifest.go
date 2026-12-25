@@ -29,6 +29,9 @@ const (
 	PermFiles = "server.files"
 	// PermMedia runs host ffprobe/ffmpeg on files under server.files roots.
 	PermMedia = "server.media"
+	// PermDisk is a private, quota-limited read-write folder mounted at
+	// /data in Wasm guests (disk.v1, wasi_write.go).
+	PermDisk = "server.disk"
 )
 
 const (
@@ -56,11 +59,20 @@ type Permission struct {
 	QuotaMB    int      `json:"quotaMB,omitempty"`
 	Providers  []string `json:"providers,omitempty"`
 	Connect    []string `json:"connect,omitempty"`
+	// ConfigKeys (server.net) name owner-set string config entries whose
+	// URLs are extra allowed destinations (net.ownerOrigins).
+	ConfigKeys []string `json:"configKeys,omitempty"`
 	// ConfigKey (server.files) names the `paths` config entry that lists
 	// the owner-approved folders.
 	ConfigKey string `json:"configKey,omitempty"`
+	// Watch (server.files) reports changes under the roots (fs.watch).
+	Watch bool `json:"watch,omitempty"`
+	// Write (server.files) mounts the roots read-write in Wasm guests.
+	Write bool `json:"write,omitempty"`
 	// Transcode (server.media) also allows transcode responses.
 	Transcode bool `json:"transcode,omitempty"`
+	// Databases (server.store) names extra SQLite databases (db.v2).
+	Databases []string `json:"databases,omitempty"`
 }
 
 // ConfigField is one entry of server.config.
@@ -98,6 +110,9 @@ type Spec struct {
 	Tick *TickSpec `json:"tick,omitempty"`
 	// MemoryMB is server.memoryMB (0 = the 128 MB default).
 	MemoryMB int `json:"memoryMB,omitempty"`
+	// Service is server.service: one long-running Wasm instance handles
+	// every call concurrently (service_manifest.go).
+	Service bool `json:"service,omitempty"`
 }
 
 // Has reports whether the server declares permission.
@@ -289,6 +304,9 @@ func ParseSpec(block any) (*Spec, error) {
 			spec.Config = append(spec.Config, field)
 		}
 	}
+	if err := spec.validateNetConfigKeys(); err != nil {
+		return nil, err
+	}
 	if spec.Has(PermSubmit) && !spec.Has(PermAgent) {
 		return nil, errors.New("server.agent.submit requires server.agent")
 	}
@@ -299,6 +317,9 @@ func ParseSpec(block any) (*Spec, error) {
 		return nil, err
 	}
 	if err := spec.requirements(raw); err != nil {
+		return nil, err
+	}
+	if err := spec.parseService(raw); err != nil {
 		return nil, err
 	}
 	return spec, nil
@@ -330,7 +351,7 @@ func parsePermission(item any) (Permission, error) {
 	}
 	p := Permission{Permission: strings.TrimSpace(stringOf(object["permission"])), Reason: strings.TrimSpace(stringOf(object["reason"]))}
 	switch p.Permission {
-	case PermStore, PermBlobs, PermSecrets, PermAgent, PermNet, PermJobs, PermSubmit, PermHTTP, PermFiles, PermMedia:
+	case PermStore, PermBlobs, PermSecrets, PermAgent, PermNet, PermJobs, PermSubmit, PermHTTP, PermFiles, PermMedia, PermDisk:
 	default:
 		return Permission{}, fmt.Errorf("server.permissions has an unknown permission %q", p.Permission)
 	}
@@ -342,12 +363,12 @@ func parsePermission(item any) (Permission, error) {
 	}
 	if value, present := object["quotaMB"]; present && value != nil {
 		quota, ok := wholeNumber(value)
-		if p.Permission != PermBlobs || !ok || quota < 1 || quota > 65536 {
-			return Permission{}, errors.New("quotaMB is allowed only on server.blobs and must be 1 to 65536")
+		if p.Permission != PermBlobs && p.Permission != PermDisk || !ok || quota < 1 || quota > 65536 {
+			return Permission{}, errors.New("quotaMB is allowed only on server.blobs and server.disk and must be 1 to 65536")
 		}
 		p.QuotaMB = int(quota)
 	}
-	if p.Permission == PermBlobs && p.QuotaMB == 0 {
+	if (p.Permission == PermBlobs || p.Permission == PermDisk) && p.QuotaMB == 0 {
 		p.QuotaMB = defaultBlobQuotaMB
 	}
 	if value, present := object["providers"]; present && value != nil || p.Permission == PermAgent {
@@ -370,18 +391,8 @@ func parsePermission(item any) (Permission, error) {
 			}
 		}
 	}
-	if value, present := object["connect"]; present && value != nil || p.Permission == PermNet {
-		if p.Permission != PermNet {
-			return Permission{}, errors.New("connect is allowed only on server.net")
-		}
-		entries := connect.Entries(value)
-		if len(entries) == 0 || len(entries) > 32 {
-			return Permission{}, errors.New("server.net must list 1 to 32 https connect entries")
-		}
-		if _, err := connect.Patterns(entries, "https"); err != nil {
-			return Permission{}, fmt.Errorf("server.net connect: %v", err)
-		}
-		p.Connect = entries
+	if err := parseNetPermission(object, &p); err != nil {
+		return Permission{}, err
 	}
 	if value, present := object["configKey"]; present && value != nil || p.Permission == PermFiles {
 		key, _ := value.(string)
@@ -393,12 +404,25 @@ func parsePermission(item any) (Permission, error) {
 		}
 		p.ConfigKey = key
 	}
+	if value, present := object["watch"]; present && value != nil {
+		if p.Watch, ok = value.(bool); !ok || p.Permission != PermFiles {
+			return Permission{}, errors.New("watch is allowed only on server.files and must be true or false")
+		}
+	}
+	if value, present := object["write"]; present && value != nil {
+		if p.Write, ok = value.(bool); !ok || p.Permission != PermFiles {
+			return Permission{}, errors.New("write is allowed only on server.files and must be true or false")
+		}
+	}
 	if value, present := object["transcode"]; present && value != nil {
 		flag, ok := value.(bool)
 		if p.Permission != PermMedia || !ok {
 			return Permission{}, errors.New("transcode is allowed only on server.media and must be true or false")
 		}
 		p.Transcode = flag
+	}
+	if err := p.parseDatabases(object); err != nil {
+		return Permission{}, err
 	}
 	return p, nil
 }
@@ -577,9 +601,17 @@ func (s *Spec) covers(next *Spec) bool {
 				return false
 			}
 		}
-		if p.Transcode && !old.Transcode || p.ConfigKey != old.ConfigKey {
+		if !coversNetConfigKeys(old, &p) {
 			return false
 		}
+		if p.Transcode && !old.Transcode || p.Watch && !old.Watch || p.Write && !old.Write || p.ConfigKey != old.ConfigKey {
+			return false
+		}
+		for _, v := range p.Databases {
+			if !slices.Contains(old.Databases, v) {
+				return false
+			}
+		}
 	}
-	return s.coversPublic(next) && s.coversRealtime(next)
+	return s.coversPublic(next) && s.coversRealtime(next) && s.coversService(next)
 }
