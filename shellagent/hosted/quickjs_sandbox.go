@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -267,6 +268,9 @@ func (sb *jsSandbox) startLocked() (err error) {
 		sb.watch.pause()
 		reply := sb.host.dispatch(sb.callCtx, op, payload)
 		sb.watch.resume()
+		if strings.HasPrefix(reply, "\x00") { // "raw": true is for Wasm guests
+			reply = encodeReply(nil, invalid("raw replies are not available to JavaScript"))
+		}
 		return this.Context().NewString(reply), nil
 	})
 	sb.watch.start(sb.budget, sb.wallLimit)

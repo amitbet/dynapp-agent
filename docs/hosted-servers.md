@@ -289,6 +289,14 @@ the file's size (`u64`, little-endian) and the bytes, which saves the guest a
 slow JSON and base64 decode. Errors stay JSON.
 `db.query` and `db.next` take `raw: true` too and reply with
 [binary rows](contract-db-v2.md#binary-rows-raw).
+With `raw: true`, `blobs.get`, `blobs.read`, `image.resize`,
+`media.extractImage` and `media.extractSubtitle` reply with a zero byte, a
+`u32` length, that much JSON (the reply's fields without `base64`) and the
+bytes (capability `calls.data`). A missing blob is still JSON `null`.
+`blobs.put` takes its arguments in the same form: a zero byte, a `u32` length,
+`{key, mime?}` and the bytes. The Go SDK does all of this itself: 5 MiB from
+`Blobs.Get` takes 4 ms instead of 450 on an M1 Pro. JavaScript servers cannot
+ask for raw replies.
 Secret spans are UTF-16 code-unit offsets in both runtimes.
 
 ### Native operations (`native.v1`)

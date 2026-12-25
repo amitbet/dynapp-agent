@@ -3,6 +3,7 @@ package wasmserver
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -94,9 +95,9 @@ type BlobInfo struct {
 
 // Blob is a stored blob.
 type Blob struct {
-	Data []byte
-	Mime string
-	Size int64
+	Data []byte `json:"-"`
+	Mime string `json:"mime"`
+	Size int64  `json:"size"`
 }
 
 // BlobUsage is the storage used and the quota, in bytes.
@@ -114,8 +115,22 @@ var Blobs blobsAPI
 // Put stores data under key.
 func (blobsAPI) Put(key string, data []byte, mime string) (BlobInfo, error) {
 	var info BlobInfo
-	err := Call("blobs.put", map[string]string{"key": key, "base64": base64.StdEncoding.EncodeToString(data), "mime": mime}, &info)
-	return info, err
+	if !hosted() { // tests' hosts take JSON
+		err := Call("blobs.put", map[string]string{"key": key, "base64": base64.StdEncoding.EncodeToString(data), "mime": mime}, &info)
+		return info, err
+	}
+	// A zero byte, the length of the JSON arguments, those and the data.
+	head, err := json.Marshal(map[string]string{"key": key, "mime": mime})
+	if err != nil {
+		return info, &Error{Code: "InvalidArgument", Message: err.Error()}
+	}
+	args := make([]byte, 1, 5+len(head)+len(data))
+	args = binary.LittleEndian.AppendUint32(args, uint32(len(head)))
+	result, err := CallRaw("blobs.put", append(append(args, head...), data...))
+	if err != nil {
+		return info, err
+	}
+	return info, json.Unmarshal(result, &info)
 }
 
 // GetBase64 returns the host's encoded data for use in Response.BodyBase64.
@@ -157,19 +172,13 @@ func (blobsAPI) GetBase64(key string) (*string, error) {
 
 // Get returns the blob, or nil when there is none.
 func (blobsAPI) Get(key string) (*Blob, error) {
-	var stored *struct {
-		Base64 string `json:"base64"`
-		Mime   string `json:"mime"`
-		Size   int64  `json:"size"`
-	}
-	if err := Call("blobs.get", map[string]string{"key": key}, &stored); err != nil || stored == nil {
+	stored := &Blob{}
+	data, found, err := callData("blobs.get", map[string]any{"key": key}, stored)
+	if err != nil || !found {
 		return nil, err
 	}
-	data, err := base64.StdEncoding.DecodeString(stored.Base64)
-	if err != nil {
-		return nil, &Error{Code: "Internal", Message: "invalid blob data"}
-	}
-	return &Blob{Data: data, Mime: stored.Mime, Size: stored.Size}, nil
+	stored.Data = data
+	return stored, nil
 }
 
 // Delete removes the blob; a missing blob is not an error.
@@ -327,12 +336,11 @@ func (netAPI) DownloadStatus() (DownloadStatus, error) {
 
 // Read returns a byte range (up to 1 MiB) and the full blob size.
 func (blobsAPI) Read(key string, offset int64, length int) ([]byte, int64, error) {
-	var result struct {
-		Data []byte `json:"base64"`
-		Size int64
+	var info struct {
+		Size int64 `json:"size"`
 	}
-	err := Call("blobs.read", map[string]any{"key": key, "offset": offset, "length": length}, &result)
-	return result.Data, result.Size, err
+	data, _, err := callData("blobs.read", map[string]any{"key": key, "offset": offset, "length": length}, &info)
+	return data, info.Size, err
 }
 
 type ZipBatch struct {

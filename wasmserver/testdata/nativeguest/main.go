@@ -15,6 +15,15 @@ func init() {
 				badPointer(req.Query["fn"])
 				return wasmserver.Text(200, "survived"), nil
 			}
+			switch req.Path {
+			case "/blobs":
+				if err := checkBlobs(); err != nil {
+					return nil, err
+				}
+				return wasmserver.Text(200, "same"), nil
+			case "/blob-times":
+				return wasmserver.Text(200, timeBlobs()), nil
+			}
 			if err := nativecheck.Run(); err != nil {
 				return nil, err
 			}

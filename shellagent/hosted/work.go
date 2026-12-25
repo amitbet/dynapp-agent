@@ -94,6 +94,7 @@ type workArgs struct {
 	MaxBytes int64
 	Offset   int64
 	Length   int
+	Raw      bool // blobs.read: the bytes (dataReply)
 }
 
 func (h *hostAPI) workOp(op string, payload json.RawMessage) (any, error) {
@@ -183,7 +184,7 @@ func (h *hostAPI) workOp(op string, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"base64": data, "size": fi.Size()}, nil
+	return dataReply(a.Raw, data, map[string]any{"size": fi.Size()}), nil
 }
 
 func (h *hostAPI) download(a workArgs) (int64, error) {

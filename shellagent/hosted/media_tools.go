@@ -4,7 +4,6 @@ import (
 	"github.com/amitbet/dynapp-agent/shellagent/proc"
 
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -383,6 +382,8 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		// media.extractImage: a still image (HEIF/AVIF) whose tile grid
 		// should be assembled.
 		Still bool `json:"still"`
+		// Raw asks extractImage and extractSubtitle for the bytes (dataReply).
+		Raw bool `json:"raw"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -463,7 +464,7 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		if len(data) == 0 {
 			return nil, &hostError{Code: "MediaError", Message: "no image at that position"}
 		}
-		return map[string]any{"base64": base64.StdEncoding.EncodeToString(data)}, nil
+		return dataReply(args.Raw, data, nil), nil
 	case "media.sceneChanges":
 		threshold := 0.35
 		if args.Threshold != "" {
@@ -492,7 +493,7 @@ func (h *hostAPI) mediaOp(ctx context.Context, op string, payload json.RawMessag
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"base64": base64.StdEncoding.EncodeToString(data)}, nil
+		return dataReply(args.Raw, data, nil), nil
 	}
 	return nil, invalid("unknown host function %q", op)
 }

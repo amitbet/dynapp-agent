@@ -6,10 +6,12 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -127,6 +129,41 @@ func (h *hostAPI) dispatch(ctx context.Context, op, payload string) (reply strin
 // give one only to callers that asked for it.
 type binaryReply []byte
 
+// dataReply is a result that carries bytes: base64 beside its fields, or
+// with raw (for Wasm guests, which decode base64 and JSON slowly) a
+// binaryReply of a u32 length, the fields as JSON and the bytes.
+func dataReply(raw bool, data []byte, fields map[string]any) any {
+	if raw {
+		return binaryReply(packData(fields, data))
+	}
+	reply := map[string]any{"base64": base64.StdEncoding.EncodeToString(data)}
+	maps.Copy(reply, fields)
+	return reply
+}
+
+func packData(fields map[string]any, data []byte) []byte {
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	head, _ := json.Marshal(fields)
+	packed := make([]byte, 0, 4+len(head)+len(data))
+	packed = binary.LittleEndian.AppendUint32(packed, uint32(len(head)))
+	return append(append(packed, head...), data...)
+}
+
+// cutArgData splits binary arguments: a zero byte, a u32 length, the
+// arguments as JSON and the bytes. ok is false for plain JSON arguments.
+func cutArgData(payload []byte) (args json.RawMessage, data []byte, ok bool, err error) {
+	if len(payload) == 0 || payload[0] != 0 {
+		return payload, nil, false, nil
+	}
+	if len(payload) < 5 || uint64(binary.LittleEndian.Uint32(payload[1:])) > uint64(len(payload)-5) {
+		return nil, nil, false, invalid("invalid binary arguments")
+	}
+	end := 5 + int(binary.LittleEndian.Uint32(payload[1:]))
+	return payload[5:end], payload[end:], true, nil
+}
+
 func encodeReply(result any, err error) string {
 	if data, ok := result.(binaryReply); ok && err == nil {
 		return "\x00" + string(data)
@@ -196,15 +233,31 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 			Key    string `json:"key"`
 			Base64 string `json:"base64"`
 			Mime   string `json:"mime"`
+			// Raw asks blobs.get for the bytes (dataReply).
+			Raw bool `json:"raw"`
+		}
+		var data []byte
+		binaryArgs := false
+		if op == "blobs.put" {
+			var err error
+			if payload, data, binaryArgs, err = cutArgData(payload); err != nil {
+				return nil, err
+			}
 		}
 		if err := decodeArgs(payload, &args); err != nil {
 			return nil, err
 		}
 		switch op {
 		case "blobs.put":
-			return h.blobPut(args.Key, args.Base64, args.Mime)
+			if !binaryArgs {
+				var err error
+				if data, err = decodeBlob(args.Base64); err != nil {
+					return nil, err
+				}
+			}
+			return h.blobPut(args.Key, data, args.Mime)
 		case "blobs.get":
-			return h.blobGet(args.Key)
+			return h.blobGet(args.Key, args.Raw)
 		case "blobs.delete":
 			return h.blobDelete(args.Key)
 		}
@@ -370,16 +423,20 @@ func (h *hostAPI) usageLocked() int64 {
 	return total
 }
 
-func (h *hostAPI) blobPut(key, encoded, mime string) (any, error) {
-	dataPath, metaPath, err := h.blobPaths(key)
-	if err != nil {
-		return nil, err
-	}
+func decodeBlob(encoded string) ([]byte, error) {
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		if data, err = base64.RawStdEncoding.DecodeString(encoded); err != nil {
 			return nil, invalid("blob data must be base64")
 		}
+	}
+	return data, nil
+}
+
+func (h *hostAPI) blobPut(key string, data []byte, mime string) (any, error) {
+	dataPath, metaPath, err := h.blobPaths(key)
+	if err != nil {
+		return nil, err
 	}
 	if len(data) > maxBlobBytes {
 		return nil, invalid("a blob may be at most %d bytes", maxBlobBytes)
@@ -413,7 +470,7 @@ func (h *hostAPI) blobPut(key, encoded, mime string) (any, error) {
 	return map[string]any{"key": key, "size": len(data)}, nil
 }
 
-func (h *hostAPI) blobGet(key string) (any, error) {
+func (h *hostAPI) blobGet(key string, raw bool) (any, error) {
 	dataPath, metaPath, err := h.blobPaths(key)
 	if err != nil {
 		return nil, err
@@ -439,7 +496,7 @@ func (h *hostAPI) blobGet(key string) (any, error) {
 			mime = meta.Mime
 		}
 	}
-	return map[string]any{"base64": base64.StdEncoding.EncodeToString(data), "mime": mime, "size": len(data)}, nil
+	return dataReply(raw, data, map[string]any{"mime": mime, "size": len(data)}), nil
 }
 
 func (h *hostAPI) blobDelete(key string) (any, error) {

@@ -248,13 +248,8 @@ func (mediaAPI) Probe(path string) ([]byte, error) {
 // ExtractImage grabs a JPEG frame at atSeconds (or an attached picture when
 // stream >= 0), scaled to maxWidth.
 func (mediaAPI) ExtractImage(path string, atSeconds float64, stream int, maxWidth int) ([]byte, error) {
-	var out struct {
-		Base64 string `json:"base64"`
-	}
-	if err := Call("media.extractImage", map[string]any{"path": path, "atSeconds": atSeconds, "stream": stream, "maxWidth": maxWidth}, &out); err != nil {
-		return nil, err
-	}
-	return decodeB64(out.Base64)
+	data, _, err := callData("media.extractImage", map[string]any{"path": path, "atSeconds": atSeconds, "stream": stream, "maxWidth": maxWidth}, nil)
+	return data, err
 }
 
 // ExtractOptions selects the frame Media.Extract returns.
@@ -276,17 +271,12 @@ type ExtractOptions struct {
 // Extract returns one JPEG frame as ExtractOptions describe. Use Stream -1
 // for the first video stream.
 func (mediaAPI) Extract(path string, options ExtractOptions) ([]byte, error) {
-	var out struct {
-		Base64 string `json:"base64"`
-	}
 	args := map[string]any{"path": path, "stream": options.Stream, "maxWidth": options.MaxWidth, "maxHeight": options.MaxHeight, "still": options.Still}
 	if options.AtSeconds > 0 {
 		args["atSeconds"] = options.AtSeconds
 	}
-	if err := Call("media.extractImage", args, &out); err != nil {
-		return nil, err
-	}
-	return decodeB64(out.Base64)
+	data, _, err := callData("media.extractImage", args, nil)
+	return data, err
 }
 
 // ConvertOptions is a media.convert request: TranscodeBody's encoder
@@ -351,13 +341,8 @@ func (mediaAPI) SceneChanges(path string, options SceneOptions) ([]float64, erro
 // ExtractSubtitle converts a subtitle stream (or an external subtitle file
 // when stream < 0) to format "vtt", "srt" or "ass".
 func (mediaAPI) ExtractSubtitle(path string, stream int, format string) ([]byte, error) {
-	var out struct {
-		Base64 string `json:"base64"`
-	}
-	if err := Call("media.extractSubtitle", map[string]any{"path": path, "stream": stream, "format": format}, &out); err != nil {
-		return nil, err
-	}
-	return decodeB64(out.Base64)
+	data, _, err := callData("media.extractSubtitle", map[string]any{"path": path, "stream": stream, "format": format}, nil)
+	return data, err
 }
 
 // StopTranscode ends a host transcode job.
@@ -389,20 +374,7 @@ var Image imageAPI
 // Resize scales to fit within maxWidth x maxHeight (0 = unbounded) and
 // encodes format "jpeg", "png" or "webp" (webp may fall back to jpeg).
 func (imageAPI) Resize(src ImageSource, maxWidth, maxHeight, quality int, format string) (*ImageResult, error) {
-	var out struct {
-		Base64 string `json:"base64"`
-		Width  int    `json:"width"`
-		Height int    `json:"height"`
-		Mime   string `json:"mime"`
-	}
-	if err := Call("image.resize", map[string]any{"source": src, "maxWidth": maxWidth, "maxHeight": maxHeight, "quality": quality, "format": format}, &out); err != nil {
-		return nil, err
-	}
-	data, err := decodeB64(out.Base64)
-	if err != nil {
-		return nil, err
-	}
-	return &ImageResult{Data: data, Width: out.Width, Height: out.Height, Mime: out.Mime}, nil
+	return Image.ResizeWith(src, ResizeOptions{MaxWidth: maxWidth, MaxHeight: maxHeight, Quality: quality, Format: format})
 }
 
 // ResizeOptions is Image.ResizeWith's request. Zero bounds are unbounded;
@@ -432,12 +404,6 @@ type CropRect struct {
 
 // ResizeWith is Resize with cropping and fill.
 func (imageAPI) ResizeWith(src ImageSource, options ResizeOptions) (*ImageResult, error) {
-	var out struct {
-		Base64 string `json:"base64"`
-		Width  int    `json:"width"`
-		Height int    `json:"height"`
-		Mime   string `json:"mime"`
-	}
 	args := map[string]any{"source": src, "maxWidth": options.MaxWidth, "maxHeight": options.MaxHeight, "quality": options.Quality, "format": options.Format}
 	if options.Crop != nil {
 		args["crop"] = options.Crop
@@ -445,10 +411,12 @@ func (imageAPI) ResizeWith(src ImageSource, options ResizeOptions) (*ImageResult
 	if options.Fill {
 		args["fill"] = true
 	}
-	if err := Call("image.resize", args, &out); err != nil {
-		return nil, err
+	var out struct {
+		Width  int    `json:"width"`
+		Height int    `json:"height"`
+		Mime   string `json:"mime"`
 	}
-	data, err := decodeB64(out.Base64)
+	data, _, err := callData("image.resize", args, &out)
 	if err != nil {
 		return nil, err
 	}

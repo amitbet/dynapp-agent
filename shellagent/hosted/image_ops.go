@@ -100,6 +100,8 @@ func (h *hostAPI) imageOp(ctx context.Context, op string, payload json.RawMessag
 			Height int `json:"height"`
 		} `json:"crop"`
 		Fill bool `json:"fill"`
+		// Raw asks image.resize for the bytes (dataReply).
+		Raw bool `json:"raw"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
@@ -144,7 +146,7 @@ func (h *hostAPI) imageOp(ctx context.Context, op string, payload json.RawMessag
 	if len(result.Data) > maxImageOutput {
 		return nil, invalid("the result is larger than %d MiB", maxImageOutput>>20)
 	}
-	return map[string]any{"base64": base64.StdEncoding.EncodeToString(result.Data), "width": result.Width, "height": result.Height, "mime": result.Mime}, nil
+	return dataReply(args.Raw, result.Data, map[string]any{"width": result.Width, "height": result.Height, "mime": result.Mime}), nil
 }
 
 func imageError(err error) error {
