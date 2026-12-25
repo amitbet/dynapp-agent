@@ -228,18 +228,30 @@ final class PageSocket {
 final class HostWebView: WKWebView {
   var onFileDrop: (([String], CGPoint) -> Void)?
   var overlayTitlebar = false
+  private var lastInput: TimeInterval = -.infinity
+
+  func consumeFullscreenGesture() -> Bool {
+    defer { lastInput = -.infinity }
+    return ProcessInfo.processInfo.systemUptime - lastInput < 2
+  }
+
+  override func keyDown(with event: NSEvent) {
+    if !event.isARepeat { lastInput = ProcessInfo.processInfo.systemUptime }
+    super.keyDown(with: event)
+  }
 
   override func mouseDown(with event: NSEvent) {
     let point = convert(event.locationInWindow, from: nil)
     let top = isFlipped ? point.y : bounds.height - point.y
     // Controls occupy the trailing area. Dragging and double-clicking the
     // leading title area use the original NSEvent, preserving native behavior.
-    if overlayTitlebar && !(window?.styleMask.contains(.fullScreen) ?? false)
+    if overlayTitlebar && !isInFullScreenMode && !(window?.styleMask.contains(.fullScreen) ?? false)
       && top < 36 && point.x > 84 && point.x < bounds.width - 360 {
       if event.clickCount == 2 { window?.performZoom(nil) }
       else { window?.performDrag(with: event) }
       return
     }
+    lastInput = ProcessInfo.processInfo.systemUptime
     super.mouseDown(with: event)
   }
 
@@ -264,7 +276,7 @@ final class HostWebView: WKWebView {
 
 // MARK: - Host controller
 
-final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate,
+final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKNavigationDelegate,
   WKUIDelegate, WKDownloadDelegate, NSWindowDelegate
 {
   let settings: HostSettings
@@ -272,6 +284,47 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
   var webView: HostWebView!
   var fullscreenObservation: NSKeyValueObservation?
   private var nativeFullscreen = false
+  // WebKit Spaces still reveal the local menu on hover even when the
+  // application's presentation flags say otherwise. AppKit view fullscreen
+  // uses a borderless window on the current screen and restores the view.
+  func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                             replyHandler: @escaping (Any?, String?) -> Void) {
+    guard message.name == "dynappFullscreen", message.frameInfo.isMainFrame,
+      message.webView === webView, originKey(message.frameInfo.securityOrigin) == originKey(settings.origin),
+      let enter = message.body as? Bool else { return replyHandler(nil, "Invalid fullscreen request") }
+    if !enter {
+      resetFullscreenNavigation()
+      return replyHandler(true, nil)
+    }
+    guard !nativeFullscreen, webView.fullscreenState == .notInFullscreen,
+      window.isKeyWindow, webView.window === window, let screen = window.screen,
+      webView.consumeFullscreenGesture() else { return replyHandler(nil, "Fullscreen requires user input") }
+    let flags: NSApplication.PresentationOptions = [.hideMenuBar, .hideDock]
+    guard webView.enterFullScreenMode(screen, withOptions: [
+      .fullScreenModeAllScreens: false, .fullScreenModeWindowLevel: NSWindow.Level.normal.rawValue,
+      .fullScreenModeApplicationPresentationOptions: flags.rawValue
+    ]) else { return replyHandler(nil, "Could not enter fullscreen") }
+    webView.window?.makeFirstResponder(webView)
+    window.orderOut(nil)
+    replyHandler(true, nil)
+  }
+
+  private func resetFullscreenNavigation() {
+    guard let webView, webView.isInFullScreenMode else { return }
+    webView.exitFullScreenMode(options: nil)
+    window.makeKeyAndOrderFront(nil)
+    window.makeFirstResponder(webView)
+  }
+
+  @objc func toggleHostFullscreen(_ sender: Any?) {
+    guard webView?.isInFullScreenMode == true else {
+      contentWindow?.toggleFullScreen(sender)
+      return
+    }
+    resetFullscreenNavigation()
+    webView.evaluateJavaScript("window.__dynappExitPresentation?.()", completionHandler: nil)
+  }
+
   var contentWindow: NSWindow? { webView?.window ?? window }
   var pendingOpenFiles: [[String]] = []
   var control: AgentConnection?
@@ -476,6 +529,7 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
     if let bootstrap, !bootstrap.isEmpty {
       bootstrapScript = bootstrap
       content.add(self, contentWorld: .page, name: "dynappNativeHost")
+      content.addScriptMessageHandler(self, contentWorld: .page, name: "dynappFullscreen")
     }
     configuration.userContentController = content
     installUserScripts(content)
@@ -748,6 +802,25 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
         Object.defineProperty(window, "__dynappSetNativeFullscreen", {
           value: (enabled) => { nativeFullscreen = enabled; }
         });
+        // Adapt only root requests with navigationUI: hide. Leave video,
+        // ordinary fullscreen and other elements to WebKit.
+        const host = window.webkit?.messageHandlers?.dynappFullscreen;
+        let presenting = false;
+        function changed(enabled) {
+          if (presenting === enabled) return;
+          presenting = enabled;
+          if (enabled) Object.defineProperty(document, "fullscreenElement", {
+            configurable: true, value: document.documentElement
+          });
+          else delete document.fullscreenElement;
+          document.documentElement.dispatchEvent(new Event("fullscreenchange", { bubbles: true }));
+        }
+        Object.defineProperty(window, "__dynappExitPresentation", { value: () => changed(false) });
+        const exit = document.exitFullscreen;
+        if (host && exit) document.exitFullscreen = function (...args) {
+          if (!presenting) return Reflect.apply(exit, this, args);
+          return host.postMessage(false).then(() => changed(false));
+        };
         const element = Element.prototype;
         for (const name of ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen"]) {
           const descriptor = Object.getOwnPropertyDescriptor(element, name);
@@ -756,7 +829,14 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
           Object.defineProperty(element, name, {
             ...descriptor,
             value: function (...args) {
-              if (!nativeFullscreen) return Reflect.apply(request, this, args);
+              if (!nativeFullscreen && !presenting) {
+                if (host && exit && name === "requestFullscreen" && this === document.documentElement &&
+                    args[0]?.navigationUI === "hide" && !document.fullscreenElement &&
+                    navigator.userActivation?.isActive !== false) {
+                  return host.postMessage(true).then(() => changed(true));
+                }
+                return Reflect.apply(request, this, args);
+              }
               if (name === "requestFullscreen") {
                 return Promise.reject(new TypeError("The app window is already fullscreen."));
               }
@@ -787,8 +867,14 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
     applyAutomation(false)
   }
 
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    if webView === self.webView { resetFullscreenNavigation() }
+  }
+
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-    guard webView === self.webView, !pendingScripts.isEmpty else { return }
+    guard webView === self.webView else { return }
+    resetFullscreenNavigation()
+    guard !pendingScripts.isEmpty else { return }
     let pending = pendingScripts
     pendingScripts.removeAll()
     for (_, reply) in pending { reply(nil, "The page navigated before the script finished (no longer reachable)") }
@@ -1302,7 +1388,8 @@ final class HostController: NSObject, NSApplicationDelegate, WKScriptMessageHand
     let viewItem = NSMenuItem()
     let view = NSMenu(title: "View")
     view.addItem(withTitle: "Reload", action: #selector(reloadPage(_:)), keyEquivalent: "r").target = self
-    let fullScreen = view.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+    let fullScreen = view.addItem(withTitle: "Enter Full Screen", action: #selector(toggleHostFullscreen(_:)), keyEquivalent: "f")
+    fullScreen.target = self
     fullScreen.keyEquivalentModifierMask = [.command, .control]
     viewItem.submenu = view
     main.addItem(viewItem)

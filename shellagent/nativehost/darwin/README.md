@@ -24,3 +24,19 @@ Existing bundles keep their launcher and signature through agent updates and
 ordinary app launches. To get a required host update, quit the affected app
 and install it again through Dyner. Replacing a bundle can also prompt for the
 app's existing WebCrypto key in Keychain.
+
+## Fullscreen navigation on macOS
+
+When called from a user gesture in a windowed app, a root element request
+with `navigationUI: "hide"` uses AppKit view fullscreen on the current
+display. This avoids the menu and title bar that WebKit fullscreen Spaces
+reveal on hover. Other elements and ordinary fullscreen requests use WebKit.
+
+Provide a visible exit control that calls `document.exitFullscreen()`.
+Control-Command-F also exits the borderless presentation. The bridge exposes
+`document.fullscreenElement` and emits `fullscreenchange` during presentation.
+WebKit's CSS `:fullscreen` pseudo-class does not apply to this native mode.
+
+Run `./test-fullscreen.sh` in a logged-in Mac session. It briefly takes over
+one display, checks the actual system presentation options and window style,
+and verifies restoration after exit.
