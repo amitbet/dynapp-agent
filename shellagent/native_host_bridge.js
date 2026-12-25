@@ -24,6 +24,7 @@
         : (message) => window.webkit.messageHandlers.dynappNativeHost.postMessage({ dynappNativeHost: 1, ...message });
 
   const toBase64 = (bytes) => {
+    if (typeof bytes.toBase64 === "function") return bytes.toBase64();
     let text = "";
     for (let index = 0; index < bytes.length; index += 0x8000) {
       text += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
@@ -31,11 +32,34 @@
     return btoa(text);
   };
   const fromBase64 = (text) => {
+    if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(text).buffer;
     const decoded = atob(text);
     const bytes = new Uint8Array(decoded.length);
     for (let index = 0; index < decoded.length; index += 1) bytes[index] = decoded.charCodeAt(index);
     return bytes.buffer;
   };
+
+  // The agent encodes one batch off the Mac UI thread. Restore independent
+  // ArrayBuffers so a listener can transfer a packet without detaching others.
+  function deliverUDPBatch(socket, text) {
+    const data = fromBase64(text.slice(5));
+    if (!data.byteLength || data.byteLength > 96 * 1024) return false;
+    const view = new DataView(data);
+    const frames = [];
+    for (let offset = 0; offset < data.byteLength;) {
+      if (offset + 4 > data.byteLength || frames.length >= 32) return false;
+      const size = view.getUint32(offset);
+      offset += 4;
+      if (size < 8 || size > data.byteLength - offset || view.getUint32(offset) !== 0x44464231) return false;
+      frames.push(data.slice(offset, offset + size));
+      offset += size;
+    }
+    for (const frame of frames) {
+      if (socket.readyState !== 1) break;
+      socket.emit("message", { type: "message", data: frame });
+    }
+    return true;
+  }
 
   const sockets = new Map();
   const reviews = new Map();
@@ -56,6 +80,7 @@
     constructor() {
       this.readyState = 0;
       this.binaryType = "arraybuffer";
+      this.firstSend = true;
       this.onopen = null;
       this.onmessage = null;
       this.onerror = null;
@@ -91,6 +116,17 @@
 
     send(data) {
       if (this.readyState !== 1) throw new Error("The DynApp agent connection is not open");
+      if (this.firstSend) {
+        this.firstSend = false;
+        if (config.platform === "macos" && typeof data === "string") {
+          try {
+            const hello = JSON.parse(data);
+            if (hello?.type === "hello" && hello.protocol === 2) {
+              data = JSON.stringify({ ...hello, nativeUDPBatch: true });
+            }
+          } catch { /* Pass non-protocol sockets through unchanged. */ }
+        }
+      }
       if (typeof data === "string") {
         post({ op: "send", sid: this.sid, text: data });
         return;
@@ -222,6 +258,12 @@
         return;
       case "message":
         if (socket.readyState !== 1) return;
+        if (config.platform === "macos" && typeof message.text === "string" && message.text.startsWith("DUB1:")) {
+          try { if (deliverUDPBatch(socket, message.text)) return; } catch { /* Invalid Base64. */ }
+          socket.invalidUDPBatches = (socket.invalidUDPBatches ?? 0) + 1;
+          if (socket.invalidUDPBatches === 1) window.console?.warn?.("DynApp dropped an invalid native UDP batch");
+          return;
+        }
         socket.emit("message", { type: "message", data: typeof message.binary === "string" ? fromBase64(message.binary) : String(message.text ?? "") });
         return;
       case "error":

@@ -717,7 +717,8 @@ type message struct {
 	KeyID string          `json:"keyId,omitempty"`
 	App   *directLocalApp `json:"app,omitempty"`
 	// Fragments marks a browser that reassembles oversized WebRTC messages.
-	Fragments bool `json:"fragments,omitempty"`
+	Fragments      bool `json:"fragments,omitempty"`
+	NativeUDPBatch bool `json:"nativeUDPBatch,omitempty"`
 	// BinaryReply asks for an http.request reply as a binary frame: the
 	// result header as JSON and the response body as raw bytes, instead of a
 	// JSON string or base64. Clients that omit it keep the JSON reply.
@@ -873,6 +874,9 @@ func (s *Server) serveAuthenticatedSocket(ctx context.Context, carrierSocket pro
 		// browser app gets a pending Dyner request.
 		if authentication.native {
 			features["permissionPrompt"] = true
+			if native, ok := connection.(*nativeFrameSocket); ok && native.batchUDP {
+				features["nativeUDPBatch"] = true
+			}
 		} else if authentication.keyID != "" {
 			features["permissionRequest"] = true
 		}
@@ -1265,6 +1269,13 @@ func sendBinary(c protocolSocket, ctx context.Context, header any, body []byte) 
 	writer, _ := connectionWriters.LoadOrStore(c, &sync.Mutex{})
 	writer.(*sync.Mutex).Lock()
 	defer writer.(*sync.Mutex).Unlock()
+	if native, ok := c.(*nativeFrameSocket); ok && native.batchUDP {
+		fields, _ := header.(map[string]any)
+		bridgeID, _ := fields["bridgeId"].(string)
+		if fields["type"] == "net-data" && strings.HasPrefix(bridgeID, "udp_") {
+			return native.queueUDP(ctx, frame) == nil
+		}
+	}
 	return c.Write(ctx, websocket.MessageBinary, frame) == nil
 }
 

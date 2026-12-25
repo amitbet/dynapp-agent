@@ -295,3 +295,35 @@ test("automation forwards console output only while it is enabled", async () => 
   await new Promise((resolve) => setTimeout(resolve, 80));
   assert.equal(posted.filter((message) => message.op === "console").length, 1);
 });
+
+test("Mac v2 sockets opt in and deliver independent UDP records in order", () => {
+  const { host, posted, deliver } = page();
+  const socket = host.openAgentSocket();
+  const sid = socket.sid;
+  deliver({ sid, event: "open" });
+  socket.send(JSON.stringify({ type: "hello", protocol: 2, id: "a" }));
+  assert.deepEqual(JSON.parse(posted[1].text), { type: "hello", protocol: 2, id: "a", nativeUDPBatch: true });
+  const received = [];
+  socket.onmessage = event => received.push(event.data);
+  const frame = n => Buffer.from([68, 70, 66, 49, 0, 0, 0, 2, 123, 125, n]);
+  const record = n => Buffer.concat([Buffer.from([0, 0, 0, 11]), frame(n)]);
+  const batch = (...parts) => deliver({ sid, event: "message", text: "DUB1:" + Buffer.concat(parts).toString("base64") });
+  batch(record(1), record(2).subarray(0, 7));
+  assert.equal(received.length, 0);
+  assert.equal(socket.invalidUDPBatches, 1);
+  batch(record(0), record(255));
+  deliver({ sid, event: "message", text: "next" });
+  assert.deepEqual(received.map(item => typeof item === "string" ? item : Buffer.from(item)), [frame(0), frame(255), "next"]);
+  socket.onmessage = () => socket.close();
+  batch(record(1), record(2));
+  assert.equal(posted.filter(p => p.op === "close").length, 1);
+});
+
+test("Windows page bridge leaves v2 hello unchanged", () => {
+  const { host, posted, deliver } = page({platform: "windows"});
+  const socket = host.openAgentSocket();
+  deliver({ sid: socket.sid, event: "open" });
+  const hello = JSON.stringify({ type: "hello", protocol: 2 });
+  socket.send(hello);
+  assert.equal(posted.at(-1).text, hello);
+});

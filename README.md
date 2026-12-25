@@ -826,6 +826,15 @@ installed app and only when `externalOpen.files` is granted. After an agent
 update that changes the macOS host, reinstall the native app from Dyner to
 refresh its bundle and document declarations; its web data is retained.
 
+For local macOS UDP bridges, the agent-served page script opts into
+`nativeUDPBatch` in its protocol 2 hello. The agent sends a `DUB1:` text
+record containing one Base64 string of length-prefixed binary messages
+(32-bit big-endian lengths). It flushes after 2 ms, 32 packets, 96 KiB,
+or before the next non-batched message. The existing launcher forwards text
+unchanged. The page emits a separate binary message for each packet in order.
+Older page scripts continue receiving individual messages. Quit and reopen
+the app after updating the agent to load the new script.
+
 Windows native app hosts resolve dropped files through WebView2's native File
 objects, gated by the app's `drop.files` grant. This avoids the browser drop
 overlay and filename lookup. Restart native app windows after an agent update

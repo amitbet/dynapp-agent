@@ -46,6 +46,8 @@ type nativeFrameSocket struct {
 	reader    *bufio.Reader
 	writeMu   sync.Mutex
 	closeOnce sync.Once
+	batchUDP  bool // negotiated before any bridges open
+	udpBatch  *nativeUDPBatch
 }
 
 func newNativeFrameSocket(conn net.Conn) *nativeFrameSocket {
@@ -85,6 +87,15 @@ func (socket *nativeFrameSocket) Write(ctx context.Context, kind websocket.Messa
 	if len(data)+1 > maxNativeFrame {
 		return errors.New("native frame is too large")
 	}
+	socket.writeMu.Lock()
+	defer socket.writeMu.Unlock()
+	if err := socket.flushUDPLocked(); err != nil {
+		return err
+	}
+	return socket.writeLocked(kind, data)
+}
+
+func (socket *nativeFrameSocket) writeLocked(kind websocket.MessageType, data []byte) error {
 	frameKind := nativeFrameText
 	if kind == websocket.MessageBinary {
 		frameKind = nativeFrameBinary
@@ -93,8 +104,6 @@ func (socket *nativeFrameSocket) Write(ctx context.Context, kind websocket.Messa
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(data)+1))
 	frame[4] = frameKind
 	copy(frame[5:], data)
-	socket.writeMu.Lock()
-	defer socket.writeMu.Unlock()
 	_, err := socket.conn.Write(frame)
 	return err
 }
@@ -371,7 +380,10 @@ func (s *Server) serveNativeConnection(conn net.Conn) {
 		if !send(socket, ctx, nativeReady(current, auth.capabilities, "")) {
 			return
 		}
-		s.serveAuthenticatedSocket(ctx, socket, func(message) socketAuthentication { return auth }, carrierCapabilities{}, nil)
+		s.serveAuthenticatedSocket(ctx, socket, func(hello message) socketAuthentication {
+			socket.batchUDP = runtime.GOOS == "darwin" && hello.NativeUDPBatch && protocolNumber(hello.Protocol) == ProtocolVersion
+			return auth
+		}, carrierCapabilities{}, nil)
 	default:
 		nativeReject(socket, "The native app handshake is invalid")
 	}
