@@ -153,6 +153,9 @@ type Manager struct {
 	codeCache string
 	closed    bool
 	started   bool
+
+	uploadMu sync.Mutex
+	uploads  map[string]*snapshotUpload // snapshot_transfer.go
 }
 
 // NewManager returns a manager; call Start to load and autostart installs.
@@ -273,6 +276,7 @@ func (m *Manager) Start() {
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.closed = true
+	defer m.dropUploads(func(*snapshotUpload) bool { return true })
 	servers := make([]*server, 0, len(m.servers))
 	for _, s := range m.servers {
 		servers = append(servers, s)

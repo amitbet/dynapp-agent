@@ -521,7 +521,7 @@ Make it idempotent. An error prevents deletion.
 
 Optional fields inside the server block are `minAgentVersion` (a three-part numeric version, for example `"0.1.133"`) and `requires` (an array of capability names). The agent checks them before fetching the runnable, before replacing an existing installation and on startup. An unknown or development agent version cannot meet a declared minimum. Older agents that predate these fields can ignore them. Upgrade the agent before relying on these checks.
 
-Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, db.v2, db.functions, blobs.read, blobs.zip, net.download, net.ownerOrigins, fs.wasi, fs.watch, server.tick, ws.binary, wasm.service, native.v1, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
+Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, snapshots.v2, db.v2, db.functions, blobs.read, blobs.zip, net.download, net.ownerOrigins, fs.wasi, fs.watch, server.tick, ws.binary, wasm.service, native.v1, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
 
 ### Isolated background jobs
 
@@ -535,7 +535,15 @@ The hostedServers management RPCs require servers.manage on an owned device. bac
 
 Archives are private, unencrypted ZIP files under StateDir/hosted-snapshots/owner/app/<sha256>.zip. They include SQLite, committed blobs and assistant sessions and events. They exclude code, logs, configuration, provider resume handles, in-flight downloads, machine identity and the `server.disk` folder (`data/disk`, kept in place across a restore; see below). Keep them protected and remove old archives when no longer needed. Uninstalling a server leaves its backups in place.
 
-To migrate, install the same server version on the destination, transfer the archive privately into its matching snapshots directory, verify the digest against the source, then restore by ID. Only restore trusted archives. The destination keeps its own signing key, configuration and grants. Select or share that instance separately. Snapshot restore replaces data in full and does not merge concurrent changes.
+From capability `snapshots.v2`, `snapshots` returns `{snapshots, folder}` newest first, `reason: "restore"` marks the safety copy a restore made, and an archive can move between machines through the RPC:
+
+- `readSnapshot {storeId, snapshotId, offset, length}` returns `{offset, size, base64}`, at most 1 MiB per call.
+- `beginSnapshotUpload {storeId, size}` returns `{uploadId}`. `writeSnapshotUpload {storeId, uploadId, offset, base64}` appends at most 1 MiB, in order, and returns `{received}`; repeating the last chunk is harmless. `finishSnapshotUpload {storeId, uploadId}` checks the archive and returns its descriptor without restoring it. `cancelSnapshotUpload` drops it. One upload per server, dropped after an idle hour when another begins or when the agent stops.
+- `deleteSnapshot {storeId, snapshotId}` removes one archive.
+
+A snapshot restores onto the version that made it or a newer one (before `snapshots.v2`: only the same version). The server migrates older data in `onInstall`/`onStart` as it does after an update, so keep migrations from every released version. If it fails to start, the previous data comes back. A snapshot from a newer version is refused.
+
+To migrate, install the server on the destination, download the archive from the source, upload it there, then restore it by ID. Only restore trusted archives. The destination keeps its own signing key, configuration and grants. Select or share that instance separately. Snapshot restore replaces data in full and does not merge concurrent changes.
 
 ### Database v2 (`db.v2`)
 

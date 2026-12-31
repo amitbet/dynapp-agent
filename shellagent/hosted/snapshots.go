@@ -2,19 +2,20 @@ package hosted
 
 import (
 	"archive/zip"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,13 +28,26 @@ type Snapshot struct {
 	Version   string `json:"version"`
 	CreatedAt int64  `json:"createdAt"`
 	Bytes     int64  `json:"bytes"`
+	// Reason is "restore" for the safety copy a restore makes, else "".
+	Reason string `json:"reason,omitempty"`
 }
 type snapshotHeader struct {
 	Format    int    `json:"format"`
 	StoreID   string `json:"storeId"`
 	Version   string `json:"version"`
 	CreatedAt int64  `json:"createdAt"`
+	Reason    string `json:"reason,omitempty"`
 }
+
+func (h snapshotHeader) snapshot(id string, bytes int64) Snapshot {
+	reason := ""
+	if h.Reason == snapshotReasonRestore {
+		reason = h.Reason
+	}
+	return Snapshot{ID: id, StoreID: h.StoreID, Version: h.Version, CreatedAt: h.CreatedAt, Bytes: bytes, Reason: reason}
+}
+
+const snapshotReasonRestore = "restore"
 
 var snapshotID = regexp.MustCompile("^[a-f0-9]{64}$")
 var sessionPath = regexp.MustCompile(`^assistant/sessions/[a-f0-9]{32}/(session\.json|events\.jsonl)$`)
@@ -111,7 +125,7 @@ func copySnapshotFile(dst io.Writer, src io.Reader, session bool) error {
 
 // Only committed application data is portable. No code, config, identity,
 // logs, temporary downloads or provider scratch files are archived.
-func (s *server) saveSnapshot() (Snapshot, error) {
+func (s *server) saveSnapshot(reason string) (Snapshot, error) {
 	var result Snapshot
 	dir := s.snapshotDir()
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -125,7 +139,7 @@ func (s *server) saveSnapshot() (Snapshot, error) {
 	defer tmp.Close()
 	hash := sha256.New()
 	z := zip.NewWriter(io.MultiWriter(tmp, hash))
-	meta := snapshotHeader{1, s.storeID, s.entry().Version, time.Now().UnixMilli()}
+	meta := snapshotHeader{1, s.storeID, s.entry().Version, time.Now().UnixMilli(), reason}
 	w, err := z.Create("snapshot.json")
 	if err != nil {
 		return result, err
@@ -205,7 +219,7 @@ func (s *server) saveSnapshot() (Snapshot, error) {
 	if err = tmp.Close(); err != nil {
 		return result, err
 	}
-	result = Snapshot{hex.EncodeToString(hash.Sum(nil)), meta.StoreID, meta.Version, meta.CreatedAt, info.Size()}
+	result = meta.snapshot(hex.EncodeToString(hash.Sum(nil)), info.Size())
 	return result, os.Rename(tmp.Name(), filepath.Join(dir, result.ID+".zip"))
 }
 func readHeader(z *zip.Reader) (snapshotHeader, error) {
@@ -222,6 +236,7 @@ func readHeader(z *zip.Reader) (snapshotHeader, error) {
 	return meta, nil
 }
 
+// Snapshots lists storeID's archives, newest first.
 func (m *Manager) Snapshots(storeID string) ([]Snapshot, error) {
 	s, e := m.get(storeID)
 	if e != nil {
@@ -248,23 +263,17 @@ func (m *Manager) Snapshots(storeID string) ([]Snapshot, error) {
 		z.Close()
 		st, statErr := f.Info()
 		if e == nil && statErr == nil && meta.StoreID == storeID {
-			out = append(out, Snapshot{id, storeID, meta.Version, meta.CreatedAt, st.Size()})
+			out = append(out, meta.snapshot(id, st.Size()))
 		}
 	}
+	slices.SortFunc(out, func(a, b Snapshot) int { return cmp.Compare(b.CreatedAt, a.CreatedAt) })
 	return out, nil
 }
 
 func (s *server) extractSnapshot(id, stage string) error {
-	if !snapshotID.MatchString(id) {
-		return errors.New("invalid snapshot id")
-	}
-	path := filepath.Join(s.snapshotDir(), id+".zip")
-	info, err := os.Lstat(path)
+	path, err := s.snapshotFile(id)
 	if err != nil {
 		return err
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("expected a snapshot file")
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -287,22 +296,22 @@ func (s *server) extractSnapshot(id, stage string) error {
 	if err != nil {
 		return err
 	}
-	if meta.StoreID != s.storeID || meta.Version != s.entry().Version {
-		return errors.New("snapshot requires the same server and version")
+	if meta.StoreID != s.storeID {
+		return errors.New("that backup is for another server")
+	}
+	if err = restorableVersion(meta.Version, s.entry().Version); err != nil {
+		return err
+	}
+	if err = checkSnapshotEntries(z, size); err != nil {
+		return err
 	}
 	quota := s.packageSpec().Server.BlobQuotaBytes()
 	seen := map[string]bool{}
 	for _, file := range z.File {
 		name := file.Name
-		if seen[name] || !file.Mode().IsRegular() || name != "snapshot.json" && !snapshotPath(name) {
-			return fmt.Errorf("invalid snapshot entry %q", name)
-		}
 		seen[name] = true
 		if name == "snapshot.json" {
 			continue
-		}
-		if file.Method != zip.Store || file.UncompressedSize64 > uint64(size) {
-			return errors.New("invalid snapshot member size or encoding")
 		}
 		if strings.HasPrefix(name, "blobs/data/") {
 			quota -= int64(file.UncompressedSize64)
@@ -403,7 +412,7 @@ func (m *Manager) Backup(storeID string) (snap Snapshot, err error) {
 		s.stopLocked(StatusStopped, "")
 		defer func() { err = errors.Join(err, s.resumeLocked()) }()
 	}
-	return s.saveSnapshot()
+	return s.saveSnapshot("")
 }
 
 // Restore returns the safety snapshot of the replaced data.
@@ -443,7 +452,7 @@ func (m *Manager) Restore(storeID, id string) (safety Snapshot, err error) {
 			}
 		}()
 	}
-	if safety, err = s.saveSnapshot(); err != nil {
+	if safety, err = s.saveSnapshot(snapshotReasonRestore); err != nil {
 		return safety, err
 	}
 	data := filepath.Join(s.dir, "data")

@@ -16,7 +16,8 @@ import (
 )
 
 func TestHostedServersPermissionGating(t *testing.T) {
-	for _, method := range []string{"list", "install", "update", "uninstall", "start", "stop", "restart", "setEnabled", "setAutoUpdate", "logs", "getConfig", "setConfig", "status"} {
+	for _, method := range []string{"list", "install", "update", "uninstall", "start", "stop", "restart", "setEnabled", "setAutoUpdate", "logs", "getConfig", "setConfig", "status",
+		"backup", "snapshots", "restore", "readSnapshot", "deleteSnapshot", "beginSnapshotUpload", "writeSnapshotUpload", "finishSnapshotUpload", "cancelSnapshotUpload"} {
 		request := message{Type: "rpc", Service: "hostedServers", Method: method, Args: []any{map[string]any{"storeId": "acme/notes-server"}}}
 		if required := rpcCapability(request); required != "servers.manage" {
 			t.Fatalf("%s requires %q", method, required)
@@ -105,6 +106,38 @@ func TestHostedServersRPCRegistersServer(t *testing.T) {
 	}
 	if _, err := call("logs", map[string]any{"storeId": "acme/notes-server", "after": float64(0), "limit": float64(10)}); err != nil {
 		t.Fatal(err)
+	}
+	// A backup leaves and comes back through the RPC alone.
+	store := func(args map[string]any) map[string]any { args["storeId"] = "acme/notes-server"; return args }
+	made, err := call("backup", store(map[string]any{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := made.(hosted.Snapshot)
+	read, err := call("readSnapshot", store(map[string]any{"snapshotId": snapshot.ID, "offset": float64(0), "length": float64(1 << 20)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = call("deleteSnapshot", store(map[string]any{"snapshotId": snapshot.ID})); err != nil {
+		t.Fatal(err)
+	}
+	begun, err := call("beginSnapshotUpload", store(map[string]any{"size": float64(snapshot.Bytes)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upload := begun.(map[string]any)["uploadId"]
+	if _, err = call("writeSnapshotUpload", store(map[string]any{"uploadId": upload, "offset": float64(0), "base64": read.(hosted.SnapshotChunk).Base64})); err != nil {
+		t.Fatal(err)
+	}
+	if back, err := call("finishSnapshotUpload", store(map[string]any{"uploadId": upload})); err != nil || back != made {
+		t.Fatalf("%v %v", back, err)
+	}
+	if _, err = call("restore", store(map[string]any{"snapshotId": snapshot.ID})); err != nil {
+		t.Fatal(err)
+	}
+	after, err := call("snapshots", store(map[string]any{}))
+	if err != nil || len(after.(map[string]any)["snapshots"].([]hosted.Snapshot)) != 2 || after.(map[string]any)["folder"] == "" {
+		t.Fatalf("%v %v", after, err)
 	}
 	if _, err := call("setEnabled", map[string]any{"storeId": "acme/notes-server"}); err == nil {
 		t.Fatal("setEnabled needs a boolean")

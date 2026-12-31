@@ -199,7 +199,24 @@ func (s *Server) handleHostedServersRPC(ctx context.Context, request message) (a
 		return manager.Backup(storeID)
 	case "snapshots":
 		snapshots, err := manager.Snapshots(storeID)
-		return map[string]any{"snapshots": snapshots}, err
+		return map[string]any{"snapshots": snapshots, "folder": manager.SnapshotFolder(storeID)}, err
+	case "readSnapshot":
+		return manager.ReadSnapshot(storeID, stringValue(options["snapshotId"]), integer64(options["offset"]), integer64(options["length"]))
+	case "deleteSnapshot":
+		if err := manager.DeleteSnapshot(storeID, stringValue(options["snapshotId"])); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+	case "beginSnapshotUpload":
+		id, err := manager.BeginSnapshotUpload(storeID, integer64(options["size"]))
+		return map[string]any{"uploadId": id}, err
+	case "writeSnapshotUpload":
+		received, err := manager.WriteSnapshotUpload(storeID, stringValue(options["uploadId"]), integer64(options["offset"]), stringValue(options["base64"]))
+		return map[string]any{"received": received}, err
+	case "finishSnapshotUpload":
+		return manager.FinishSnapshotUpload(storeID, stringValue(options["uploadId"]))
+	case "cancelSnapshotUpload":
+		return map[string]any{"ok": true}, manager.CancelSnapshotUpload(storeID, stringValue(options["uploadId"]))
 	case "restore":
 		id := stringValue(options["snapshotId"])
 		safety, err := manager.Restore(storeID, id)
