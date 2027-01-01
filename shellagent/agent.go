@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amitbet/dynapp-agent/shellagent/browser"
 	"github.com/amitbet/dynapp-agent/shellagent/fs"
 	"github.com/amitbet/dynapp-agent/shellagent/hosted"
 	"github.com/amitbet/dynapp-agent/shellagent/portmap"
@@ -114,6 +115,7 @@ type Server struct {
 	previewMu          sync.Mutex
 	previews           map[string]*livePreview
 	promiseMu          sync.Mutex
+	browsers           *browser.Manager
 	promises           map[string]*clipboardPromise
 	promiseBridge      *filePromiseBridge
 	testWebSocket      bool
@@ -646,6 +648,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopNativeHost()
 	s.closeLivePreviews()
 	s.closePresentations()
+	s.closeBrowsers()
 	if httpServer == nil {
 		return nil
 	}
@@ -1077,6 +1080,8 @@ func sendFrameError(c protocolSocket, ctx context.Context, request message, text
 // networkCapability names the permission a `net` frame needs for error text.
 func networkCapability(protocol string) string {
 	switch protocol {
+	case "browser":
+		return browserSessionPermission
 	case "tcp", "udp":
 		return "net." + protocol + ".connect"
 	}
@@ -1208,6 +1213,9 @@ func capabilities() []string {
 	result := []string{
 		"fs.remote", "fs.exec", "fs.execFile", "fs.home", "fs.roots", "fs.list", "fs.stat", "fs.readText", "fs.writeText", "fs.readBase64", "fs.writeBase64", "fs.mkdir", "fs.copy", "fs.move", "fs.remove", "fs.dirSize", "fs.diskUsage", "fs.readChunk", "fs.writeChunk", "fs.trash", "fs.openPath", "fs.openWith", "fs.execTerminal", "fs.pack", "fs.watch",
 		"net.tcp.connect", "net.udp.connect", "net.protocol.http", "net.protocol.https", "net.protocol.ftp", "net.protocol.sftp", "net.protocol.rdp", "agent.session", "calendar.read", "search.files", "secrets.manage", "sessions.manage", "system.ports.read", "system.processes.terminate", "fileAssociations.manage", "externalOpen.files", "file.import", "clipboard.read", "clipboard.write", "apps.manage", "apps.publish", "servers.connect", "servers.manage",
+	}
+	if browser.Supported() {
+		result = append(result, browserSessionPermission)
 	}
 	if runtime.GOOS == "darwin" {
 		result = append(result, "drag.files")
@@ -1380,6 +1388,7 @@ func protocolFeatures(version int, carriers ...carrierCapabilities) map[string]b
 		"servers":             true,
 		"serverWebSockets":    true,
 		"hostedServers":       true,
+		"browserSessions":     browser.Supported(),
 		"multiplexedChannels": true,
 		"reliableStreams":     carrier.reliableStreams,
 		"datagrams":           carrier.datagrams,

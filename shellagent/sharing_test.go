@@ -361,6 +361,9 @@ func TestScopedSocketDispatch(t *testing.T) {
 	if frame := harness.roundTrip(map[string]any{"type": "net", "id": "n2", "protocol": "tcp", "action": "open", "target": map[string]any{"host": "127.0.0.1", "port": tcpPort + 1}}); frame["type"] != "net-error" || frame["error"] != errNotShared {
 		t.Fatalf("tcp wrong port = %#v", frame)
 	}
+	if frame := harness.roundTrip(map[string]any{"type": "net", "id": "n3", "protocol": "browser", "action": "open"}); frame["type"] != "net-error" || frame["error"] != errNotShared {
+		t.Fatalf("browser session over a share = %#v", frame)
+	}
 	if frame := harness.roundTrip(map[string]any{"type": "rpc", "id": "h1", "service": "http", "method": "request", "args": []any{map[string]any{"url": shared.URL + "/"}}}); frame["type"] != "rpc-result" || frame["result"].(map[string]any)["text"] != "shared" {
 		t.Fatalf("http target = %#v", frame)
 	}

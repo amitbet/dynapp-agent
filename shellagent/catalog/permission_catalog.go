@@ -95,7 +95,7 @@ var permissionGroups = []permissionGroup{
 var veryHighPermissions = map[string]bool{
 	"screen.capture": true, "secrets.manage": true, "apps.publish": true,
 	"apps.detach": true, "agent.session": true, "system.processes.terminate": true, "workspaces.shared.manage": true,
-	"permissions.manage": true, "servers.manage": true,
+	"permissions.manage": true, "servers.manage": true, "browser.session": true,
 }
 
 var highPermissions = map[string]bool{
@@ -149,7 +149,7 @@ func permissionGroupID(permission string) string {
 	case strings.HasPrefix(permission, "dialog.open"), strings.HasPrefix(permission, "dialog.save"),
 		strings.HasPrefix(permission, "file."), strings.HasPrefix(permission, "externalOpen."):
 		return "files"
-	case strings.HasPrefix(permission, "net."), strings.HasPrefix(permission, "servers."):
+	case strings.HasPrefix(permission, "net."), strings.HasPrefix(permission, "browser."), strings.HasPrefix(permission, "servers."):
 		return "network"
 	case strings.HasPrefix(permission, "workspaces."):
 		return "workspaces"

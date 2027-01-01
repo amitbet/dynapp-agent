@@ -544,6 +544,14 @@ Recording permission) and GDI on Windows. Captures are capped at 32 megapixels
 and 8 MiB encoded. Region coordinates are device pixels inside the selected
 display. Linux and macOS builds with CGO disabled omit this capability.
 
+## Browser sessions
+
+Hosted apps declare `browser.session` and call `appShell.browser.open()` to
+browse from this machine: a headless Chrome, Chromium, Edge or Brave loads
+pages here and the app shows its screen and sends input. Each app gets its own
+profile under the agent state directory. See
+[docs/browser-sessions.md](docs/browser-sessions.md).
+
 ## Self-updates
 
 Release builds poll this GitHub repository at startup and once per hour. They
@@ -798,6 +806,7 @@ The reusable privileged providers used by current hosted apps are implemented:
 | Local environment filesystem and `execFile` protocol | Implemented and integration-tested |
 | Protocol v2 direct access over authenticated LAN WebTransport | Implemented and integration-tested |
 | Local `net.tcp.connect` bridge protocol | Implemented and integration-tested |
+| Browser sessions (`browser.session`) | Implemented and tested against real Chrome |
 | Native binary remote frames / binary write frames | Implemented and integration-tested |
 | Pairing-bound browser keys, TLS/WebTransport reliable streams, origin binding, and revocation | Implemented and integration-tested |
 | LAN QUIC datagrams, raw bridge streams, and separate large-file streams | Implemented and integration-tested |
