@@ -399,3 +399,55 @@ func TestTabsReturnAtTheViewSize(t *testing.T) {
 		}
 	}
 }
+
+// scripted is a browser whose page answers only when told to.
+type scripted struct {
+	commands chan map[string]any
+	replies  chan []byte
+}
+
+func (s *scripted) read() ([]byte, error) {
+	data, ok := <-s.replies
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return data, nil
+}
+func (s *scripted) write(data []byte) error {
+	var command map[string]any
+	_ = json.Unmarshal(data, &command)
+	s.commands <- command
+	return nil
+}
+func (s *scripted) close() {}
+
+func TestNavigationWaitsForANewTab(t *testing.T) {
+	tools := &scripted{commands: make(chan map[string]any, 100), replies: make(chan []byte)}
+	b := &Browser{cdp: newCDP(tools), tabs: map[string]*tab{}, sessions: map[string]string{"s": "t"}}
+	go b.cdp.run(func(cdpEvent) {})
+	defer close(tools.replies)
+	page := &tab{id: "t", session: "s"}
+	b.tabs["t"] = page
+	b.mu.Lock()
+	b.setup("s", true)
+	b.navigate(page, "http://first.test/")
+	b.navigate(page, "http://second.test/")
+	b.mu.Unlock()
+	var resume map[string]any
+	for len(tools.commands) > 0 {
+		command := <-tools.commands
+		if command["method"] == "Page.navigate" {
+			t.Fatal("navigated before the tab answered")
+		}
+		resume = command
+	}
+	tools.replies <- []byte(fmt.Sprintf(`{"id":%v,"result":{}}`, resume["id"]))
+	select {
+	case command := <-tools.commands:
+		if command["method"] != "Page.navigate" || command["params"].(map[string]any)["url"] != "http://second.test/" {
+			t.Fatalf("command = %v", command)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting address never opened")
+	}
+}
