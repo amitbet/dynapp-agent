@@ -240,6 +240,9 @@ type NetRequest struct {
 	Body       *string           `json:"body,omitempty"`
 	BodyBase64 *string           `json:"bodyBase64,omitempty"`
 	TimeoutMs  int               `json:"timeoutMs,omitempty"`
+	// Redirect "manual" returns a 3xx answer instead of following it
+	// (agent capability net.redirects). Empty follows redirects.
+	Redirect string `json:"redirect,omitempty"`
 }
 
 // NetResponse is the answer to a NetRequest.
@@ -248,6 +251,9 @@ type NetResponse struct {
 	Headers    map[string]string `json:"headers"`
 	Body       *string           `json:"body"`
 	BodyBase64 *string           `json:"bodyBase64"`
+	// HeaderValues holds the separate values of each header sent more than
+	// once, such as Set-Cookie (agent capability net.redirects).
+	HeaderValues map[string][]string `json:"headerValues"`
 
 	decoded []byte // a large base64 body, already decoded
 }

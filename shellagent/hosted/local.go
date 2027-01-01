@@ -100,6 +100,9 @@ func (m *Manager) localRelease(p *LocalPackage) (*release, error) {
 	if len(entry) == 0 {
 		return nil, errors.New("the server entry file is empty")
 	}
+	if _, err := unpackEntry(entry); err != nil {
+		return nil, err
+	}
 	sum := sha256.Sum256(entry)
 	result := &release{Manifest: p.Manifest, Package: pkg, Version: pkg.Version, Entry: entry, EntrySHA256: hex.EncodeToString(sum[:]), Source: "local " + p.Dir}
 	result.RevisionID = "local-" + result.EntrySHA256[:12]

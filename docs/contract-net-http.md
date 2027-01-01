@@ -62,6 +62,40 @@ Rules:
   `hostedServers.runtimeInfo`. List it in `server.requires` so older agents
   refuse the package instead of rejecting `configKeys`.
 
+## Many addresses in one field (`net.originList`)
+
+One owner string may hold up to 128 URLs, separated by spaces, commas or new
+lines. Each follows the rules above; an invalid one is skipped and logged and
+the others keep working. An agent without this capability reads the whole
+string as one URL, so list `net.originList` in `server.requires` when your
+field's help text asks for more than one.
+
+The entry `https://*` allows every public https address. Only the owner can
+write it: `connect` in a manifest never accepts it. Connections it allows
+must reach a public address. A name that resolves to a loopback, private,
+link-local or CGNAT address is refused, so it does not open the owner's
+network. Say in the field's help text what it means.
+
+## Redirects the server follows itself (`net.redirects`)
+
+`net.request` accepts `redirect`:
+
+| Value | Result |
+| --- | --- |
+| `"follow"` (default) | the agent follows up to its limit; every hop must be allowed |
+| `"manual"` | the first response is returned as it is, `3xx` and `Location` included |
+
+Use `"manual"` when your code must see the redirect: to read its cookies, to
+treat a `magnet:` target as an answer, or to tell the owner which address is
+missing. Following it is another `net.request`, checked like any other.
+
+The reply also has `headerValues`, an object of header name to array, when a
+header was sent more than once (`Set-Cookie`). `headers` is unchanged.
+
+In Go, `wasmserver.HTTPTransportManual` is an `http.RoundTripper` that uses
+both, so `http.Client` follows redirects and keeps cookies as it does outside
+the sandbox. `wasmserver.HTTPTransport` is unchanged.
+
 ## Go SDK: `net/http` adapter (`wasmserver`)
 
 Standard library only; no capability token is needed beyond the host APIs

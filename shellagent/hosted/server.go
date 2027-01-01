@@ -207,6 +207,9 @@ func (s *server) startLocked(pkg *Package, record installRecord) error {
 	if err != nil {
 		return fmt.Errorf("could not read the server code: %w", err)
 	}
+	if source, err = unpackEntry(source); err != nil {
+		return err
+	}
 	dataDir := filepath.Join(s.dir, "data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err

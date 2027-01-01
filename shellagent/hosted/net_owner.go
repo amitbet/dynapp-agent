@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
+	"unicode"
 
 	"github.com/amitbet/dynapp-agent/shellagent/connect"
 )
@@ -28,7 +30,22 @@ import (
 // CapNetOwnerOrigins is the server.requires token for server.net configKeys.
 const CapNetOwnerOrigins = "net.ownerOrigins"
 
-const maxNetConfigKeys = 8
+// CapNetOriginList: an owner origin field may hold several URLs separated by
+// whitespace or commas, and the entry "https://*", which allows any public
+// https destination (never a private address).
+const CapNetOriginList = "net.originList"
+
+// CapNetRedirects: net.request takes redirect "manual" and answers repeated
+// response headers in headerValues.
+const CapNetRedirects = "net.redirects"
+
+const (
+	maxNetConfigKeys = 8
+	maxOwnerOrigins  = 128 // per config key
+
+	// anyPublicHTTPS is an owner entry, never a package connect entry.
+	anyPublicHTTPS = "https://*"
+)
 
 // parseNetPermission validates `connect` and `configKeys`. Both belong to
 // server.net only; it needs at least one of them.
@@ -120,8 +137,8 @@ func coversNetConfigKeys(old, next *Permission) bool {
 type ownerNet struct {
 	logged sync.Map // "key\x00value" -> struct{}: invalid values already logged
 
-	once      sync.Once
-	transport http.RoundTripper
+	once            sync.Once
+	private, public http.RoundTripper
 
 	// lookup resolves host names for guarded (http) dials; nil uses the
 	// system resolver. Tests replace it.
@@ -139,16 +156,43 @@ func (h *hostAPI) netPatterns() []string {
 	values := h.config()
 	for _, key := range keys {
 		raw, _ := values[key].(string)
-		pattern, err := ownerOriginPattern(raw)
-		if err != nil {
-			h.ownerNetState().logOnce(h, key, raw, err)
-			continue
+		list := splitOwnerOrigins(raw)
+		if len(list) == 0 {
+			h.ownerNetState().logOnce(h, key, "", errors.New("empty"))
 		}
-		if !slices.Contains(patterns, pattern) {
-			patterns = append(patterns, pattern)
+		if len(list) > maxOwnerOrigins {
+			h.ownerNetState().logOnce(h, key, raw, fmt.Errorf("only the first %d addresses are used", maxOwnerOrigins))
+			list = list[:maxOwnerOrigins]
+		}
+		for _, item := range list {
+			pattern, err := ownerOriginPattern(item)
+			if err != nil {
+				h.ownerNetState().logOnce(h, key, item, err)
+				continue
+			}
+			if !slices.Contains(patterns, pattern) {
+				patterns = append(patterns, pattern)
+			}
 		}
 	}
 	return patterns
+}
+
+// splitOwnerOrigins separates the addresses in one owner field.
+func splitOwnerOrigins(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+}
+
+// netURLAllowed is connect.URLAllowed plus the owner's "https://*" entry.
+func netURLAllowed(raw string, patterns []string) bool {
+	return connect.URLAllowed(raw, patterns) || slices.Contains(patterns, anyPublicHTTPS) && publicHTTPSURL(raw)
+}
+
+// publicHTTPSURL accepts an https URL that does not name a private host. The
+// dial check (publicDial) covers names that resolve to private addresses.
+func publicHTTPSURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	return err == nil && parsed.Scheme == "https" && parsed.User == nil && parsed.Hostname() != "" && !privateHostName(parsed.Hostname())
 }
 
 func (h *hostAPI) ownerNetState() *ownerNet {
@@ -179,6 +223,9 @@ func ownerOriginPattern(raw string) (string, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return "", errors.New("not a URL")
+	}
+	if raw == anyPublicHTTPS || raw == anyPublicHTTPS+"/" {
+		return anyPublicHTTPS, nil
 	}
 	switch parsed.Scheme {
 	case "https":
@@ -225,34 +272,45 @@ func privateHostName(host string) bool {
 	return false
 }
 
-// netTransport returns the transport for host.net: https goes through the
-// configured client unchanged; http goes through a guarded transport whose
-// dials must reach a private address (DNS rebinding guard).
-func (h *hostAPI) netTransport(base http.RoundTripper) http.RoundTripper {
+// netTransport returns the transport for host.net: https to a listed
+// destination goes through the configured client unchanged. http goes through
+// a guarded transport whose dials must reach a private address (DNS rebinding
+// guard), and https allowed only by the owner's "https://*" through one whose
+// dials must reach a public address.
+func (h *hostAPI) netTransport(base http.RoundTripper, patterns []string) http.RoundTripper {
 	o := h.ownerNetState()
 	o.once.Do(func() {
-		var guarded *http.Transport
-		if t, ok := base.(*http.Transport); ok && t != nil {
-			guarded = t.Clone()
-		} else {
-			guarded = http.DefaultTransport.(*http.Transport).Clone()
+		guard := func(allow func(netip.Addr) bool, refused error) *http.Transport {
+			var guarded *http.Transport
+			if t, ok := base.(*http.Transport); ok && t != nil {
+				guarded = t.Clone()
+			} else {
+				guarded = http.DefaultTransport.(*http.Transport).Clone()
+			}
+			guarded.Proxy = nil // a proxy would make the dial check meaningless
+			guarded.DialContext = o.guardedDial(allow, refused)
+			guarded.DialTLSContext = nil
+			return guarded
 		}
-		guarded.Proxy = nil // a proxy would make the dial check meaningless
-		guarded.DialContext = o.privateDial
-		guarded.DialTLSContext = nil
-		o.transport = schemeTransport{https: base, http: guarded}
+		o.private = guard(privateAddr, errPublicAddress)
+		o.public = guard(publicAddr, errPrivateAddress)
 	})
-	return o.transport
+	return schemeTransport{https: base, http: o.private, public: o.public, patterns: patterns}
 }
 
 type schemeTransport struct {
-	https http.RoundTripper // nil = http.DefaultTransport
-	http  http.RoundTripper
+	https    http.RoundTripper // nil = http.DefaultTransport
+	http     http.RoundTripper
+	public   http.RoundTripper
+	patterns []string
 }
 
 func (t schemeTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if request.URL.Scheme == "http" {
 		return t.http.RoundTrip(request)
+	}
+	if !connect.URLAllowed(request.URL.String(), t.patterns) {
+		return t.public.RoundTrip(request)
 	}
 	if t.https == nil {
 		return http.DefaultTransport.RoundTrip(request)
@@ -260,45 +318,56 @@ func (t schemeTransport) RoundTrip(request *http.Request) (*http.Response, error
 	return t.https.RoundTrip(request)
 }
 
-var errPublicAddress = errors.New("plain http may only connect to a private address")
+var (
+	errPublicAddress  = errors.New("plain http may only connect to a private address")
+	errPrivateAddress = errors.New("https://* covers only public addresses; list a private destination by its own address")
+)
 
-func (o *ownerNet) privateDial(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	var addrs []netip.Addr
-	if literal, err := netip.ParseAddr(host); err == nil {
-		addrs = []netip.Addr{literal}
-	} else {
-		lookup := o.lookup
-		if lookup == nil {
-			lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
-				return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			}
-		}
-		if addrs, err = lookup(ctx, host); err != nil {
+// publicAddr: a global unicast address outside the private ranges.
+func publicAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsGlobalUnicast() && !privateAddr(addr)
+}
+
+func (o *ownerNet) guardedDial(allow func(netip.Addr) bool, refused error) func(ctx context.Context, network, address string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
 			return nil, err
 		}
+		var addrs []netip.Addr
+		if literal, err := netip.ParseAddr(host); err == nil {
+			addrs = []netip.Addr{literal}
+		} else {
+			lookup := o.lookup
+			if lookup == nil {
+				lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+					return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				}
+			}
+			if addrs, err = lookup(ctx, host); err != nil {
+				return nil, err
+			}
+		}
+		dialer := net.Dialer{Timeout: 15 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
+			parsed, err := netip.ParseAddrPort(address)
+			if err != nil || !allow(parsed.Addr()) {
+				return fmt.Errorf("%w: %s", refused, address)
+			}
+			return nil
+		}}
+		lastErr := fmt.Errorf("%w: %s resolves to no address", refused, host)
+		for _, addr := range addrs {
+			if !allow(addr) {
+				lastErr = fmt.Errorf("%w: %s resolves to %s", refused, host, addr)
+				continue
+			}
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
 	}
-	dialer := net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
-		parsed, err := netip.ParseAddrPort(address)
-		if err != nil || !privateAddr(parsed.Addr()) {
-			return fmt.Errorf("%w: %s", errPublicAddress, address)
-		}
-		return nil
-	}}
-	lastErr := fmt.Errorf("%w: %s resolves to no address", errPublicAddress, host)
-	for _, addr := range addrs {
-		if !privateAddr(addr) {
-			lastErr = fmt.Errorf("%w: %s resolves to %s", errPublicAddress, host, addr)
-			continue
-		}
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
 }

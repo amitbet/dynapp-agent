@@ -22,7 +22,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/amitbet/dynapp-agent/shellagent/connect"
 	"github.com/tetratelabs/wazero"
 	"modernc.org/sqlite" // pure-Go SQLite with FTS5
 )
@@ -205,6 +204,8 @@ func (h *hostAPI) run(ctx context.Context, op string, payload json.RawMessage) (
 	switch op {
 	case "net.download", "net.downloadStatus", "blobs.read", "blobs.zip":
 		return h.workOp(op, payload)
+	case "fs.link", "fs.rename", "fs.space":
+		return h.mountOp(op, payload)
 	case "fs.roots", "fs.list", "fs.stat", "fs.read":
 		return h.fsOp(op, payload)
 	case "disk.usage":
@@ -534,12 +535,19 @@ func (h *hostAPI) netRequest(ctx context.Context, payload json.RawMessage) (any,
 		Body       *string           `json:"body"`
 		BodyBase64 *string           `json:"bodyBase64"`
 		TimeoutMs  json.Number       `json:"timeoutMs"`
+		// Redirect is "follow" (default) or "manual": answer the 3xx itself.
+		Redirect string `json:"redirect"`
 	}
 	if err := decodeArgs(payload, &args); err != nil {
 		return nil, err
 	}
+	switch args.Redirect {
+	case "", "follow", "manual":
+	default:
+		return nil, invalid("redirect must be follow or manual")
+	}
 	patterns := h.netPatterns()
-	if !connect.URLAllowed(args.URL, patterns) {
+	if !netURLAllowed(args.URL, patterns) {
 		return nil, &hostError{Code: "PermissionDenied", Message: "the URL is not in server.net connect or an owner-configured origin"}
 	}
 	method := strings.ToUpper(strings.TrimSpace(args.Method))
@@ -583,6 +591,9 @@ func (h *hostAPI) netRequest(ctx context.Context, payload json.RawMessage) (any,
 	}
 	h.log.Add("debug", method+" "+parseURLForLog(args.URL))
 	client := h.netClient(patterns)
+	if args.Redirect == "manual" {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, &hostError{Code: "NetworkError", Message: err.Error()}
@@ -595,11 +606,17 @@ func (h *hostAPI) netRequest(ctx context.Context, payload json.RawMessage) (any,
 	if len(data) > maxNetBodyBytes {
 		return nil, &hostError{Code: "NetworkError", Message: "response body is larger than 16 MiB"}
 	}
-	headers := map[string]string{}
+	headers, repeated := map[string]string{}, map[string][]string{}
 	for name, values := range response.Header {
 		headers[strings.ToLower(name)] = strings.Join(values, ", ")
+		if len(values) > 1 {
+			repeated[strings.ToLower(name)] = values
+		}
 	}
 	result := map[string]any{"status": response.StatusCode, "headers": headers}
+	if len(repeated) > 0 {
+		result["headerValues"] = repeated
+	}
 	if textContent(response.Header.Get("Content-Type"), data) {
 		result["body"] = string(data)
 	} else {
@@ -614,12 +631,12 @@ func (h *hostAPI) netClient(patterns []string) *http.Client {
 		base = http.DefaultClient
 	}
 	client := *base
-	client.Transport = h.netTransport(base.Transport)
+	client.Transport = h.netTransport(base.Transport, patterns)
 	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("too many redirects")
 		}
-		if !connect.URLAllowed(request.URL.String(), patterns) {
+		if !netURLAllowed(request.URL.String(), patterns) {
 			return errors.New("redirect leaves the server.net allowed destinations")
 		}
 		return nil

@@ -252,7 +252,7 @@ func TestNetOwnerOriginRebindingGuard(t *testing.T) {
 	}
 	// The same name now resolves to a public address: the dial is refused.
 	resolved.Store("svc.local", netip.MustParseAddr("93.184.216.34"))
-	o.host.ownerNetState().transport.(schemeTransport).http.(*http.Transport).CloseIdleConnections()
+	o.host.ownerNetState().private.(*http.Transport).CloseIdleConnections()
 	_, err := o.request(t, "http://svc.local:"+port+"/x")
 	if hostCode(err) != "NetworkError" || !strings.Contains(err.Error(), "private address") {
 		t.Fatalf("rebinding to a public address: %v", err)
@@ -301,5 +301,85 @@ func TestRuntimeInfoListsNetOwnerOrigins(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("net.ownerOrigins missing from RuntimeInfo")
+	}
+}
+
+func TestNetOriginList(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	first, second := httptest.NewServer(handler), httptest.NewServer(handler)
+	defer first.Close()
+	defer second.Close()
+	o := newOwnerNetHarness(t, nil)
+	o.set(first.URL + "/,\n http://example.com/ " + second.URL)
+	for _, target := range []string{first.URL + "/a", second.URL + "/b"} {
+		if out, err := o.request(t, target); err != nil || out["body"] != "ok" {
+			t.Fatalf("%s: %v %v", target, out, err)
+		}
+	}
+	// The public http entry is skipped; the others still apply.
+	if _, err := o.request(t, "http://example.com/"); hostCode(err) != "PermissionDenied" {
+		t.Fatalf("public http entry: %v", err)
+	}
+}
+
+func TestNetAnyPublicHTTPS(t *testing.T) {
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	defer tlsServer.Close()
+	o := newOwnerNetHarness(t, nil)
+	o.host.client = tlsServer.Client()
+	o.host.ownerNet.lookup = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	o.set("https://*")
+	for _, denied := range []string{"http://example.com/", "https://192.168.1.1/", "https://localhost/", "https://nas.local/", "https://u:p@example.com/", tlsServer.URL} {
+		if _, err := o.request(t, denied); hostCode(err) != "PermissionDenied" {
+			t.Errorf("%s: %v", denied, err)
+		}
+	}
+	// A public name that resolves to a private address is refused at the dial.
+	if _, err := o.request(t, "https://example.com/"); hostCode(err) != "NetworkError" || !strings.Contains(err.Error(), "public addresses") {
+		t.Fatalf("rebinding to a private address: %v", err)
+	}
+	// Listing the private destination by its own address still works.
+	o.set("https://* " + tlsServer.URL)
+	if out, err := o.request(t, tlsServer.URL); err != nil || out["body"] != "ok" {
+		t.Fatalf("explicit private entry: %v %v", out, err)
+	}
+	// A package can never declare it.
+	if _, err := ownerNetSpec(t, perm(PermNet, "connect", []any{"https://*"})); err == nil {
+		t.Fatal("connect accepted https://*")
+	}
+}
+
+func TestNetManualRedirect(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "a", Value: "1"})
+		http.SetCookie(w, &http.Cookie{Name: "b", Value: "2"})
+		w.Header().Set("Location", "magnet:?xt=urn:btih:abc")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer service.Close()
+	o := newOwnerNetHarness(t, nil)
+	o.set(service.URL)
+	send := func(mode string) (any, error) {
+		payload, _ := json.Marshal(map[string]any{"url": service.URL + "/", "redirect": mode})
+		return o.host.netRequest(context.Background(), payload)
+	}
+	result, err := send("manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := result.(map[string]any)
+	if out["status"] != 302 || out["headers"].(map[string]string)["location"] != "magnet:?xt=urn:btih:abc" {
+		t.Fatalf("manual redirect: %v", out)
+	}
+	if got := out["headerValues"].(map[string][]string)["set-cookie"]; len(got) != 2 {
+		t.Fatalf("set-cookie values: %v", got)
+	}
+	if _, err := send("follow"); hostCode(err) != "NetworkError" {
+		t.Fatalf("followed out of the allowed set: %v", err)
+	}
+	if _, err := send("other"); hostCode(err) != "InvalidArgument" {
+		t.Fatalf("unknown mode: %v", err)
 	}
 }
