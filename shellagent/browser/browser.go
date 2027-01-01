@@ -22,6 +22,7 @@ var helperSource string
 const (
 	startTimeout = 30 * time.Second
 	callTimeout  = 5 * time.Second
+	typedTimeout = time.Second
 	helperWorld  = "dynapp"
 	helperReport = "dynappReport"
 	maxTabs      = 40
@@ -66,21 +67,28 @@ type Browser struct {
 	version   string
 	userAgent string
 
-	mu       sync.Mutex
-	client   *client
-	idle     *time.Timer
-	tabs     map[string]*tab
-	order    []string
-	active   string
-	sessions map[string]string // DevTools session → tab id
-	view     view
-	paused   bool
-	certs    map[string]bool // host:port the user accepted
-	cast     screencast
-	menu     menuRef
-	upload   upload
-	saves    map[string]string // download guid → file name
-	dialogs  map[string]bool   // sessions with an open dialog
+	mu        sync.Mutex
+	client    *client
+	idle      *time.Timer
+	tabs      map[string]*tab
+	order     []string
+	active    string
+	sessions  map[string]string // DevTools session → tab id
+	view      view
+	paused    bool
+	certs     map[string]bool // host:port the user accepted
+	cast      screencast
+	menu      menuRef
+	lastTyped typing
+	upload    upload
+	saves     map[string]string // download guid → file name
+	dialogs   map[string]bool   // sessions with an open dialog
+}
+
+// typing is the page's pending answer to the latest key or text.
+type typing struct {
+	id    int64
+	reply chan cdpReply
 }
 
 type menuRef struct {
