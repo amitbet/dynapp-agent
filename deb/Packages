@@ -1,0 +1,72 @@
+Package: dynapp-app-host
+Version: 0.1.163
+Architecture: arm64
+Maintainer: DynApp <amit.bet@gmail.com>
+Depends: dynapp-shell-agent (>= 0.1.163), libgtk-3-0, libwebkit2gtk-4.1-0 (>= 2.40), libglib2.0-0, desktop-file-utils, shared-mime-info
+Recommends: gstreamer1.0-plugins-good, xdg-utils
+Filename: ./dynapp-app-host_0.1.163_arm64.deb
+Size: 3310178
+MD5sum: 91a9a4a33505467554266d5d85bbd0db
+SHA1: 61129e0420edbe1e64d3c3915e0e6377e9924a10
+SHA256: 14b8b73a65e3a680cc3b42675b1af3cf37ef56e3857cfbfbe95eb79c2c28e3e3
+Section: utils
+Priority: optional
+Homepage: https://github.com/amitbet/dynapp-agent
+Description: Native desktop windows for DynApps
+ Runs DynApps installed from Dyner as desktop apps, each in its own
+ window with its own launcher entry, using GTK and WebKitGTK. The DynApp
+ agent starts it.
+
+Package: dynapp-app-host
+Version: 0.1.163
+Architecture: amd64
+Maintainer: DynApp <amit.bet@gmail.com>
+Depends: dynapp-shell-agent (>= 0.1.163), libgtk-3-0, libwebkit2gtk-4.1-0 (>= 2.40), libglib2.0-0, desktop-file-utils, shared-mime-info
+Recommends: gstreamer1.0-plugins-good, xdg-utils
+Filename: ./dynapp-app-host_0.1.163_amd64.deb
+Size: 3708622
+MD5sum: f9bca076e9c06d7cde9da2acb7c19ca5
+SHA1: eec0800f9006bf99a6800152ec34b49627355f64
+SHA256: 662c55e1b5312299db5bac19241683185fe16ec56f36c50bdcd98776a81b358b
+Section: utils
+Priority: optional
+Homepage: https://github.com/amitbet/dynapp-agent
+Description: Native desktop windows for DynApps
+ Runs DynApps installed from Dyner as desktop apps, each in its own
+ window with its own launcher entry, using GTK and WebKitGTK. The DynApp
+ agent starts it.
+
+Package: dynapp-shell-agent
+Version: 0.1.163
+Architecture: amd64
+Maintainer: DynApp <amit.bet@gmail.com>
+Suggests: dynapp-app-host
+Filename: ./dynapp-shell-agent_0.1.163_amd64.deb
+Size: 10870142
+MD5sum: 4cd2c0a58831d3685c134adbcf997305
+SHA1: 31290cd43f226b3af2c72fd4880a5fe04bc1f61d
+SHA256: 42534f51f043dbb4d6b9fe61b0613dad2f5761108784cbaefe247983d42d3862
+Section: utils
+Priority: optional
+Homepage: https://github.com/amitbet/dynapp-agent
+Description: Local DynApp agent
+ The agent lets hosted DynApps use local files, network, processes,
+ and other approved capabilities.
+
+Package: dynapp-shell-agent
+Version: 0.1.163
+Architecture: arm64
+Maintainer: DynApp <amit.bet@gmail.com>
+Suggests: dynapp-app-host
+Filename: ./dynapp-shell-agent_0.1.163_arm64.deb
+Size: 9893280
+MD5sum: be93bbc778d51f78dd5e2ccb56f31e80
+SHA1: a24bea818037b5378d27fc68f0797360bf283986
+SHA256: 1aa1a5265811b090fee4c2db6ba4a22f9fa0559a542cd61cbd15fb6b82c074d6
+Section: utils
+Priority: optional
+Homepage: https://github.com/amitbet/dynapp-agent
+Description: Local DynApp agent
+ The agent lets hosted DynApps use local files, network, processes,
+ and other approved capabilities.
+

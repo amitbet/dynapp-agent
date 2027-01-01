@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: AmitBet.DynAppShellAgent
+PackageVersion: 0.1.163
+InstallerType: zip
+NestedInstallerType: portable
+Commands:
+  - dynapp-shell-agent
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    Scope: user
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.163/dynapp-shell-agent-0.1.163-windows-amd64.zip
+    InstallerSha256: 090C4D70F432260B9F1E195613612FCE00A9192CDDA743F68BF9E3C0C0A6C7C4
+    NestedInstallerFiles:
+      - RelativeFilePath: dynapp-shell-agent-0.1.163-windows-amd64\dynapp-shell-agent.exe
+        PortableCommandAlias: dynapp-shell-agent
+  - Architecture: x64
+    Scope: machine
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.163/dynapp-shell-agent-0.1.163-windows-amd64.zip
+    InstallerSha256: 090C4D70F432260B9F1E195613612FCE00A9192CDDA743F68BF9E3C0C0A6C7C4
+    NestedInstallerFiles:
+      - RelativeFilePath: dynapp-shell-agent-0.1.163-windows-amd64\dynapp-shell-agent.exe
+        PortableCommandAlias: dynapp-shell-agent
+  - Architecture: arm64
+    Scope: user
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.163/dynapp-shell-agent-0.1.163-windows-arm64.zip
+    InstallerSha256: 326F7D65CA6789E685FD650EF80E79DAFD193B7F90C8AD02E342EBE7B4FCE37F
+    NestedInstallerFiles:
+      - RelativeFilePath: dynapp-shell-agent-0.1.163-windows-arm64\dynapp-shell-agent.exe
+        PortableCommandAlias: dynapp-shell-agent
+  - Architecture: arm64
+    Scope: machine
+    InstallerUrl: https://github.com/amitbet/dynapp-agent/releases/download/v0.1.163/dynapp-shell-agent-0.1.163-windows-arm64.zip
+    InstallerSha256: 326F7D65CA6789E685FD650EF80E79DAFD193B7F90C8AD02E342EBE7B4FCE37F
+    NestedInstallerFiles:
+      - RelativeFilePath: dynapp-shell-agent-0.1.163-windows-arm64\dynapp-shell-agent.exe
+        PortableCommandAlias: dynapp-shell-agent
+ManifestType: installer
+ManifestVersion: 1.6.0
