@@ -23,6 +23,7 @@ import (
 )
 
 type Snapshot struct {
+	Settings  bool   `json:"settings,omitempty"`
 	ID        string `json:"id"`
 	StoreID   string `json:"storeId"`
 	Version   string `json:"version"`
@@ -32,11 +33,12 @@ type Snapshot struct {
 	Reason string `json:"reason,omitempty"`
 }
 type snapshotHeader struct {
-	Format    int    `json:"format"`
-	StoreID   string `json:"storeId"`
-	Version   string `json:"version"`
-	CreatedAt int64  `json:"createdAt"`
-	Reason    string `json:"reason,omitempty"`
+	Settings  map[string]snapshotSetting `json:"settings,omitempty"`
+	Format    int                        `json:"format"`
+	StoreID   string                     `json:"storeId"`
+	Version   string                     `json:"version"`
+	CreatedAt int64                      `json:"createdAt"`
+	Reason    string                     `json:"reason,omitempty"`
 }
 
 func (h snapshotHeader) snapshot(id string, bytes int64) Snapshot {
@@ -44,7 +46,7 @@ func (h snapshotHeader) snapshot(id string, bytes int64) Snapshot {
 	if h.Reason == snapshotReasonRestore {
 		reason = h.Reason
 	}
-	return Snapshot{ID: id, StoreID: h.StoreID, Version: h.Version, CreatedAt: h.CreatedAt, Bytes: bytes, Reason: reason}
+	return Snapshot{Settings: h.Settings != nil, ID: id, StoreID: h.StoreID, Version: h.Version, CreatedAt: h.CreatedAt, Bytes: bytes, Reason: reason}
 }
 
 const snapshotReasonRestore = "restore"
@@ -82,6 +84,10 @@ func (s *server) recoverSwap() error {
 	if _, err := os.Stat(prev); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	} else if err != nil {
+		return err
+	}
+	previousConfig := filepath.Join(s.dir, "config.previous")
+	if err := os.Rename(previousConfig, filepath.Join(s.dir, "config.json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if _, err := os.Stat(data); errors.Is(err, fs.ErrNotExist) {
@@ -123,7 +129,7 @@ func copySnapshotFile(dst io.Writer, src io.Reader, session bool) error {
 	return err
 }
 
-// Only committed application data is portable. No code, config, identity,
+// Only committed application data is portable. No code, raw config, identity,
 // logs, temporary downloads or provider scratch files are archived.
 func (s *server) saveSnapshot(reason string) (Snapshot, error) {
 	var result Snapshot
@@ -139,12 +145,24 @@ func (s *server) saveSnapshot(reason string) (Snapshot, error) {
 	defer tmp.Close()
 	hash := sha256.New()
 	z := zip.NewWriter(io.MultiWriter(tmp, hash))
-	meta := snapshotHeader{1, s.storeID, s.entry().Version, time.Now().UnixMilli(), reason}
+	meta := snapshotHeader{Format: 1, StoreID: s.storeID, Version: s.entry().Version, CreatedAt: time.Now().UnixMilli(), Reason: reason}
+	settings, err := s.snapshotSettings()
+	if err != nil {
+		return result, err
+	}
+	if len(settings) > 0 {
+		meta.Format = 2
+		meta.Settings = settings
+	}
+	header, err := json.Marshal(meta)
+	if err != nil || len(header) > maxSnapshotHeader {
+		return result, errors.New("cannot encode snapshot settings")
+	}
 	w, err := z.Create("snapshot.json")
 	if err != nil {
 		return result, err
 	}
-	if err = json.NewEncoder(w).Encode(meta); err != nil {
+	if _, err = w.Write(header); err != nil {
 		return result, err
 	}
 	data := filepath.Join(s.dir, "data")
@@ -222,6 +240,9 @@ func (s *server) saveSnapshot(reason string) (Snapshot, error) {
 	result = meta.snapshot(hex.EncodeToString(hash.Sum(nil)), info.Size())
 	return result, os.Rename(tmp.Name(), filepath.Join(dir, result.ID+".zip"))
 }
+
+const maxSnapshotHeader = 8 << 20
+
 func readHeader(z *zip.Reader) (snapshotHeader, error) {
 	var meta snapshotHeader
 	f, err := z.Open("snapshot.json")
@@ -229,8 +250,8 @@ func readHeader(z *zip.Reader) (snapshotHeader, error) {
 		return meta, err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 4097))
-	if err != nil || len(b) > 4096 || json.Unmarshal(b, &meta) != nil || meta.Format != 1 {
+	b, err := io.ReadAll(io.LimitReader(f, maxSnapshotHeader+1))
+	if err != nil || len(b) > maxSnapshotHeader || json.Unmarshal(b, &meta) != nil || (meta.Format != 1 && meta.Format != 2) || (meta.Format == 2) != (meta.Settings != nil) {
 		return meta, errors.New("invalid snapshot header")
 	}
 	return meta, nil
@@ -270,7 +291,7 @@ func (m *Manager) Snapshots(storeID string) ([]Snapshot, error) {
 	return out, nil
 }
 
-func (s *server) extractSnapshot(id, stage string) error {
+func (s *server) extractSnapshot(id, stage string, settings *map[string]snapshotSetting) error {
 	path, err := s.snapshotFile(id)
 	if err != nil {
 		return err
@@ -305,6 +326,7 @@ func (s *server) extractSnapshot(id, stage string) error {
 	if err = checkSnapshotEntries(z, size); err != nil {
 		return err
 	}
+	*settings = meta.Settings
 	quota := s.packageSpec().Server.BlobQuotaBytes()
 	seen := map[string]bool{}
 	for _, file := range z.File {
@@ -416,7 +438,14 @@ func (m *Manager) Backup(storeID string) (snap Snapshot, err error) {
 }
 
 // Restore returns the safety snapshot of the replaced data.
-func (m *Manager) Restore(storeID, id string) (safety Snapshot, err error) {
+func (m *Manager) Restore(storeID, id string) (Snapshot, error) {
+	return m.RestoreWithSettings(storeID, id, &SettingsReview{})
+}
+func (m *Manager) RestoreWithSettings(storeID, id string, review *SettingsReview) (safety Snapshot, err error) {
+	if review == nil {
+		review = &SettingsReview{}
+	}
+	*review = SettingsReview{}
 	s, err := m.get(storeID)
 	if err != nil {
 		return safety, err
@@ -436,7 +465,8 @@ func (m *Manager) Restore(storeID, id string) (safety Snapshot, err error) {
 		return safety, err
 	}
 	defer os.RemoveAll(stage)
-	if err = s.extractSnapshot(id, stage); err != nil {
+	var settings map[string]snapshotSetting
+	if err = s.extractSnapshot(id, stage, &settings); err != nil {
 		return safety, err
 	}
 	running := s.isActive()
@@ -465,6 +495,10 @@ func (m *Manager) Restore(storeID, id string) (safety Snapshot, err error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return safety, err
 	}
+	rollback := filepath.Join(s.dir, "config.previous")
+	if err = os.Remove(rollback); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return safety, err
+	}
 	if err = os.Rename(data, prev); err != nil {
 		return safety, err
 	}
@@ -474,17 +508,20 @@ func (m *Manager) Restore(storeID, id string) (safety Snapshot, err error) {
 	if err = keepDisk(prev, data); err != nil {
 		return safety, errors.Join(err, os.Rename(data, stage), os.Rename(prev, data))
 	}
+	if err = s.applySnapshotSettings(settings, review); err != nil {
+		return safety, errors.Join(err, s.recoverSwap())
+	}
 	if running {
 		if err = s.resumeLocked(); err != nil {
-			if e := errors.Join(keepDisk(data, prev), os.Rename(data, stage)); e != nil {
-				return safety, errors.Join(err, e)
-			}
-			return safety, errors.Join(err, os.Rename(prev, data))
+			return safety, errors.Join(err, s.recoverSwap())
 		}
 	}
-	// Commit by moving the rollback directory out of the recovery path.
 	if err = os.Rename(prev, stage); err != nil {
-		return safety, err
+		if running {
+			s.stopLocked(StatusStopped, "")
+		}
+		return safety, errors.Join(err, s.recoverSwap())
 	}
+	os.Remove(rollback)
 	return safety, nil
 }

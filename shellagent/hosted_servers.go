@@ -219,8 +219,9 @@ func (s *Server) handleHostedServersRPC(ctx context.Context, request message) (a
 		return map[string]any{"ok": true}, manager.CancelSnapshotUpload(storeID, stringValue(options["uploadId"]))
 	case "restore":
 		id := stringValue(options["snapshotId"])
-		safety, err := manager.Restore(storeID, id)
-		return map[string]any{"previous": safety}, err
+		var review hosted.SettingsReview
+		safety, err := manager.RestoreWithSettings(storeID, id, &review)
+		return map[string]any{"previous": safety, "settings": review}, err
 	case "install":
 		return manager.Install(ctx, storeID)
 	case "update":

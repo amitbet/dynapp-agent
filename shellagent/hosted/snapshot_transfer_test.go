@@ -133,6 +133,35 @@ func TestSnapshotMovesToANewerServerOnAnotherMachine(t *testing.T) {
 	}
 }
 
+func TestLegacySnapshotPreservesSettings(t *testing.T) {
+	d := newFakeDyner(t, notesManifest(), notesSource)
+	m := newTestManager(t, d, t.TempDir(), nil)
+	if _, err := m.Install(context.Background(), exampleStore); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	w, _ := z.Create("snapshot.json")
+	_, _ = w.Write([]byte(`{"format":1,"storeId":"acme/notes-server","version":"0.1.0"}`))
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetConfig(exampleStore, map[string]any{"greeting": "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := uploadSnapshot(m, b.Bytes(), 64)
+	if err != nil || legacy.Settings {
+		t.Fatal(legacy, err)
+	}
+	if _, err = m.Restore(exampleStore, legacy.ID); err != nil {
+		t.Fatal(err)
+	}
+	view, err := m.GetConfig(exampleStore)
+	if err != nil || view.Values["greeting"] != "keep" {
+		t.Fatal(view, err)
+	}
+}
+
 func TestSnapshotUploadRefusals(t *testing.T) {
 	d := newFakeDyner(t, notesManifest(), notesSource)
 	m := newTestManager(t, d, t.TempDir(), nil)
