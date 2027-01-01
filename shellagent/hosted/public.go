@@ -151,6 +151,13 @@ func (s *server) startPublic(pkg *Package) error {
 	var loopback net.Listener
 	var err error
 	port := spec.Port
+	// Keep the fallback across restarts even when the other service is temporarily offline.
+	s.mu.Lock()
+	previous := s.record.PublicPort
+	s.mu.Unlock()
+	if previous != 0 && s.m.portFree(previous, s.storeID) {
+		port = previous
+	}
 	if port > 0 {
 		loopback, err = listen(port)
 	}
@@ -209,6 +216,7 @@ func (s *server) publicHandler() http.Handler {
 	mux.Handle(serverkit.DescriptorPath, wellKnown)
 	mux.Handle(serverkit.DescriptorPath+"/", wellKnown)
 	mux.HandleFunc("/health", s.serveHealth)
+	mux.HandleFunc("/.dynapp/open/", dashboardHandler(kit.InstanceID()))
 	mux.HandleFunc("/_mcp/", s.serveMCP)
 	mux.HandleFunc("/", s.servePublic)
 	return mux

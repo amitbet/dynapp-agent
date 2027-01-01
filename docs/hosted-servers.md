@@ -855,3 +855,25 @@ without a default; `connect` may then be empty. Implementation
 The Go SDK `net/http` adapter (`wasmserver.HTTPTransport`,
 `HTTPHandler`, `ServeFile`, `ServeBlob`, `ContextFrom`) is described in the
 same contract and in [wasmserver/README.md](../wasmserver/README.md).
+
+## Owner settings panels
+
+Include `settings.v1` in `server.requires` to set `settingsPanel: true` on the installed entry.
+The owner-only `hostedServers.settingsPanel` RPC takes `storeId`, `instanceId` and an optional
+`submission` object. The agent sends GET or POST /DynApp/Settings directly to the running
+guest with `ctx.api === "dynapp:settings"`, no user and no public connection. Reject
+requests missing this context. The colon is outside the server API ID alphabet.
+The caller cannot choose a URL, role or user. A POST contains the submitted JSON (up
+to 256 KiB). Return 204 on success or a short, safe 400 message. Validate all fields
+and actions in the guest. Never log or return passwords.
+
+GET returns a JSON object with a panels array. For example:
+
+```json
+{"panels":[{"id":"jobs","title":"Background jobs","forms":[{"action":"schedule","submit":"Save schedule","fields":[{"name":"hour","type":"number","label":"Hour","min":0,"max":23,"value":3}]}]}]}
+```
+
+The RPC wraps the response as {panel, instanceId, addresses}. Addresses are the actual
+bound public listener sockets. For a panel with a dashboard path, open
+`/.dynapp/open/<instanceId>?path=<encoded-root-relative-path>` on a listed socket.
+The listener checks the instance before redirecting to a same-origin page.

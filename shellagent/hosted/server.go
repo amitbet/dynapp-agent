@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -102,6 +103,7 @@ func (s *server) entryLocked() Entry {
 		Port: s.record.Port, PublicPort: s.publicPortLocked(), Status: s.status, Enabled: s.record.Enabled, AutoUpdate: autoUpdateOn(s.record), StartedAt: s.startedAt, LastError: s.lastError, Provides: []API{}}
 	if s.pkg != nil {
 		entry.Name = s.pkg.Name
+		entry.SettingsPanel = slices.Contains(s.pkg.Server.Requires, CapSettings)
 		entry.Provides = append(entry.Provides, s.pkg.Server.Provides...)
 		if s.pkg.Icon != "" && s.record.RevisionID != "" {
 			if _, err := validEntryPath(s.pkg.Icon); err == nil {

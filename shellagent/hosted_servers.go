@@ -260,6 +260,8 @@ func (s *Server) handleHostedServersRPC(ctx context.Context, request message) (a
 			return nil, err
 		}
 		return map[string]any{"entries": entries, "next": next}, nil
+	case "settingsPanel":
+		return manager.SettingsPanel(storeID, stringValue(options["instanceId"]), options["submission"])
 	case "getConfig":
 		return manager.GetConfig(storeID)
 	case "setConfig":

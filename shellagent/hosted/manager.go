@@ -89,14 +89,15 @@ type Entry struct {
 	InstanceID string `json:"instanceId"`
 	Port       int    `json:"port"`
 	// PublicPort is the server.http listener's port (0 without one).
-	PublicPort int    `json:"publicPort,omitempty"`
-	Status     string `json:"status"`
-	Enabled    bool   `json:"enabled"`
-	AutoUpdate bool   `json:"autoUpdate"`
-	StartedAt  int64  `json:"startedAt"`
-	LastError  string `json:"lastError"`
-	Provides   []API  `json:"provides"`
-	Icon       string `json:"icon"`
+	PublicPort    int    `json:"publicPort,omitempty"`
+	SettingsPanel bool   `json:"settingsPanel,omitempty"`
+	Status        string `json:"status"`
+	Enabled       bool   `json:"enabled"`
+	AutoUpdate    bool   `json:"autoUpdate"`
+	StartedAt     int64  `json:"startedAt"`
+	LastError     string `json:"lastError"`
+	Provides      []API  `json:"provides"`
+	Icon          string `json:"icon"`
 }
 
 // StatusInfo is the `hostedServers.status` result.

@@ -85,7 +85,7 @@ type RuntimeInfo struct {
 
 // Runtime support is distinct from permissions granted to an individual install.
 func (m *Manager) RuntimeInfo() RuntimeInfo {
-	names := []string{"runtime.js", "runtime.wasm", "jobs.isolated", "snapshots.v1", CapSnapshotsV2, "blobs.read", "blobs.zip", "net.download", PermStore, PermNet, PermJobs, PermBlobs,
+	names := []string{"runtime.js", "runtime.wasm", "jobs.isolated", "snapshots.v1", CapSnapshotsV2, CapSettings, "blobs.read", "blobs.zip", "net.download", PermStore, PermNet, PermJobs, PermBlobs,
 		// Section 4c: public HTTP, assets, media folders and host-streamed bodies.
 		CapHTTPPublic, CapHTTPLANConfig, CapFSRead, CapMediaTools, CapMediaTranscode, CapMediaScenes, CapMediaConvert, CapImageCrop, CapBodyStream, CapWebSocket, CapServerTick, CapWSBinary, CapWasmService, CapNative, CapCallData, CapNetOwnerOrigins, "config.paths", "server.assets", "image.resize", PermHTTP, PermFiles, PermMedia,
 		// Database v2: named databases, handles, typed values and cursors.
