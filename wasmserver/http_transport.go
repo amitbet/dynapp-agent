@@ -31,9 +31,16 @@ import (
 // each (repeated headers joined by ", ").
 var HTTPTransport http.RoundTripper = netTransport{}
 
-type netTransport struct{}
+// HTTPTransportManual is HTTPTransport without the host following
+// redirects: http.Client follows them itself, so CheckRedirect, a cookie
+// jar and redirects to other schemes (magnet:, app links) work as in native
+// Go. Each hop must match server.net. It needs "net.redirects" in
+// server.requires.
+var HTTPTransportManual http.RoundTripper = netTransport{redirect: "manual"}
 
-func (netTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+type netTransport struct{ redirect string }
+
+func (t netTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Body != nil {
 		defer req.Body.Close()
 	}
@@ -49,7 +56,7 @@ func (netTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := NetRequest{URL: req.URL.String(), Method: req.Method}
+	out := NetRequest{URL: req.URL.String(), Method: req.Method, Redirect: t.redirect}
 	if out.Method == "" {
 		out.Method = http.MethodGet
 	}
@@ -104,6 +111,9 @@ func (netTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	header := make(http.Header, len(answer.Headers))
 	for name, value := range answer.Headers {
 		header.Set(name, value)
+	}
+	for name, values := range answer.HeaderValues {
+		header[http.CanonicalHeaderKey(name)] = values
 	}
 	header.Del("Content-Length")
 	response := &http.Response{

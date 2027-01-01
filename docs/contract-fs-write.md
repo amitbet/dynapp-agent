@@ -78,6 +78,27 @@ Capabilities `disk.v1` and `fs.write`, for Wasm servers
   refusals apply (device names, alternate data streams, device paths).
 - The `fs.*` host ops stay read-only.
 
+## Hard links, moves and free space (`fs.links`, `fs.space`)
+
+WASI file code cannot link, and cannot rename between two mounts. These host
+ops can, for folders granted with `"write": true`:
+
+| Op | Does |
+| --- | --- |
+| `fs.link {from, to}` | makes `to` a second name for the file `from` |
+| `fs.rename {from, to}` | moves a file or folder, also between two owner folders on one drive; replaces an existing file |
+| `fs.space {path}` | returns `{totalBytes, freeBytes}` of the drive that holds `path` |
+
+- Paths are guest paths. `from` and `to` may be in different owner folders.
+  `/data` is refused by `fs.link` and `fs.rename`, because it has a quota;
+  `fs.space` accepts read-only folders too.
+- `fs.link` never replaces a file: it fails with `AlreadyExists`. It links
+  regular files only.
+- Errors: `CrossDevice` (two drives: copy instead), `Unsupported` (the file
+  system has no links), `AlreadyExists`, `NotFound`, `PermissionDenied`,
+  `InvalidArgument`.
+- Go SDK: `wasmserver.FS.Link`, `FS.Rename`, `FS.Space`.
+
 ## Streaming a file from a mount
 
 A response's `file` body may name a guest path instead of a host path:

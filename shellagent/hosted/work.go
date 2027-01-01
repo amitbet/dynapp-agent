@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/amitbet/dynapp-agent/internal/download"
-	"github.com/amitbet/dynapp-agent/shellagent/connect"
 )
 
 type backgroundWork struct {
@@ -121,7 +120,7 @@ func (h *hostAPI) workOp(op string, payload json.RawMessage) (any, error) {
 		if _, _, err := h.blobPaths(a.Key); err != nil {
 			return nil, err
 		}
-		if !connect.URLAllowed(a.URL, h.netPatterns()) {
+		if !netURLAllowed(a.URL, h.netPatterns()) {
 			return nil, denied(PermNet)
 		}
 		if w.ctx == nil || w.ctx.Err() != nil {

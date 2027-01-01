@@ -205,7 +205,9 @@ preview 1:
 ```
 
 `runtime` is `"js"` (the default) or `"wasm"`; a `js` entry ends in `.js`,
-a `wasm` entry in `.wasm`. The entry may be up to 64 MiB. Everything else is
+a `wasm` entry in `.wasm`. The entry may be up to 64 MiB.
+It may also be gzip data under the same name, up to 96 MiB unpacked: list
+`entry.gzip` in `requires` so older agents refuse the package. Everything else is
 the same for both runtimes: permissions, config, install and update, the
 HTTP surface, `server.handle`/hooks/assistant semantics, the host API
 operations, 128 MB of memory (`server.memoryMB` raises it), the 10 s
@@ -521,7 +523,7 @@ Make it idempotent. An error prevents deletion.
 
 Optional fields inside the server block are `minAgentVersion` (a three-part numeric version, for example `"0.1.133"`) and `requires` (an array of capability names). The agent checks them before fetching the runnable, before replacing an existing installation and on startup. An unknown or development agent version cannot meet a declared minimum. Older agents that predate these fields can ignore them. Upgrade the agent before relying on these checks.
 
-Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, snapshots.v2, db.v2, db.functions, blobs.read, blobs.zip, net.download, net.ownerOrigins, fs.wasi, fs.watch, server.tick, ws.binary, wasm.service, native.v1, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
+Use the owner-only hostedServers.runtimeInfo RPC to discover the agent version and capabilities. These include runtime.js, runtime.wasm, jobs.isolated, snapshots.v1, snapshots.v2, db.v2, db.functions, blobs.read, blobs.zip, net.download, net.ownerOrigins, net.originList, net.redirects, entry.gzip, fs.wasi, fs.watch, fs.links, fs.space, server.tick, ws.binary, wasm.service, native.v1, available server permission names and assistant features. Requiring a capability never grants it. Declare permissions separately.
 
 ### Isolated background jobs
 
@@ -826,6 +828,15 @@ SQLite connection. Workers share compiled code, committed data, permissions
 and blob quota. They run module initialization but no install or startup
 hooks. Read current access rules from shared storage and keep session state
 and mutations on the main runtime. A failed worker is discarded independently.
+
+## Hard links, moves between folders, free space (`fs.links`, `fs.space`)
+
+Contract: [`contract-fs-write.md`](contract-fs-write.md). `mount_ops.go`
+handles `fs.link`, `fs.rename` and `fs.space`. Both ends are resolved through
+the guest mounts (`guestPathMount`), the parent folders are opened through
+`os.Root`, and the call itself works on those open folders and base names, so
+a folder swapped for a symlink cannot redirect it. `/data` is refused because
+a second name for an outside file would escape its quota.
 
 ## Owner-configured network origins (`net.ownerOrigins`)
 

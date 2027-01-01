@@ -276,9 +276,10 @@ func (r *rootFS) Readlink(name string) (string, experimentalsys.Errno) {
 	return filepath.ToSlash(target), 0
 }
 
-// Links are never created, on any mount: a symlink could point the
-// owner's other tools outside the folder, and a hard link would let one
-// file count once against a quota but exist twice.
+// Links are never created through WASI: a symlink could point the owner's
+// other tools outside the folder, and a hard link would let one file count
+// once against a quota but exist twice. The fs.link host op (mount_ops.go)
+// makes hard links between the owner's writable folders.
 func (r *rootFS) Link(string, string) experimentalsys.Errno {
 	return r.readOnly(experimentalsys.ENOTSUP)
 }
@@ -457,7 +458,7 @@ func (f *rootFile[O]) Close() experimentalsys.Errno {
 // fsCapabilities lists the RuntimeInfo tokens for WASI mounts and, where
 // this platform has a native watcher, file watching.
 func fsCapabilities() []string {
-	names := []string{CapFSWasi, CapFSWrite, CapDiskV1}
+	names := []string{CapFSWasi, CapFSWrite, CapDiskV1, CapFSLinks, CapFSSpace}
 	if watchSupported {
 		names = append(names, CapFSWatch)
 	}

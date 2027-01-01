@@ -172,6 +172,10 @@ func (m *Manager) fetchRelease(parent context.Context, storeID string) (*release
 		result.cleanup()
 		return nil, errors.New("the server entry file is empty")
 	}
+	if _, err := unpackEntry(result.Entry); err != nil {
+		result.cleanup()
+		return nil, err
+	}
 	sum := sha256.Sum256(result.Entry)
 	result.EntrySHA256 = hex.EncodeToString(sum[:])
 	return result, nil

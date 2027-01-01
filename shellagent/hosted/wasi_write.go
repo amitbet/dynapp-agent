@@ -352,12 +352,11 @@ func (h *hostAPI) diskUsageOp() (any, error) {
 
 var errOutsideMounts = &hostError{Code: "PermissionDenied", Message: "the path is outside the server's mounted folders"}
 
-// openGuestFile maps a guest path under a mount (/data/... or a root's
-// guest path) to the host file through the mount's confinement and opens
-// it for streaming. Only regular files.
-func (h *hostAPI) openGuestFile(guestPath string) (*os.File, fs.FileInfo, error) {
+// guestPathMount finds the mount a guest path (/data/... or a root's guest
+// path) falls under and the path's confined spelling inside it.
+func (h *hostAPI) guestPathMount(guestPath string) (*guestMount, string, error) {
 	if guestPath == "" || strings.ContainsRune(guestPath, 0) || !strings.HasPrefix(guestPath, "/") {
-		return nil, nil, invalid("guestPath must be an absolute guest path")
+		return nil, "", invalid("the path must be an absolute guest path")
 	}
 	clean := path.Clean(guestPath)
 	var best *guestMount
@@ -370,11 +369,21 @@ func (h *hostAPI) openGuestFile(guestPath string) (*os.File, fs.FileInfo, error)
 		}
 	}
 	if best == nil {
-		return nil, nil, errOutsideMounts
+		return nil, "", errOutsideMounts
 	}
 	rel, errno := best.fs.rel(strings.TrimPrefix(clean, best.guest))
 	if errno != 0 {
-		return nil, nil, errOutsideMounts
+		return nil, "", errOutsideMounts
+	}
+	return best, rel, nil
+}
+
+// openGuestFile maps a guest path under a mount to the host file through
+// the mount's confinement and opens it for streaming. Only regular files.
+func (h *hostAPI) openGuestFile(guestPath string) (*os.File, fs.FileInfo, error) {
+	best, rel, err := h.guestPathMount(guestPath)
+	if err != nil {
+		return nil, nil, err
 	}
 	root, errno := best.fs.open()
 	if errno != 0 {
@@ -388,7 +397,7 @@ func (h *hostAPI) openGuestFile(guestPath string) (*os.File, fs.FileInfo, error)
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		file.Close()
-		return nil, nil, invalid("%s is not a regular file", clean)
+		return nil, nil, invalid("%s is not a regular file", path.Clean(guestPath))
 	}
 	return file, info, nil
 }

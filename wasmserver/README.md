@@ -219,7 +219,12 @@ See [docs/contract-fs-write.md](../docs/contract-fs-write.md).
 - `server.files` with `"write": true` mounts the owner's folders
   read-write at `Root.GuestPath` (no quota). Without it they stay
   read-only (EROFS). `FS.*` host calls stay read-only either way.
-- Symlinks and hard links cannot be created; `os.Chmod` succeeds and
+- `FS.Link(from, to)`, `FS.Rename(from, to)` (capability `fs.links`) and
+  `FS.Space(path)` (capability `fs.space`) do what `os` cannot in the
+  sandbox: hard links, moves between two owner folders on one drive, and
+  free space. Copy the file when `Link` or `Rename` fails with code
+  `CrossDevice` or `Unsupported`.
+- Otherwise symlinks and hard links cannot be created; `os.Chmod` succeeds and
   changes nothing.
 - `ServeGuestFile(w, r, "/data/thumbs/x.jpg")` (or
   `Response.File = &FileBody{GuestPath: ...}`) lets the host stream a
@@ -326,6 +331,9 @@ func init() { wasmserver.Serve(&wasmserver.Server{Handle: wasmserver.HTTPHandler
   streams with Range and conditional requests. Outside the adapter,
   `ServeFile` falls back to `http.ServeFile` and `ServeBlob` answers 500
   with `ErrBlobNeedsHost`.
+- `HTTPTransportManual` (capability `net.redirects`) leaves redirects to
+  `http.Client`, so cookie jars, `CheckRedirect` and redirects to other
+  schemes work as in native Go. Repeated headers keep their separate values.
 - `HTTPTransport` is an `http.RoundTripper` over `net.request`: the URL
   must match `server.net` (`connect` or an owner-configured origin, see
   `configKeys`); the context deadline becomes `timeoutMs` (≤ 60 s); the host
