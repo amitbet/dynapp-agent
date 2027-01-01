@@ -471,6 +471,10 @@ func TestDangerousPermissionWithoutGrantReturnsReviewHint(t *testing.T) {
 	if reply := receive(t, ctx, app); reply["error"] != "Permission net.tcp.connect is not granted for this app. Review it in Dyner → Permissions." {
 		t.Fatalf("tcp without grant = %#v", reply)
 	}
+	sendRequest(t, ctx, app, map[string]any{"type": "net", "id": "browser", "protocol": "browser", "action": "open"})
+	if reply := receive(t, ctx, app); reply["error"] != "Permission browser.session is not granted for this app. Review it in Dyner → Permissions." {
+		t.Fatalf("browser session without grant = %#v", reply)
+	}
 	sendRequest(t, ctx, app, map[string]any{"type": "rpc", "id": "secrets", "service": "secrets", "method": "list"})
 	if reply := receive(t, ctx, app); reply["type"] != "rpc-error" || reply["error"] != "Permission secrets.manage is not granted for this app. Review it in Dyner → Permissions." {
 		t.Fatalf("secrets without grant = %#v", reply)

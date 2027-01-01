@@ -119,6 +119,10 @@ func (set *bridgeSet) closeAll() {
 func (s *Server) handleNetwork(socket protocolSocket, ctx context.Context, bridges *bridgeSet, request message, body []byte) {
 	switch request.Action {
 	case "open":
+		if request.ID != "" && request.ProtocolName == "browser" {
+			s.openBrowserBridge(socket, ctx, bridges, request)
+			return
+		}
 		if request.ID == "" || (request.ProtocolName != "tcp" && request.ProtocolName != "udp" && request.ProtocolName != "rdp") || strings.TrimSpace(request.Target.Host) == "" || request.Target.Port < 1 || request.Target.Port > 65535 || request.Target.LocalPort < 0 || request.Target.LocalPort > 65535 || (request.Target.LocalPort != 0 && request.ProtocolName != "udp") {
 			send(socket, ctx, map[string]any{"type": "net-error", "id": request.ID, "error": "Remote network request is invalid"})
 			return
