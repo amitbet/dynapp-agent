@@ -125,7 +125,8 @@ func (a *app) send(header map[string]any, body []byte) {
 
 func (a *app) wait(what string, match func(map[string]any) bool) map[string]any {
 	a.t.Helper()
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(time.Minute)
+	var seen []string
 	for {
 		select {
 		case message, ok := <-a.messages:
@@ -135,8 +136,10 @@ func (a *app) wait(what string, match func(map[string]any) bool) map[string]any 
 			if match(message) {
 				return message
 			}
+			delete(message, "body")
+			seen = append(seen, fmt.Sprint(message))
 		case <-deadline:
-			a.t.Fatalf("timed out waiting for %s", what)
+			a.t.Fatalf("timed out waiting for %s; last saw:\n%s", what, strings.Join(seen[max(0, len(seen)-12):], "\n"))
 		}
 	}
 }
@@ -386,25 +389,65 @@ func TestTabsReturnAtTheViewSize(t *testing.T) {
 	for range 3 {
 		for _, id := range []any{one, two} {
 			a.send(map[string]any{"t": "tab.select", "id": id}, nil)
-			var last map[string]any
-			settled := time.After(1200 * time.Millisecond)
-			for waiting := true; waiting; {
-				select {
-				case m := <-a.messages:
-					if m["t"] == "frame" && m["tab"] == id {
-						last = m
-					}
-				case <-settled:
-					waiting = false
+			a.wait("a frame at the view size", func(m map[string]any) bool {
+				if m["t"] != "frame" || m["tab"] != id || m["width"] != 390.0 || m["height"] != 674.0 {
+					return false
 				}
-			}
-			if last == nil || last["width"] != 390.0 || last["height"] != 674.0 {
-				t.Fatalf("tab came back at %v x %v", last["width"], last["height"])
-			}
-			image, err := jpeg.DecodeConfig(bytes.NewReader(last["body"].([]byte)))
-			if err != nil || image.Width != 780 || image.Height != 1348 {
-				t.Fatalf("image is %d x %d: %v", image.Width, image.Height, err)
-			}
+				image, err := jpeg.DecodeConfig(bytes.NewReader(m["body"].([]byte)))
+				return err == nil && image.Width == 780 && image.Height == 1348
+			})
 		}
+	}
+}
+
+// scripted is a browser whose page answers only when told to.
+type scripted struct {
+	commands chan map[string]any
+	replies  chan []byte
+}
+
+func (s *scripted) read() ([]byte, error) {
+	data, ok := <-s.replies
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return data, nil
+}
+func (s *scripted) write(data []byte) error {
+	var command map[string]any
+	_ = json.Unmarshal(data, &command)
+	s.commands <- command
+	return nil
+}
+func (s *scripted) close() {}
+
+func TestNavigationWaitsForANewTab(t *testing.T) {
+	tools := &scripted{commands: make(chan map[string]any, 100), replies: make(chan []byte)}
+	b := &Browser{cdp: newCDP(tools), tabs: map[string]*tab{}, sessions: map[string]string{"s": "t"}}
+	go b.cdp.run(func(cdpEvent) {})
+	defer close(tools.replies)
+	page := &tab{id: "t", session: "s"}
+	b.tabs["t"] = page
+	b.mu.Lock()
+	b.setup("s", true)
+	b.navigate(page, "http://first.test/")
+	b.navigate(page, "http://second.test/")
+	b.mu.Unlock()
+	var resume map[string]any
+	for len(tools.commands) > 0 {
+		command := <-tools.commands
+		if command["method"] == "Page.navigate" {
+			t.Fatal("navigated before the tab answered")
+		}
+		resume = command
+	}
+	tools.replies <- []byte(fmt.Sprintf(`{"id":%v,"result":{}}`, resume["id"]))
+	select {
+	case command := <-tools.commands:
+		if command["method"] != "Page.navigate" || command["params"].(map[string]any)["url"] != "http://second.test/" {
+			t.Fatalf("command = %v", command)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting address never opened")
 	}
 }

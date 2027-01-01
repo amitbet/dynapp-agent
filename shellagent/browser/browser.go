@@ -22,12 +22,18 @@ var helperSource string
 const (
 	startTimeout = 30 * time.Second
 	callTimeout  = 5 * time.Second
+	typedTimeout = time.Second
 	helperWorld  = "dynapp"
 	helperReport = "dynappReport"
 	maxTabs      = 40
 )
 
 type tab struct {
+	// answering is false until the page has answered its setup. Chrome can
+	// hang a navigation that overtakes a new tab's first page, so an address
+	// opened before then waits in next.
+	answering bool
+	next      string
 	id        string // target id, which is also the main frame id
 	session   string
 	title     string
@@ -66,21 +72,28 @@ type Browser struct {
 	version   string
 	userAgent string
 
-	mu       sync.Mutex
-	client   *client
-	idle     *time.Timer
-	tabs     map[string]*tab
-	order    []string
-	active   string
-	sessions map[string]string // DevTools session → tab id
-	view     view
-	paused   bool
-	certs    map[string]bool // host:port the user accepted
-	cast     screencast
-	menu     menuRef
-	upload   upload
-	saves    map[string]string // download guid → file name
-	dialogs  map[string]bool   // sessions with an open dialog
+	mu        sync.Mutex
+	client    *client
+	idle      *time.Timer
+	tabs      map[string]*tab
+	order     []string
+	active    string
+	sessions  map[string]string // DevTools session → tab id
+	view      view
+	paused    bool
+	certs     map[string]bool // host:port the user accepted
+	cast      screencast
+	menu      menuRef
+	lastTyped typing
+	upload    upload
+	saves     map[string]string // download guid → file name
+	dialogs   map[string]bool   // sessions with an open dialog
+}
+
+// typing is the page's pending answer to the latest key or text.
+type typing struct {
+	id    int64
+	reply chan cdpReply
 }
 
 type menuRef struct {
@@ -409,6 +422,10 @@ func (b *Browser) navigate(t *tab, raw string) {
 		return
 	}
 	t.crashed = false
+	if !t.answering {
+		t.next = raw
+		return
+	}
 	b.cdp.send(t.session, "Page.navigate", map[string]any{"url": raw})
 }
 
@@ -429,7 +446,32 @@ func (b *Browser) setup(session string, page bool) {
 		send("Security.setOverrideCertificateErrors", map[string]any{"override": true})
 		send("Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
 	}
-	send("Runtime.runIfWaitingForDebugger", nil)
+	reply := make(chan cdpReply, 1)
+	id, err := b.cdp.post(session, "Runtime.runIfWaitingForDebugger", nil, reply)
+	if !page || err != nil {
+		b.cdp.forget(id)
+		return
+	}
+	go func() {
+		select {
+		case <-reply:
+		case <-b.cdp.done:
+			return
+		case <-time.After(startTimeout):
+			b.cdp.forget(id)
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		t := b.tabs[b.sessions[session]]
+		if t == nil {
+			return
+		}
+		t.answering = true
+		if next := t.next; next != "" {
+			t.next = ""
+			b.navigate(t, next)
+		}
+	}()
 }
 
 // handle processes one DevTools event, without b.mu held.

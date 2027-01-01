@@ -176,17 +176,25 @@ func (b *Browser) request(r request, body []byte) {
 			}
 			params["commands"] = commands
 		}
-		b.cdp.send(t.session, "Input.dispatchKeyEvent", params)
+		b.typed(t, "Input.dispatchKeyEvent", params)
 	case "text":
-		b.cdp.send(t.session, "Input.insertText", map[string]any{"text": r.Text})
+		b.typed(t, "Input.insertText", map[string]any{"text": r.Text})
 	case "pick":
 		if b.menu.session != "" {
 			b.cdp.send(b.menu.session, "Runtime.evaluate", evaluateHelper(pickExpression(r.Index), b.menu.context))
 			b.menu = menuRef{}
 		}
 	case "copy":
-		session, context := t.session, t.context
+		session, context, typed := t.session, t.context, b.lastTyped.reply
 		go func() {
+			// A busy page may not have handled the typing that made the selection.
+			if typed != nil {
+				select {
+				case <-typed:
+				case <-b.cdp.done:
+				case <-time.After(typedTimeout):
+				}
+			}
 			var result struct {
 				Result struct {
 					Value string `json:"value"`
@@ -198,6 +206,17 @@ func (b *Browser) request(r request, body []byte) {
 			b.mu.Unlock()
 		}()
 	}
+}
+
+// typed sends typing and remembers the latest, so a copy can wait for it.
+func (b *Browser) typed(t *tab, method string, params any) {
+	b.cdp.forget(b.lastTyped.id)
+	reply := make(chan cdpReply, 1)
+	id, err := b.cdp.post(t.session, method, params, reply)
+	if err != nil {
+		reply = nil
+	}
+	b.lastTyped = typing{id: id, reply: reply}
 }
 
 // reset forgets everything the browser stored: it ends the process and
